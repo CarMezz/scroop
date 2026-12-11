@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>SrcCoop Blockout</title>
+  <link rel="stylesheet" href="/src/renderer/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="toolbar">
+      <button data-act="open" title="Open (Ctrl+O)">Open</button>
+      <button data-act="save" title="Save (Ctrl+S)">Save</button>
+      <button data-act="saveas" title="Save as (Ctrl+Shift+S)">Save As</button>
+      <button data-act="export" title="Export VMF (Ctrl+E)">Export VMF</button>
+      <span class="sep"></span>
+      <button data-act="undo" title="Undo (Ctrl+Z)">Undo</button>
+      <button data-act="redo" title="Redo (Ctrl+Y)">Redo</button>
+      <span class="sep"></span>
+      <button data-act="tool-select" title="Select tool (V)">Select</button>
+      <button data-act="tool-draw" title="Draw brushes by dragging (B)">Draw</button>
+      <select id="shape-sel" title="Shape for new brushes"></select>
+      <select id="mat-sel" title="Material for new brushes"></select>
+      <button data-act="brush" title="Add a 64 brush in front of the camera">+ Brush</button>
+      <select id="ent-add" title="Add entity"></select>
+      <button data-act="room">Sealed Room</button>
+      <span class="sep"></span>
+      <button data-act="dup" title="Duplicate (Ctrl+D)">Duplicate</button>
+      <button data-act="del" title="Delete (Del)">Delete</button>
+      <button data-act="rotl" title="Rotate 90 CW (Shift+T)">&#8635;</button>
+      <button data-act="rotr" title="Rotate 90 CCW (T)">&#8634;</button>
+      <span class="sep"></span>
+      <button data-act="translate" title="Move (W)">Move</button>
+      <button data-act="scale" title="Scale (R)">Scale</button>
+      <label>Grid <select id="snap"></select></label>
+      <span class="sep"></span>
+      <label>View <select id="view-sel" title="1-4">
+        <option value="persp">3D</option><option value="top">Top</option><option value="front">Front</option><option value="side">Side</option>
+      </select></label>
+      <button data-act="wire" title="Wireframe (Z)">Wire</button>
+      <button data-act="frame" title="Frame selection (F)">Frame</button>
+      <button data-act="check" title="Check the map for leaks and problems">Check</button>
+      <span class="sep"></span>
+      <label>Compile <select id="preset" title="Compile preset">
+        <option value="quick">Quick (no vis)</option><option value="fast">Fast</option><option value="normal">Normal</option><option value="final">Final</option>
+      </select></label>
+      <button data-act="compile" id="btn-compile" class="accent" title="F5">Compile &amp; Run</button>
+      <button data-act="runonly" title="Launch the game with the last built map">Run</button>
+      <label class="chk"><input type="checkbox" id="run-game" checked /> Run game</label>
+      <span class="spacer"></span>
+      <button data-act="net">Co-op</button>
+      <button data-act="settings">Settings</button>
+      <button data-act="help" title="F1">?</button>
+    </header>
+    <aside id="outliner">
+      <div class="panel-title">Players</div>
+      <div id="peers"></div>
+      <div class="panel-title">Outliner</div>
+      <input id="filter" type="text" placeholder="Filter..." />
+      <div id="outlist"></div>
+    </aside>
+    <main id="stage">
+      <canvas id="viewport"></canvas>
+      <div id="hud" hidden></div>
+      <div id="marquee" hidden></div>
+      <div id="chat" hidden>
+        <div id="chat-log"></div>
+        <input id="chat-in" type="text" placeholder="Chat (Enter)" maxlength="300" />
+      </div>
+    </main>
+    <aside id="inspector"></aside>
+    <section id="console" class="collapsed">
+      <div class="cons-head">
+        <span class="title">Compile log</span>
+        <span class="spacer"></span>
+        <button id="cons-clear">Clear</button>
+        <button id="cons-toggle">Show / Hide</button>
+      </div>
+      <div id="log"></div>
+    </section>
+    <footer id="status"></footer>
+  </div>
+
+  <datalist id="dl-point"></datalist>
+  <datalist id="dl-brush"></datalist>
+  <datalist id="dl-sky">
+    <option value="sky_day01_01"></option><option value="sky_day01_04"></option><option value="sky_day01_09"></option>
+    <option value="sky_day02_01"></option><option value="sky_day02_05"></option><option value="sky_day02_10"></option>
+    <option value="sky_wasteland02"></option><option value="sky_tr01_01"></option><option value="sky_black_nofog"></option>
+  </datalist>
+
+  <div class="modal" id="settings-modal" hidden>
+    <div class="box">
+      <h3>Compiler settings</h3>
+      <label>Detected Steam games</label>
+      <div class="path"><select id="s-detect"><option value="">Click Detect...</option></select><button id="s-detect-btn">Detect</button></div>
+      <label>Bin dir (contains vbsp / vvis / vrad)</label>
+      <div class="path"><input id="s-bin" type="text" /><button data-pick="s-bin" data-kind="dir">...</button></div>
+      <label>Game dir (contains gameinfo.txt)</label>
+      <div class="path"><input id="s-game" type="text" /><button data-pick="s-game" data-kind="dir">...</button></div>
+      <label>Game exe</label>
+      <div class="path"><input id="s-exe" type="text" /><button data-pick="s-exe" data-kind="file">...</button></div>
+      <label>Launch args</label>
+      <div class="path"><input id="s-args" type="text" /></div>
+      <label>Threads (0 = auto) and extra args for vbsp / vvis / vrad</label>
+      <div class="path"><input id="s-threads" type="number" min="0" max="64" style="max-width:60px" /><input id="s-vbsp" type="text" placeholder="vbsp" /><input id="s-vvis" type="text" placeholder="vvis" /><input id="s-vrad" type="text" placeholder="vrad" /></div>
+      <div class="btns"><button id="s-save" class="accent">Save</button><button data-close>Cancel</button></div>
+    </div>
+  </div>
+
+  <div class="modal" id="net-modal" hidden>
+    <div class="box">
+      <h3>Co-op session</h3>
+      <label>Your name</label>
+      <div class="path"><input id="n-name" type="text" value="Player" maxlength="16" /></div>
+      <label>Room password (optional, same for host and guests)</label>
+      <div class="path"><input id="n-pass" type="text" maxlength="64" /></div>
+      <label>Host: port</label>
+      <div class="path"><input id="n-port" type="number" value="12345" /><button id="n-host" class="accent">Host</button></div>
+      <label>Join: address (ip:port)</label>
+      <div class="path"><input id="n-addr" type="text" placeholder="192.168.0.10:12345" /><button id="n-join">Join</button></div>
+      <div id="n-info" class="hint"></div>
+      <div class="btns"><button id="n-leave">Disconnect</button><button data-close>Close</button></div>
+    </div>
+  </div>
+
+  <div class="modal" id="help-modal" hidden>
+    <div class="box wide">
+      <h3>Controls</h3>
+      <pre class="help">RMB + WASD/QE   fly (3D) / drag to pan (2D)     Wheel   fly speed / zoom
+LMB             select (drag = box select)         Shift/Ctrl+LMB   add/remove
+Alt+LMB         ping everyone in the co-op room
+
+V select   B draw (drag on the grid; on a brush top it draws on top)
+W move     R scale     T / Shift+T rotate 90     Arrows/PgUp/PgDn  nudge by grid
+1 3D  2 Top  3 Front  4 Side     Z wireframe     F frame     Home reset camera
+[ ]  grid size           H hide selection / Shift+H show all
+Ctrl+D duplicate   Ctrl+C / X / V copy / cut / paste (text: share in chat!)
+Ctrl+A all   Ctrl+H hollow   Del delete   Ctrl+Z / Y undo / redo
+Ctrl+S save   Ctrl+Shift+S save as   Ctrl+O open   Ctrl+E export VMF   F5 compile
+
+Brush entities (func_detail, triggers, doors...): select brushes, set Entity class in the Inspector.
+Entity connections: one per line in the Inspector, "Output,target,Input,param,delay,refires".</pre>
+      <div class="btns"><button data-close class="accent">Close</button></div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/renderer/main.ts"></script>
+</body>
+</html>

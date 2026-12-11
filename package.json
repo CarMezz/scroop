@@ -1,0 +1,56 @@
+{
+  "name": "srcoop-blockout",
+  "version": "0.2.0",
+  "description": "Co-op Source Engine level blockout editor",
+  "author": "srcoop",
+  "private": true,
+  "main": "dist/main/main.js",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build:main": "vite build --mode main",
+    "build:renderer": "vite build",
+    "build": "npm run build:main && npm run build:renderer",
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --win portable --x64 --publish never",
+    "test": "tsx scripts/test.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.16.0",
+    "@types/three": "^0.169.0",
+    "@types/ws": "^8.5.12",
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8",
+    "three": "^0.169.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vite": "^5.4.0",
+    "yjs": "^13.6.20"
+  },
+  "build": {
+    "appId": "dev.srcoop.blockout",
+    "productName": "SrcCoop Blockout",
+    "npmRebuild": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "SrcCoop-Blockout-${version}.${ext}"
+    }
+  }
+}
