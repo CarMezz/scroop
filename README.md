@@ -1,5 +1,12 @@
 # SrcCoop Blockout
 
+<h2>
+  <a href="https://github.com/CarMezz/scroop/releases/download/v0.2.0/SrcCoop-Blockout-0.2.0.exe">
+    Скачать SrcCoop Blockout v0.2.0
+  </a>
+</h2>
+
+
 Лёгкий co-op блокаут-редактор для Source Engine: браши (коробки, рампы, цилиндры), энтити, браш-энтити с I/O,
 экспорт валидного `.vmf`, `vbsp -> vvis -> vrad`, запуск игры и совместное редактирование по сети.
 Стек: Electron + Vite + TypeScript + Three.js + Yjs + ws. Файлы Valve в проект не входят.
