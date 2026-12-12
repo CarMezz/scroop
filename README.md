@@ -1,5 +1,3 @@
-<a href="https://github.com/CarMezz/scroop/releases/download/v0.3.0/SrcCoop-0.3.0.exe"><strong>⬇️ Скачать</strong></a>
-
 # SrcCoop Blockout Studio (v0.3.0)
 
 Современный кооперативный редактор уровней и студия создания самостоятельных игр на **Source Engine**:
