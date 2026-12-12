@@ -1,4 +1,4 @@
-import { Brush, BrushEnt, DEFAULT_SKY, defOf, ENTITY_DEFS, Entity, isShape, MATERIALS, SceneData, TRIGGER_MAT, V3 } from './types';
+import { Brush, BrushEnt, DEFAULT_SKY, defOf, ENTITY_DEFS, Entity, isShape, MATERIALS, SceneData, SceneMeta, TRIGGER_MAT, V3 } from './types';
 
 const isV3 = (v: unknown): v is V3 => Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n));
 
@@ -12,7 +12,12 @@ export function cleanProps(raw: unknown): Record<string, string> {
   return out;
 }
 
-const cleanText = (v: unknown): string => (typeof v === 'string' ? v.slice(0, 8000) : '');
+const cleanText = (v: unknown): string => (typeof v === 'string' ? v.slice(0, 16000) : '');
+const cleanTag = (v: unknown): string | undefined => {
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim().replace(/[^\w\- ]/g, '').slice(0, 48);
+  return s || undefined;
+};
 
 /** Validates and upgrades a scene (v1 or v2) loaded from disk or the network. Throws on garbage. */
 export function normalizeScene(raw: unknown): SceneData {
@@ -32,19 +37,34 @@ export function normalizeScene(raw: unknown): SceneData {
     const e = b.ent as Record<string, unknown> | undefined;
     if (e && typeof e.classname === 'string' && e.classname)
       ent = { classname: e.classname.slice(0, 64), props: cleanProps(e.props), outputs: cleanText(e.outputs) };
+    const group = cleanTag(b.group);
+    const layer = cleanTag(b.layer);
+    const uvScale = typeof b.uvScale === 'number' && Number.isFinite(b.uvScale) && b.uvScale >= 0.01 && b.uvScale <= 64 ? b.uvScale : undefined;
+    const uvRot = typeof b.uvRot === 'number' && Number.isFinite(b.uvRot) ? ((b.uvRot % 360) + 360) % 360 : undefined;
+    const lightmap = typeof b.lightmap === 'number' && Number.isFinite(b.lightmap) && b.lightmap >= 2 && b.lightmap <= 256 ? Math.round(b.lightmap) : undefined;
+    const locked = b.locked === true ? true : undefined;
     brushes.push({
       id: b.id as string,
       pos: b.pos,
       size: size3(b.size, [64, 64, 64]),
-      material: typeof b.material === 'string' ? b.material : MATERIALS[0],
+      material: typeof b.material === 'string' && b.material.trim() ? b.material.trim().slice(0, 128) : MATERIALS[0],
       shape: isShape(b.shape) ? b.shape : 'box',
-      ...(ent ? { ent } : {})
+      ...(ent ? { ent } : {}),
+      ...(group ? { group } : {}),
+      ...(layer ? { layer } : {}),
+      ...(uvScale !== undefined ? { uvScale } : {}),
+      ...(uvRot !== undefined ? { uvRot } : {}),
+      ...(lightmap !== undefined ? { lightmap } : {}),
+      ...(locked ? { locked } : {})
     });
   }
 
   for (const e of d.entities as Record<string, unknown>[]) {
     if (!e || typeof e.classname !== 'string' || !e.classname || !isV3(e.pos) || !take(e.id)) continue;
     const classname = e.classname.slice(0, 64);
+    const group = cleanTag(e.group);
+    const layer = cleanTag(e.layer);
+    const locked = e.locked === true ? true : undefined;
     // v1 stored brush entities (trigger_once) as sized entities; they are brushes now.
     if (ENTITY_DEFS[classname]?.brush) {
       brushes.push({
@@ -53,7 +73,10 @@ export function normalizeScene(raw: unknown): SceneData {
         size: size3(e.size, [64, 64, 64]),
         material: TRIGGER_MAT,
         shape: 'box',
-        ent: { classname, props: cleanProps(e.props), outputs: cleanText(e.outputs) }
+        ent: { classname, props: cleanProps(e.props), outputs: cleanText(e.outputs) },
+        ...(group ? { group } : {}),
+        ...(layer ? { layer } : {}),
+        ...(locked ? { locked } : {})
       });
       continue;
     }
@@ -63,11 +86,16 @@ export function normalizeScene(raw: unknown): SceneData {
       pos: e.pos,
       size: [16, 16, 16],
       props: { ...defOf(classname).props, ...cleanProps(e.props) },
-      outputs: cleanText(e.outputs)
+      outputs: cleanText(e.outputs),
+      ...(group ? { group } : {}),
+      ...(layer ? { layer } : {}),
+      ...(locked ? { locked } : {})
     });
   }
 
-  const meta = (d.meta ?? {}) as Record<string, unknown>;
-  const sky = typeof meta.skyname === 'string' && /^[\w-]{1,64}$/.test(meta.skyname) ? meta.skyname : DEFAULT_SKY;
-  return { version: 2, meta: { skyname: sky }, brushes, entities };
+  const rawMeta = (d.meta ?? {}) as Record<string, unknown>;
+  const sky = typeof rawMeta.skyname === 'string' && /^[\w-]{1,64}$/.test(rawMeta.skyname) ? rawMeta.skyname : DEFAULT_SKY;
+  const title = typeof rawMeta.title === 'string' ? rawMeta.title.replace(/["\r\n]/g, '').trim().slice(0, 128) : '';
+  const meta: SceneMeta = title ? { skyname: sky, title } : { skyname: sky };
+  return { version: 2, meta, brushes, entities };
 }

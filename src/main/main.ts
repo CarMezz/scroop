@@ -1,22 +1,43 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron';
-import { spawn, ChildProcess } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
-import { networkInterfaces } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { WebSocketServer, WebSocket } from 'ws';
+import * as nodePath from 'node:path';
+import { WebSocket, WebSocketServer } from 'ws';
 import * as Y from 'yjs';
+import { Env, findGames, gameSlug, makeCustomVmt, makeGameInfo, resolveGameFolder, safeGameName } from '../shared/gamePaths';
 import { parsePointfile } from '../shared/pointfile';
-import type { CompileRequest, CompileResult, CompilerSettings, FileFilter, FileResult, HostInfo, Preset, SteamGame, V3 } from '../shared/types';
+import { buildStarterScene, templateStarterKind } from '../shared/prefabs';
+import type {
+  CompileRequest,
+  CompileResult,
+  CompilerSettings,
+  CreateGameRequest,
+  CreateGameResult,
+  CustomMatInfo,
+  CustomMatRequest,
+  FileFilter,
+  FileResult,
+  GameTemplate,
+  HostInfo,
+  Preset,
+  ProjectInfo,
+  ProjectMapEntry,
+  ResolveResult,
+  SteamGame,
+  V3
+} from '../shared/types';
 
 // ---------- window ----------
 
 function createWindow(): void {
   const win = new BrowserWindow({
-    width: 1500,
-    height: 900,
+    width: 1560,
+    height: 940,
     backgroundColor: '#1d1d1d',
-    title: 'SrcCoop Blockout',
+    title: 'SrcCoop Blockout Studio',
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -51,20 +72,57 @@ function loadSettings(): CompilerSettings {
   }
 }
 
-// ---------- Steam auto-detect ----------
+// ---------- game detection & Game Studio ----------
 
-const STEAM_GAMES: { dir: string; label: string; game: string; exe: string }[] = [
-  { dir: 'Half-Life 2', label: 'Half-Life 2', game: 'hl2', exe: 'hl2.exe' },
-  { dir: 'Half-Life 2 Deathmatch', label: 'Half-Life 2: Deathmatch', game: 'hl2mp', exe: 'hl2.exe' },
-  { dir: 'Source SDK Base 2013 Singleplayer', label: 'Source SDK Base 2013 SP', game: 'hl2', exe: 'hl2.exe' },
-  { dir: 'Source SDK Base 2013 Multiplayer', label: 'Source SDK Base 2013 MP', game: 'hl2mp', exe: 'hl2.exe' },
-  { dir: 'Counter-Strike Source', label: 'Counter-Strike: Source', game: 'cstrike', exe: 'hl2.exe' }
-];
+const realEnv = (): Env => ({
+  ext: process.platform === 'win32' ? '.exe' : '',
+  path: nodePath,
+  fs: {
+    exists: (p) => existsSync(p),
+    listDirs: (p) => {
+      try {
+        return readdirSync(p, { withFileTypes: true })
+          .filter((d) => d.isDirectory())
+          .map((d) => d.name);
+      } catch {
+        return [];
+      }
+    }
+  }
+});
 
 function steamLibraries(): string[] {
   const roots = new Set<string>();
-  const pf = [process.env['ProgramFiles(x86)'], process.env['ProgramFiles'], 'C:\\Program Files (x86)', 'C:\\Program Files'];
+  const pf = [
+    process.env['ProgramFiles(x86)'],
+    process.env['ProgramFiles'],
+    'C:\\Program Files (x86)',
+    'C:\\Program Files',
+    'C:\\Games',
+    'D:\\Games'
+  ];
   for (const p of pf) if (p) roots.add(join(p, 'Steam'));
+  for (const d of ['C:', 'D:', 'E:', 'F:']) {
+    roots.add(`${d}\\Steam`);
+    roots.add(`${d}\\SteamLibrary`);
+  }
+  if (process.platform === 'win32') {
+    try {
+      const reg = execFileSync('reg', ['query', 'HKCU\\Software\\Valve\\Steam', '/v', 'SteamPath'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 1500
+      });
+      const m = reg.match(/SteamPath\s+REG_SZ\s+(.+)/i);
+      if (m?.[1]) roots.add(m[1].trim().replace(/\//g, '\\'));
+    } catch {
+      /* registry unavailable */
+    }
+  } else {
+    const home = homedir();
+    roots.add(join(home, '.steam', 'steam'));
+    roots.add(join(home, '.local', 'share', 'Steam'));
+  }
   for (const root of [...roots]) {
     try {
       const vdf = readFileSync(join(root, 'steamapps', 'libraryfolders.vdf'), 'utf8');
@@ -76,18 +134,232 @@ function steamLibraries(): string[] {
   return [...roots];
 }
 
-function detectSteam(): SteamGame[] {
-  const ext = process.platform === 'win32' ? '.exe' : '';
-  const found: SteamGame[] = [];
-  for (const lib of steamLibraries())
-    for (const g of STEAM_GAMES) {
-      const root = join(lib, 'steamapps', 'common', g.dir);
-      const binDir = join(root, 'bin');
-      const gameDir = join(root, g.game);
-      if (existsSync(join(binDir, 'vbsp' + ext)) && existsSync(join(gameDir, 'gameinfo.txt')))
-        found.push({ label: g.label, binDir, gameDir, gameExe: join(root, g.exe) });
+const detectSteam = (): SteamGame[] => findGames(steamLibraries(), realEnv());
+
+async function pickGameFolder(win: BrowserWindow | null): Promise<ResolveResult | null> {
+  const opts: Electron.OpenDialogOptions = {
+    title: 'Pick your game or mod folder (or the Steam game folder)',
+    properties: ['openDirectory']
+  };
+  const r = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+  if (r.canceled || r.filePaths.length === 0) return null;
+  return resolveGameFolder(r.filePaths[0], realEnv(), detectSteam());
+}
+
+const mapSlug = (n: string): string => n.toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/^_+|_+$/g, '') || 'srcoop_map';
+
+function writeChapterConfigs(gameDir: string, startMap: string, menuBgMap?: string): void {
+  const cfgDir = join(gameDir, 'cfg');
+  const scriptsDir = join(gameDir, 'scripts');
+  mkdirSync(cfgDir, { recursive: true });
+  mkdirSync(scriptsDir, { recursive: true });
+  writeFileSync(join(cfgDir, 'chapter1.cfg'), `map ${startMap}\n`, 'utf8');
+  if (menuBgMap) {
+    writeFileSync(
+      join(scriptsDir, 'chapterbackgrounds.txt'),
+      `"chapters"\n{\n\t1\t"${menuBgMap}"\n}\n"BackgroundMaps"\n{\n\t1\t"${menuBgMap}"\n}\n`,
+      'utf8'
+    );
+  }
+}
+
+/**
+ * Full Game Studio Mod Scaffolder:
+ * Creates a standalone, bootable Source Engine game in `steamapps/sourcemods/<slug>` (or `req.parentDir`),
+ * complete with working `gameinfo.txt` (`gamebin` + VPK mounts), `cfg/chapter1.cfg`, `scripts/chapterbackgrounds.txt`,
+ * `materials/srcoop/`, `maps/`, `maps_src/`, and a genre-tailored playable starter map (`ch1_start.srcoop.json`)!
+ */
+function createGame(reqIn: string | CreateGameRequest): CreateGameResult {
+  const req: CreateGameRequest = typeof reqIn === 'string' ? { name: reqIn, template: 'story' } : reqIn;
+  const known = detectSteam();
+  const nonMods = known.filter((g) => !g.label.startsWith('Mod:'));
+  const wantMp = req.template === 'coop';
+  const base =
+    (wantMp ? nonMods.find((g) => /MP|Deathmatch/i.test(g.label)) : nonMods.find((g) => /2013 SP|Half-Life 2$/i.test(g.label))) ??
+    nonMods[0];
+
+  const title = safeGameName(String(req.name ?? ''));
+  if (!title) return { game: null, notes: ['Type a name for your game first.'] };
+  if (!base) {
+    return {
+      game: null,
+      notes: ['Install "Source SDK Base 2013 Singleplayer" (or Half-Life 2) from Steam first: a new game uses its engine and compiler tools.']
+    };
+  }
+
+  const slug = gameSlug(title);
+  const template: GameTemplate = req.template ?? 'story';
+  const author = safeGameName(req.author ?? '') || 'Indie Developer';
+  const parent =
+    req.parentDir?.trim() ||
+    join(steamLibraries().find((l) => existsSync(join(l, 'steamapps'))) ?? steamLibraries()[0], 'steamapps', 'sourcemods');
+  const dir = join(parent, slug);
+  const startMap = 'ch1_start';
+  const starterPath = join(dir, 'maps_src', `${startMap}.srcoop.json`);
+
+  if (existsSync(join(dir, 'gameinfo.txt'))) {
+    const existing = resolveGameFolder(dir, realEnv(), known);
+    let starterMap: string | undefined;
+    try {
+      if (existsSync(starterPath)) starterMap = readFileSync(starterPath, 'utf8');
+    } catch {
+      /* ignore */
     }
-  return found;
+    existing.notes.unshift(`Opened existing game folder: ${dir}`);
+    return { ...existing, starterMap, starterMapPath: existsSync(starterPath) ? starterPath : undefined };
+  }
+
+  try {
+    for (const sub of ['maps', 'maps_src', 'cfg', 'scripts', 'resource', 'materials/srcoop', 'sound', 'models']) {
+      mkdirSync(join(dir, sub), { recursive: true });
+    }
+    const baseFolder = basename(base.gameDir).toLowerCase();
+    const gameInfo = makeGameInfo('', title, {
+      author,
+      template,
+      appId: base.appId,
+      baseGameFolder: baseFolder
+    });
+    writeFileSync(join(dir, 'gameinfo.txt'), gameInfo, 'utf8');
+    writeFileSync(
+      join(dir, 'cfg', 'game.cfg'),
+      `// ${title} — Game Configuration\nhostname "${title}"\nsv_lan 0\n`,
+      'utf8'
+    );
+    writeFileSync(
+      join(dir, 'cfg', 'autoexec.cfg'),
+      `// ${title} — Autoexec\ncon_enable 1\n`,
+      'utf8'
+    );
+    writeChapterConfigs(dir, startMap, startMap);
+
+    const starterScene = buildStarterScene(templateStarterKind(template), `${title}: Chapter 1`);
+    const starterJson = JSON.stringify(starterScene, null, 2);
+    writeFileSync(starterPath, starterJson, 'utf8');
+
+    writeFileSync(
+      join(dir, 'srcoop.project.json'),
+      JSON.stringify({ title, author, slug, template, startMap, menuBgMap: startMap, createdAt: Date.now() }, null, 2),
+      'utf8'
+    );
+  } catch (e) {
+    return { game: null, notes: [`Cannot create ${dir}: ${(e as Error).message}`] };
+  }
+
+  const r = resolveGameFolder(dir, realEnv(), known);
+  r.notes.unshift(
+    `Created standalone Source game "${title}" in: ${dir}`,
+    `Starter map created: ${starterPath} (press F5 / Compile & Run to play right away! Restart Steam later for the game to appear in your Steam Library).`
+  );
+  return { ...r, starterMap: readFileSync(starterPath, 'utf8'), starterMapPath: starterPath };
+}
+
+function getProjectInfo(): ProjectInfo | null {
+  const s = loadSettings();
+  if (!s.gameDir || !existsSync(join(s.gameDir, 'gameinfo.txt'))) return null;
+  const gameDir = s.gameDir;
+  const slug = basename(gameDir);
+  let title = slug;
+  let startMap = '';
+  let menuBgMap = '';
+
+  try {
+    const gi = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
+    const m = gi.match(/^\s*game\s+"([^"]+)"/im);
+    if (m?.[1]) title = m[1];
+  } catch {
+    /* ignore */
+  }
+  try {
+    const ch1 = readFileSync(join(gameDir, 'cfg', 'chapter1.cfg'), 'utf8');
+    const m = ch1.match(/^\s*map\s+([a-z0-9_\-]+)/im);
+    if (m?.[1]) startMap = m[1].toLowerCase();
+  } catch {
+    /* ignore */
+  }
+  try {
+    const bg = readFileSync(join(gameDir, 'scripts', 'chapterbackgrounds.txt'), 'utf8');
+    const m = bg.match(/\b1\s+"([^"]+)"/);
+    if (m?.[1]) menuBgMap = m[1].toLowerCase();
+  } catch {
+    /* ignore */
+  }
+
+  const mapSet = new Map<string, { hasJson: boolean; hasBsp: boolean }>();
+  const ensure = (n: string): { hasJson: boolean; hasBsp: boolean } => {
+    const k = n.toLowerCase();
+    let v = mapSet.get(k);
+    if (!v) {
+      v = { hasJson: false, hasBsp: false };
+      mapSet.set(k, v);
+    }
+    return v;
+  };
+
+  try {
+    for (const f of readdirSync(join(gameDir, 'maps_src'))) {
+      if (/\.srcoop\.json$|\.json$/i.test(f)) ensure(f.replace(/\.srcoop\.json$|\.json$/i, '')).hasJson = true;
+    }
+  } catch {
+    /* no maps_src yet */
+  }
+  try {
+    for (const f of readdirSync(join(gameDir, 'maps'))) {
+      if (/\.bsp$/i.test(f)) ensure(f.replace(/\.bsp$/i, '')).hasBsp = true;
+    }
+  } catch {
+    /* no maps yet */
+  }
+
+  const maps: ProjectMapEntry[] = [...mapSet.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, info]) => ({
+      name,
+      hasJson: info.hasJson,
+      hasBsp: info.hasBsp,
+      isStart: name === startMap,
+      isMenuBg: name === menuBgMap
+    }));
+
+  let customMaterials: CustomMatInfo[] = [];
+  try {
+    const raw = JSON.parse(readFileSync(join(gameDir, 'materials', 'srcoop', 'srcoop_materials.json'), 'utf8'));
+    if (Array.isArray(raw)) customMaterials = raw;
+  } catch {
+    /* none yet */
+  }
+
+  return { gameDir, title, slug, startMap, menuBgMap, maps, customMaterials };
+}
+
+function createCustomMaterial(req: CustomMatRequest): CustomMatInfo {
+  const s = loadSettings();
+  if (!s.gameDir || !existsSync(s.gameDir)) throw new Error('Configure or create a game first.');
+  const clean = mapSlug(req.name);
+  const matDir = join(s.gameDir, 'materials', 'srcoop');
+  mkdirSync(matDir, { recursive: true });
+  const vmtPath = join(matDir, `${clean}.vmt`);
+  writeFileSync(vmtPath, makeCustomVmt(req), 'utf8');
+
+  const material = `SRCOOP/${clean.toUpperCase()}`;
+  const entry: CustomMatInfo = {
+    material,
+    color: /^#[0-9a-f]{6}$/i.test(req.color) ? req.color : '#8899aa',
+    pattern: req.pattern,
+    surfaceprop: req.surfaceprop || 'concrete'
+  };
+
+  const manifestPath = join(matDir, 'srcoop_materials.json');
+  let list: CustomMatInfo[] = [];
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    if (Array.isArray(parsed)) list = parsed;
+  } catch {
+    /* create fresh */
+  }
+  list = [entry, ...list.filter((x) => x.material !== material)];
+  writeFileSync(manifestPath, JSON.stringify(list, null, 2), 'utf8');
+  return entry;
 }
 
 // ---------- compile & run ----------
@@ -125,10 +397,9 @@ function runStep(exe: string, args: string[], log: (t: string) => void): Promise
 }
 
 const splitArgs = (s: string): string[] => (s.match(/"[^"]*"|\S+/g) ?? []).map((a) => a.replace(/^"|"$/g, ''));
-const mapSlug = (n: string): string => n.toLowerCase().replace(/[^a-z0-9_]/g, '_') || 'srcoop_map';
 
 interface PresetDef {
-  vvis: string[] | null; // null = skip vvis
+  vvis: string[] | null;
   vrad: string[];
 }
 const PRESETS: Record<Preset, PresetDef> = {
@@ -150,19 +421,21 @@ function readLeak(base: string): V3[] | null {
   return null;
 }
 
-function launchGame(s: CompilerSettings, name: string, log: (t: string) => void): void {
+function launchGame(s: CompilerSettings, name: string | null, log: (t: string) => void): boolean {
   if (!s.gameExe || !existsSync(s.gameExe)) {
     log('Game exe is not set, skipping launch.\n');
-    return;
+    return false;
   }
-  const g = spawn(s.gameExe, ['-game', s.gameDir, ...splitArgs(s.launchArgs), '+map', name], {
+  const mapArgs = name ? ['+map', name] : [];
+  const g = spawn(s.gameExe, ['-game', s.gameDir, ...splitArgs(s.launchArgs), ...mapArgs], {
     cwd: dirname(s.gameExe),
     detached: true,
     stdio: 'ignore'
   });
   g.on('error', (err) => log(`Launch failed: ${err.message}\n`));
   g.unref();
-  log(`Launching game: +map ${name}\n`);
+  log(name ? `Launching game: +map ${name}\n` : `Launching game main menu: -game "${s.gameDir}"\n`);
+  return true;
 }
 
 async function compile(req: CompileRequest, log: (t: string) => void): Promise<CompileResult> {
@@ -181,7 +454,7 @@ async function compile(req: CompileRequest, log: (t: string) => void): Promise<C
   const ext = process.platform === 'win32' ? '.exe' : '';
   const tools = ['vbsp', 'vvis', 'vrad'].map((n) => join(s.binDir, n + ext));
   if (!s.binDir || !s.gameDir || tools.some((t) => !existsSync(t))) {
-    log('Set "Bin dir" (with vbsp/vvis/vrad) and "Game dir" in Settings first (Settings -> Auto-detect Steam).\n');
+    log('The game is not set up yet (or its folders moved). Open Settings -> Change game... and pick one.\n');
     return fail;
   }
   if (!existsSync(join(s.gameDir, 'gameinfo.txt'))) {
@@ -239,7 +512,7 @@ async function compile(req: CompileRequest, log: (t: string) => void): Promise<C
 }
 
 // ---------- embedded co-op server ----------
-// Binary frames: 0 = Yjs update, 1 = awareness JSON, 2 = chat JSON, 3 = ping JSON, 4 = hello JSON (client only).
+// Binary frames: 0 = Yjs update, 1 = awareness JSON, 2 = chat JSON, 3 = ping JSON, 4 = hello JSON (client only), 5 = initial welcome sync.
 
 let wss: WebSocketServer | null = null;
 
@@ -266,10 +539,17 @@ function hostStop(): void {
 
 const PROTOCOL = 2;
 
-function hostStart(port: number, password: string): Promise<HostInfo> {
+function hostStart(port: number, password: string, initialUpdate?: Uint8Array): Promise<HostInfo> {
   hostStop();
   return new Promise((resolve, reject) => {
     const doc = new Y.Doc();
+    if (initialUpdate && initialUpdate.byteLength > 0) {
+      try {
+        Y.applyUpdate(doc, new Uint8Array(initialUpdate));
+      } catch {
+        /* ignore malformed seed */
+      }
+    }
     const server = new WebSocketServer({ host: '0.0.0.0', port, maxPayload: 16 * 1024 * 1024 });
     const authed = new WeakSet<WebSocket>();
     server.on('error', (err) => reject(err));
@@ -281,9 +561,9 @@ function hostStart(port: number, password: string): Promise<HostInfo> {
       ws.on('error', () => ws.terminate());
       const admit = (): void => {
         authed.add(ws);
-        ws.send(frame(0, Y.encodeStateAsUpdate(doc)), { binary: true });
+        // Frame 5 = authoritative room snapshot (guest swaps to a fresh Y.Doc before applying!)
+        ws.send(frame(5, Y.encodeStateAsUpdate(doc)), { binary: true });
       };
-      // Anyone who never says hello is dropped (also covers a password-less port scan).
       const timer = setTimeout(() => {
         if (!authed.has(ws)) ws.close(4001, 'no hello');
       }, 4000);
@@ -362,6 +642,45 @@ function registerIpc(): void {
     writeFileSync(settingsPath(), JSON.stringify({ ...DEFAULTS, ...s }, null, 2));
   });
   ipcMain.handle('steam:detect', () => detectSteam());
+  ipcMain.handle('game:pick', (e) => pickGameFolder(winOf(e.sender)));
+  ipcMain.handle('game:create', (_e, req: string | CreateGameRequest) => createGame(req));
+
+  ipcMain.handle('project:info', () => getProjectInfo());
+  ipcMain.handle('project:open-map', async (_e, name: string): Promise<FileResult | null> => {
+    const s = loadSettings();
+    if (!s.gameDir) return null;
+    const slug = mapSlug(name);
+    const p1 = join(s.gameDir, 'maps_src', `${slug}.srcoop.json`);
+    if (existsSync(p1)) return { path: p1, content: await readFile(p1, 'utf8') };
+    const p2 = join(s.gameDir, 'maps_src', `${slug}.json`);
+    if (existsSync(p2)) return { path: p2, content: await readFile(p2, 'utf8') };
+    return null;
+  });
+  ipcMain.handle('project:save-map', async (_e, name: string, content: string): Promise<string | null> => {
+    const s = loadSettings();
+    if (!s.gameDir) return null;
+    const slug = mapSlug(name);
+    const dir = join(s.gameDir, 'maps_src');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, `${slug}.srcoop.json`);
+    await writeFile(target, content, 'utf8');
+    return target;
+  });
+  ipcMain.handle('project:set-start', (_e, name: string, alsoMenuBg: boolean): ProjectInfo | null => {
+    const s = loadSettings();
+    if (!s.gameDir || !existsSync(s.gameDir)) return null;
+    const slug = mapSlug(name);
+    writeChapterConfigs(s.gameDir, slug, alsoMenuBg ? slug : undefined);
+    return getProjectInfo();
+  });
+  ipcMain.handle('project:create-mat', (_e, req: CustomMatRequest) => createCustomMaterial(req));
+  ipcMain.handle('project:launch-menu', (e) => {
+    const s = loadSettings();
+    if (!s.gameDir) return false;
+    return launchGame(s, null, (t) => {
+      if (!e.sender.isDestroyed()) e.sender.send('compile-log', t);
+    });
+  });
 
   ipcMain.handle('compile', (e, req: CompileRequest) =>
     compile(req, (t) => {
@@ -389,7 +708,9 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle('host:start', (_e, port: number, password: string) => hostStart(port, String(password ?? '')));
+  ipcMain.handle('host:start', (_e, port: number, password: string, initialUpdate?: Uint8Array) =>
+    hostStart(port, String(password ?? ''), initialUpdate)
+  );
   ipcMain.handle('host:stop', () => hostStop());
 }
 

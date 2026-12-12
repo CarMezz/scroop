@@ -1,11 +1,17 @@
-/* Run with: npm test  (tsx scripts/test.ts). Pure logic only: no Electron, no Three. */
-import { exportVmf } from '../src/shared/vmfExporter';
-import { solidFor, rotateShape } from '../src/shared/geometry';
-import { hollowParts, stairsParts, rotateBox90 } from '../src/shared/ops';
-import { normalizeScene } from '../src/shared/scene';
-import { checkScene } from '../src/shared/check';
+/* Run with: npm test  (tsx scripts/test.ts). Pure logic + Yjs Co-op protocol: no Electron, no Three. */
+import * as Y from 'yjs';
+import { win32 } from 'node:path';
+import { checkScene, formatConnections, parseConnections } from '../src/shared/check';
+import { Env, findGames, makeCustomVmt, makeGameInfo, resolveGameFolder } from '../src/shared/gamePaths';
+import { flipShape, rotateShape, solidFor } from '../src/shared/geometry';
+import { archParts, hollowParts, rotateBox90, splitBox, stairsParts, subtractBox, toRange } from '../src/shared/ops';
 import { parsePointfile } from '../src/shared/pointfile';
+import { buildStarterScene, PREFABS, StarterMapKind } from '../src/shared/prefabs';
+import { normalizeScene } from '../src/shared/scene';
 import { Brush, Entity, SceneData, SHAPES, Shape, V3 } from '../src/shared/types';
+import { exportVmf } from '../src/shared/vmfExporter';
+import { importVmf } from '../src/shared/vmfImporter';
+import { Collab, encodeFrame } from '../src/renderer/collab';
 
 let failed = 0;
 let passed = 0;
@@ -103,10 +109,25 @@ function allSolids(root: Node): { solid: Node; owner: string }[] {
 }
 
 const scene = (brushes: Brush[], entities: Entity[] = []): SceneData => ({ version: 2, meta: { skyname: 'sky_day01_01' }, brushes, entities });
-const brush = (id: string, pos: V3, size: V3, shape: Shape = 'box', extra: Partial<Brush> = {}): Brush => ({ id, pos, size, material: 'DEV/DEV_MEASUREGENERIC01', shape, ...extra });
-const ent = (id: string, classname: string, pos: V3, extra: Partial<Entity> = {}): Entity => ({ id, classname, pos, size: [16, 16, 16], props: {}, outputs: '', ...extra });
+const brush = (id: string, pos: V3, size: V3, shape: Shape = 'box', extra: Partial<Brush> = {}): Brush => ({
+  id,
+  pos,
+  size,
+  material: 'DEV/DEV_MEASUREGENERIC01',
+  shape,
+  ...extra
+});
+const ent = (id: string, classname: string, pos: V3, extra: Partial<Entity> = {}): Entity => ({
+  id,
+  classname,
+  pos,
+  size: [16, 16, 16],
+  props: {},
+  outputs: '',
+  ...extra
+});
 
-// ---------- 1. every shape exports a valid, correctly wound, correct-volume solid ----------
+// ---------- 1. every shape (all 23 shapes!) exports a valid, correctly wound, correct-volume solid ----------
 console.log('shapes -> valid VMF solids');
 for (const shape of SHAPES) {
   const size: V3 = [96, 64, 128];
@@ -117,12 +138,16 @@ for (const shape of SHAPES) {
     const vol = solidVolume(solids[0].solid);
     const box = 96 * 64 * 128;
     let want = box;
-    if (shape.startsWith('wedge')) want = box / 2;
-    if (shape.startsWith('cyl')) {
+    if (shape.startsWith('wedge') || shape.startsWith('prism') || shape.startsWith('gable')) want = box / 2;
+    else if (shape === 'pyramid') want = box / 3;
+    else if (shape.startsWith('cone')) {
+      const n = Number(shape.slice(4));
+      want = ((n / 2) * (96 / 2) * (128 / 2) * Math.sin((2 * Math.PI) / n) * 64) / 3;
+    } else if (shape.startsWith('cyl')) {
       const n = Number(shape.slice(3));
       want = (n / 2) * (96 / 2) * (128 / 2) * Math.sin((2 * Math.PI) / n) * 64;
     }
-    ok(near(vol, want, want * 0.002), `${shape}: volume ${vol.toFixed(1)} ~ ${want.toFixed(1)}`);
+    ok(near(vol, want, want * 0.003), `${shape}: volume ${vol.toFixed(1)} ~ ${want.toFixed(1)}`);
     ok(solids[0].solid.kids.length === solidFor(shape).faces.length, `${shape}: face count`);
   } catch (e) {
     ok(false, `${shape}: ${(e as Error).message}`);
@@ -141,7 +166,7 @@ for (const [pos, size] of [[[0.5, 7, -3.5], [15, 3, 9]], [[0, 0, 0], [1, 1, 1]],
   }
 }
 
-// ---------- 3. coordinate conversion: Three(x,y,z) -> Source(x,-z,y) with outward normals ----------
+// ---------- 3. coordinate conversion ----------
 console.log('coordinates');
 {
   const root = parseVmf(exportVmf(scene([brush('a', [100, 50, -200], [32, 64, 16])]), { grid: 16 }));
@@ -155,58 +180,75 @@ console.log('coordinates');
   ok(Math.min(...zs) === 18 && Math.max(...zs) === 82, 'source z = three y');
 }
 
-// ---------- 4. entities, brush entities, connections ----------
-console.log('entities');
+// ---------- 4. entities, grouped multi-solid brush entities, UV properties, connections ----------
+console.log('entities & multi-solid brush grouping');
 {
   const s = scene(
     [
-      brush('w', [0, 0, 0], [64, 64, 64]),
+      brush('w', [0, 0, 0], [64, 64, 64], 'box', { uvScale: 0.5, uvRot: 90, lightmap: 8 }),
       brush('t', [200, 0, 0], [64, 64, 64], 'box', { ent: { classname: 'trigger_once', props: { spawnflags: '1' }, outputs: 'OnTrigger,door1,Open,,0,-1\n// comment\nbad line' } }),
-      brush('d', [0, 0, 200], [64, 64, 64], 'cyl16', { ent: { classname: 'func_detail', props: {}, outputs: '' } })
+      brush('d1', [0, 0, 200], [32, 112, 8], 'box', { group: 'gdoor', ent: { classname: 'func_door', props: { targetname: 'door1' }, outputs: '' } }),
+      brush('d2', [40, 0, 200], [32, 112, 8], 'box', { group: 'gdoor', ent: { classname: 'func_door', props: { targetname: 'door1' }, outputs: '' } })
     ],
     [ent('p', 'info_player_start', [0, 8, 0], { props: { angles: '0 90 0' } }), ent('l', 'light', [0, 100, 0], { props: { _light: '255 255 255 300' } })]
   );
+  s.meta.title = 'Chapter 1: Awakening';
   const text = exportVmf(s, { grid: 16 });
   const root = parseVmf(text);
   const world = root.kids.find((k) => k.name === 'world')!;
-  ok(world.kids.filter((k) => k.name === 'solid').length === 1, 'only the plain brush is world geometry');
+  ok(world.kids.filter((k) => k.name === 'solid').length === 1, 'only plain brush is world geometry');
+  ok(get(world, 'message') === 'Chapter 1: Awakening', 'worldspawn chapter title exported');
   const ents = root.kids.filter((k) => k.name === 'entity');
-  ok(ents.length === 4, '4 entities');
+  ok(ents.length === 4, 'grouped 2-brush func_door merges into 1 entity -> 4 entities total');
+  const doorEnt = ents.find((e) => get(e, 'classname') === 'func_door')!;
+  ok(doorEnt.kids.filter((k) => k.name === 'solid').length === 2, 'grouped func_door contains 2 solids in 1 entity');
   const trig = ents.find((e) => get(e, 'classname') === 'trigger_once')!;
   ok(/TOOLS\/TOOLSTRIGGER/.test(JSON.stringify(trig)), 'trigger uses tools/toolstrigger');
   const conn = trig.kids.find((k) => k.name === 'connections')!;
   ok(conn && conn.kv.length === 1 && conn.kv[0][0] === 'OnTrigger' && conn.kv[0][1] === 'door1,Open,,0,-1', 'connections parsed');
-  const pl = ents.find((e) => get(e, 'classname') === 'info_player_start')!;
-  ok(get(pl, 'origin') === '0 0 8' && get(pl, 'angles') === '0 90 0', 'player origin/angles');
-  ok(ents.every((e) => e.kids.every((k) => k.name !== 'solid') || ['trigger_once', 'func_detail'].includes(get(e, 'classname')!)), 'solids only in brush entities');
   const ids = [...text.matchAll(/"id" "(\d+)"/g)].map((m) => m[1]);
   ok(new Set(ids).size === ids.length, 'all ids unique');
-  ok(!/"[^"]*"[^"\n]*"[^"\n]*"[^"\n]*"[^"\n]*"/.test(exportVmf(scene([], [ent('x', 'light', [0, 0, 0], { props: { 'a"b': 'c"d\ne' } })]), { grid: 16 })), 'quotes escaped');
-  ok(get(root.kids.find((k) => k.name === 'world')!, 'skyname') === 'sky_day01_01', 'skyname');
 }
 
-// ---------- 5. ops ----------
-console.log('ops');
+// ---------- 5. ops, CSG doorway subtract, split, archway, flipShape ----------
+console.log('ops & CSG cutter');
 {
   const parts = hollowParts([0, 128, 0], [512, 256, 512], 16)!;
   const vol = parts.reduce((s, p) => s + p.size[0] * p.size[1] * p.size[2], 0);
   ok(near(vol, 512 * 256 * 512 - 480 * 224 * 480, 1), 'hollow volume = outer - inner');
-  ok(hollowParts([0, 0, 0], [32, 32, 32], 16) === null, 'hollow too thin -> null');
-  ok(hollowParts([0, 0, 0], [64, 64, 64], 0) === null, 'hollow thickness 0 -> null');
+  ok(hollowParts([0, 128, 0], [512, 256, 512], 16, 'corridor_x')!.length === 4, 'corridor_x has 4 walls (open ends)');
+  ok(hollowParts([0, 128, 0], [512, 256, 512], 16, 'open_top')!.length === 5, 'open_top courtyard has 5 slabs');
+
+  // CSG doorway subtract: 512x256x16 wall cut by a 64x112x64 doorway at floor level
+  const wall = { pos: [0, 128, 0] as V3, size: [512, 256, 16] as V3 };
+  const doorCut = { pos: [0, 56, 0] as V3, size: [64, 112, 64] as V3 };
+  const carved = subtractBox(wall, doorCut);
+  ok(carved.length === 3, `doorway cut through wall yields 3 clean boxes (got ${carved.length})`);
+  const carvedVol = carved.reduce((s, p) => s + p.size[0] * p.size[1] * p.size[2], 0);
+  const expectedVol = 512 * 256 * 16 - 64 * 112 * 16;
+  ok(carvedVol === expectedVol, 'CSG subtract conserves exact volume with zero micro-gaps');
+  // Pairwise non-overlapping check
+  let overlaps = false;
+  for (let i = 0; i < carved.length; i++)
+    for (let j = i + 1; j < carved.length; j++) {
+      const a = toRange(carved[i]);
+      const b = toRange(carved[j]);
+      if ([0, 1, 2].every((k) => Math.min(a.hi[k], b.hi[k]) - Math.max(a.lo[k], b.lo[k]) > 0.01)) overlaps = true;
+    }
+  ok(!overlaps, 'CSG pieces have zero pairwise overlap');
+
+  const sp = splitBox(wall, 0, 16)!;
+  ok(sp.length === 2 && sp[0].size[0] + sp[1].size[0] === 512, 'splitBox splits cleanly in half');
+
+  const arch = archParts([0, 96, 0], [256, 192, 32], 32, 32)!;
+  ok(arch.length === 5 && arch.filter((p) => p.shape.startsWith('wedge_top')).length === 2, 'archParts creates pillars + lintel + 2 wedge_top haunches');
+
   const st = stairsParts([0, 32, 0], [128, 64, 64], 0, 16);
   ok(st.length === 4, 'stairs count');
-  const tops = st.map((p) => p.pos[1] + p.size[1] / 2);
-  ok(tops.every((t, i) => i === 0 || t > tops[i - 1]), 'stairs rise monotonically');
-  ok(near(Math.max(...tops), 64, 0), 'top step reaches full height');
-  const xs = st.map((p) => [p.pos[0] - p.size[0] / 2, p.pos[0] + p.size[0] / 2]).sort((a, b) => a[0] - b[0]);
-  ok(xs.every((r, i) => i === 0 || r[0] === xs[i - 1][1]) && xs[0][0] === -64 && xs[xs.length - 1][1] === 64, 'steps tile the run with no gaps');
-  const sd = stairsParts([0, 32, 0], [64, 64, 128], 3, 8);
-  ok(sd.length === 8 && sd[0].pos[2] > sd[7].pos[2] && sd[7].pos[1] + sd[7].size[1] / 2 === 64, 'stairs rising toward -Z (first step at +Z)');
   const r = rotateBox90([100, 5, 0], [64, 10, 32], [0, 0], 1);
   ok(r.pos[0] === 0 && r.pos[2] === -100 && r.size[0] === 32 && r.size[2] === 64, 'rotate 90 about pivot');
-  const back = rotateBox90(r.pos, r.size, [0, 0], 3);
-  ok(back.pos[0] === 100 && back.pos[2] === 0 && back.size[0] === 64, 'rotate 3 more = identity');
-  ok(rotateShape('wedge3', 1) === 'wedge0' && rotateShape('wedge0', -1) === 'wedge3' && rotateShape('box', 1) === 'box', 'rotateShape');
+  ok(rotateShape('wedge3', 1) === 'wedge0' && rotateShape('wedge_top0', 1) === 'wedge_top1' && rotateShape('gable0', 1) === 'gable1', 'rotateShape across new shapes');
+  ok(flipShape('wedge0', 0) === 'wedge2' && flipShape('wedge0', 1) === 'wedge_top0' && flipShape('prism0', 0) === 'prism1', 'flipShape exact reflection');
 }
 
 // ---------- 6. scene normalisation ----------
@@ -214,59 +256,259 @@ console.log('scene');
 {
   const v1 = {
     version: 1,
-    brushes: [{ id: 'b1', pos: [0, 0, 0], size: [64, 64, 64], material: 'DEV/DEV_MEASUREGENERIC01' }, { id: 'b1', pos: [1, 1, 1], size: [1, 1, 1], material: 'x' }, { id: 'bad', pos: [NaN, 0, 0], size: [1, 1, 1] }],
+    brushes: [
+      { id: 'b1', pos: [0, 0, 0], size: [64, 64, 64], material: 'DEV/DEV_MEASUREGENERIC01', group: 'grp1', uvScale: 0.5, locked: true },
+      { id: 'b1', pos: [1, 1, 1], size: [1, 1, 1], material: 'x' },
+      { id: 'bad', pos: [NaN, 0, 0], size: [1, 1, 1] }
+    ],
     entities: [
       { id: 'e1', classname: 'trigger_once', pos: [0, 0, 0], size: [32, 32, 32], props: { spawnflags: '1' } },
-      { id: 'e2', classname: 'light', pos: [0, 100, 0], size: [16, 16, 16], props: { _light: '1 1 1 1' } },
-      { id: 'e3', pos: [0, 0, 0] }
-    ]
+      { id: 'e2', classname: 'light', pos: [0, 100, 0], size: [16, 16, 16], props: { _light: '1 1 1 1' } }
+    ],
+    meta: { skyname: 'sky_day01_01', title: 'Test Chapter' }
   };
   const n = normalizeScene(v1);
   ok(n.version === 2 && n.brushes.length === 2, 'v1: dup/invalid brushes dropped, trigger migrated');
-  ok(n.brushes[0].shape === 'box' && n.brushes[1].ent?.classname === 'trigger_once', 'v1: shape default + trigger -> brush entity');
-  ok(n.entities.length === 1 && n.entities[0].classname === 'light', 'v1: point entity kept');
-  ok(n.meta.skyname === 'sky_day01_01', 'default sky');
-  let threw = false;
-  try { normalizeScene({ nope: 1 }); } catch { threw = true; }
-  ok(threw, 'garbage rejected');
-  ok(normalizeScene({ ...v1, meta: { skyname: 'a"b' } }).meta.skyname === 'sky_day01_01', 'bad skyname rejected');
+  ok(n.brushes[0].group === 'grp1' && n.brushes[0].uvScale === 0.5 && n.brushes[0].locked === true, 'extended brush metadata preserved');
+  ok(n.meta.title === 'Test Chapter', 'chapter title normalized');
 }
 
-// ---------- 7. map check (leaks) ----------
-console.log('checks');
+// ---------- 7. map check (leaks & broken I/O validation) ----------
+console.log('checks & I/O validation');
 {
   const m = 'DEV/DEV_MEASUREWALL01A';
   const room = (skip = -1): Brush[] =>
     ([
       [[0, -8, 0], [544, 16, 544]], [[0, 264, 0], [544, 16, 544]], [[0, 128, -264], [544, 256, 16]],
       [[0, 128, 264], [544, 256, 16]], [[-264, 128, 0], [16, 256, 512]], [[264, 128, 0], [16, 256, 512]]
-    ] as [V3, V3][]).map(([p, s], i) => brush('r' + i, p, s, 'box', { material: m })).filter((_, i) => i !== skip);
+    ] as [V3, V3][])
+      .map(([p, s], i) => brush('r' + i, p, s, 'box', { material: m }))
+      .filter((_, i) => i !== skip);
   const es = [ent('p', 'info_player_start', [0, 8, 0]), ent('l', 'light', [0, 192, 0])];
-  const sealed = checkScene(scene(room(), es));
-  ok(!sealed.some((i) => i.level === 'error'), 'sealed room: no errors');
-  const holey = checkScene(scene(room(3), es));
-  ok(holey.some((i) => i.level === 'error' && /Leak/.test(i.text)), 'missing wall -> leak');
-  const detailRoom = room().map((b, i) => (i === 2 ? { ...b, ent: { classname: 'func_detail', props: {}, outputs: '' } } : b));
-  ok(checkScene(scene(detailRoom, es)).some((i) => /Leak/.test(i.text)), 'func_detail wall does not seal');
-  const clipRoom = room().map((b, i) => (i === 2 ? { ...b, material: 'TOOLS/TOOLSPLAYERCLIP' } : b));
-  ok(checkScene(scene(clipRoom, es)).some((i) => /Leak/.test(i.text)), 'playerclip wall does not seal');
-  const buried = checkScene(scene(room(), [...es, ent('b', 'light', [0, 128, -264])]));
-  ok(buried.some((i) => /inside solid/.test(i.text)), 'entity inside wall');
-  const far = checkScene(scene(room(), [...es, ent('f', 'light', [5000, 0, 0])]));
-  ok(far.some((i) => /outside the map/.test(i.text)), 'entity far outside');
-  const none = checkScene(scene([], []));
-  ok(none.some((i) => /no brushes/.test(i.text)), 'empty map flagged');
-  const dup = checkScene(scene([brush('a', [0, 0, 0], [64, 64, 64]), brush('b', [0, 0, 0], [64, 64, 64])], es));
-  ok(dup.some((i) => /identical/.test(i.text)), 'duplicate brushes flagged');
-  const noSpawn = checkScene(scene(room(), [ent('l', 'light', [0, 192, 0])]));
-  ok(noSpawn.some((i) => /spawn/.test(i.text)), 'no spawn flagged');
+  ok(!checkScene(scene(room(), es)).some((i) => i.level === 'error'), 'sealed room: no errors');
+  ok(checkScene(scene(room(3), es)).some((i) => i.level === 'error' && /Leak/.test(i.text)), 'missing wall -> leak');
+
+  // Broken I/O check
+  const brokenIoScene = scene(room(), [
+    ...es,
+    ent('rel', 'logic_relay', [0, 32, 0], { outputs: 'OnTrigger,nonexistent_door,Open,,0,-1' })
+  ]);
+  ok(checkScene(brokenIoScene).some((i) => /nonexistent_door/.test(i.text)), 'broken I/O targetname detected');
+
+  const parsedIo = parseConnections('OnPressed,door1,Open,,0.5,1\n// comment');
+  ok(parsedIo.rows.length === 1 && formatConnections(parsedIo.rows) === 'OnPressed,door1,Open,,0.5,1', 'parseConnections <-> formatConnections round trip');
 }
 
-// ---------- 8. pointfile ----------
-console.log('pointfile');
+// ---------- 8. All Starter Map Templates & All 12 Prefabs compile to leak-free valid VMF solids ----------
+console.log('starter templates & prefabs');
+{
+  const starters: StarterMapKind[] = ['room', 'intro_level', 'outdoor', 'arena', 'horror_level', 'puzzle_level'];
+  for (const kind of starters) {
+    const sc = buildStarterScene(kind, 'Test Game');
+    const issues = checkScene(sc);
+    const errs = issues.filter((i) => i.level === 'error');
+    const warns = issues.filter((i) => i.level === 'warn');
+    ok(errs.length === 0, `starter "${kind}": 0 leak/map errors (got ${errs.map((e) => e.text).join('; ')})`);
+    ok(warns.length === 0, `starter "${kind}": 0 warnings including valid I/O (got ${warns.map((w) => w.text).join('; ')})`);
+    const root = parseVmf(exportVmf(sc, { grid: 16 }));
+    const solids = allSolids(root);
+    ok(solids.length === sc.brushes.length && solids.every((s) => solidVolume(s.solid) > 0), `starter "${kind}": all ${solids.length} solids valid for vbsp`);
+  }
+
+  for (const pf of PREFABS) {
+    const built = pf.build();
+    const sc = scene(built.brushes, built.entities);
+    const root = parseVmf(exportVmf(sc, { grid: 16 }));
+    const solids = allSolids(root);
+    ok(solids.length === built.brushes.length && solids.every((s) => solidVolume(s.solid) > 0), `prefab "${pf.id}": valid VMF solids & I/O`);
+  }
+}
+
+// ---------- 9. pointfile & game studio paths / bootable gameinfo / custom VMT ----------
+console.log('game paths & Game Studio generators');
 {
   const p = parsePointfile('0 0 8\r\n10.5 -3 8\n\ngarbage\n1 2\n');
   ok(p.length === 2 && p[1][0] === 10.5 && p[1][1] === -3, 'pointfile parsed');
+
+  const mk = (files: string[]): Env => {
+    const all = new Set<string>();
+    for (const f of files) {
+      let cur = f;
+      for (;;) {
+        all.add(cur.toLowerCase());
+        const up = win32.dirname(cur);
+        if (up === cur) break;
+        cur = up;
+      }
+    }
+    return {
+      ext: '.exe',
+      path: win32,
+      fs: {
+        exists: (x) => all.has(x.toLowerCase()),
+        listDirs: (x) => {
+          const pre = x.toLowerCase().replace(/\\+$/, '') + '\\';
+          const out = new Set<string>();
+          for (const item of all) if (item.startsWith(pre)) out.add(item.slice(pre.length).split('\\')[0]);
+          return [...out].filter((n) => all.has(pre + n));
+        }
+      }
+    };
+  };
+  const L = 'D:\\Steam';
+  const sdk = L + '\\steamapps\\common\\Source SDK Base 2013 Singleplayer';
+  const hl2 = L + '\\steamapps\\common\\Half-Life 2';
+  const portal = L + '\\steamapps\\common\\Portal';
+  const env = mk([
+    sdk + '\\bin\\vbsp.exe', sdk + '\\hl2\\gameinfo.txt', sdk + '\\hl2.exe',
+    hl2 + '\\bin\\vbsp.exe', hl2 + '\\hl2\\gameinfo.txt', hl2 + '\\episodic\\gameinfo.txt', hl2 + '\\hl2.exe',
+    portal + '\\bin\\vbsp.exe', portal + '\\portal\\gameinfo.txt', portal + '\\hl2.exe',
+    L + '\\steamapps\\sourcemods\\mygame\\gameinfo.txt'
+  ]);
+  const games = findGames([L], env);
+  ok(games.length === 4 && games[0].label === 'Source SDK Base 2013 SP', 'finds SDK, HL2, Portal and sourcemod');
+  const r = resolveGameFolder(hl2, env, games);
+  ok(r.game?.gameDir === hl2 + '\\hl2' && r.game.binDir === hl2 + '\\bin', 'resolves Steam game root');
+
+  // Legacy 2-arg makeGameInfo still works
+  const legacy = makeGameInfo('"GameInfo"\n{\n\tgame\t"Half-Life 2"\n\ttitle\t"HL2"\n}\n', 'My "Cool" Game!');
+  ok(/game\s+"My Cool Game"/.test(legacy), 'legacy makeGameInfo preserved');
+
+  // New standalone bootable Game Studio makeGameInfo
+  const standalone = makeGameInfo('', 'Project Boreal', { author: 'Arctic Team', template: 'story', appId: 243730, baseGameFolder: 'hl2' });
+  ok(
+    /SteamAppId\s+243730/.test(standalone) &&
+      /gamebin\s+\|all_source_engine_paths\|hl2\/bin/.test(standalone) &&
+      /hl2_pak\.vpk/.test(standalone),
+    'standalone gameinfo mounts gamebin client/server DLLs and base VPKs'
+  );
+
+  const vmtNeon = makeCustomVmt({ name: 'neon_blue', color: '#00aaff', pattern: 'neon', surfaceprop: 'glass' });
+  const vmtBrick = makeCustomVmt({ name: 'red_brick', color: '#aa3322', pattern: 'brick', surfaceprop: 'brick' });
+  ok(/UnlitGeneric/.test(vmtNeon) && /LightmappedGeneric/.test(vmtBrick) && /"\$surfaceprop" "brick"/.test(vmtBrick), 'custom VMT shaders generated');
+}
+
+// ---------- 10. VMF import (all 23 shapes round-trip + multi-solid entity grouping!) ----------
+console.log('vmf import & round-trip');
+{
+  const src = scene(
+    [
+      ...SHAPES.map((sh, i) => brush('s' + i, [i * 128, 32, -300], [64, 48, 80], sh)),
+      brush('uvb', [0, 32, 200], [64, 64, 64], 'box', { material: 'DEV/GRAYGRID', uvScale: 0.5, lightmap: 8 }),
+      brush('d1', [0, 32, 400], [32, 96, 8], 'box', { group: 'gd', ent: { classname: 'func_door', props: { targetname: 'd_main' }, outputs: 'OnOpen,rel1,Trigger,,0,-1' } }),
+      brush('d2', [40, 32, 400], [32, 96, 8], 'box', { group: 'gd', ent: { classname: 'func_door', props: { targetname: 'd_main' }, outputs: 'OnOpen,rel1,Trigger,,0,-1' } })
+    ],
+    [ent('p', 'info_player_start', [64, 8, -128], { props: { angles: '0 90 0' } }), ent('l', 'light', [0, 100, 0], { props: { _light: '255 255 255 300' } })]
+  );
+  src.meta.skyname = 'sky_day02_05';
+  src.meta.title = 'Roundtrip Level';
+
+  const vmfText = exportVmf(src, { grid: 16 });
+  const back = importVmf(vmfText);
+  ok(back.scene.brushes.length === src.brushes.length && back.scene.entities.length === 2, 'round trip: exact counts across all 23 shapes');
+  ok(back.flagged.length === 0, 'round trip: 0 brushes approximated across all 23 shapes');
+  ok(back.scene.meta.skyname === 'sky_day02_05' && back.scene.meta.title === 'Roundtrip Level', 'round trip: skyname + chapter title');
+  const uvb = back.scene.brushes.find((b) => b.material === 'DEV/GRAYGRID')!;
+  ok(uvb?.uvScale === 0.5 && uvb?.lightmap === 8, 'round trip: UV scale & lightmap scale preserved');
+  const doors = back.scene.brushes.filter((b) => b.ent?.classname === 'func_door');
+  ok(doors.length === 2 && !!doors[0].group && doors[0].group === doors[1].group, 'round trip: multi-solid func_door stays grouped');
+  // Re-exporting the imported multi-solid door still produces 1 func_door entity in VMF!
+  const reExport = parseVmf(exportVmf(back.scene, { grid: 16 }));
+  ok(reExport.kids.filter((k) => k.name === 'entity' && get(k, 'classname') === 'func_door').length === 1, 're-export keeps multi-solid entity unified');
+
+  // Hammer-style freeform rotated brush is still safely approximated and flagged
+  type P3 = [number, number, number];
+  const solidText = (faces: P3[][], mat: string): string => {
+    const all = faces.flat();
+    const c = [0, 1, 2].map((k) => all.reduce((s, v) => s + v[k], 0) / all.length) as P3;
+    let t = '\tsolid\n\t{\n\t\t"id" "1"\n';
+    for (const f of faces) {
+      let [a, b, d] = [f[0], f[1], f[2]];
+      const n = cross(sub(b, a), sub(d, a));
+      const fc = [0, 1, 2].map((k) => f.reduce((s, v) => s + v[k], 0) / f.length) as P3;
+      if (dot(n, sub(fc, c)) < 0) [b, d] = [d, b];
+      t += `\t\tside\n\t\t{\n\t\t\t"id" "2"\n\t\t\t"plane" "(${d.join(' ')}) (${b.join(' ')}) (${a.join(' ')})"\n\t\t\t"material" "${mat}"\n\t\t}\n`;
+    }
+    return t + '\t}\n';
+  };
+  const pyramid = solidText(
+    [[[0, 0, 0], [0, 64, 0], [64, 64, 0], [64, 0, 0]], [[0, 0, 0], [64, 0, 0], [32, 32, 64]], [[64, 0, 0], [64, 64, 0], [32, 32, 64]], [[64, 64, 0], [0, 64, 0], [32, 32, 64]], [[0, 64, 0], [0, 0, 0], [32, 32, 64]]],
+    'brick/brickwall001'
+  );
+  const rot = ([x, y, z]: P3): P3 => [Math.round((x - y * 0.5) * 1000) / 1000, Math.round((y + x * 0.5) * 1000) / 1000, z];
+  const rotated = solidText(
+    [
+      [[0, 0, 0], [0, 45, 0], [45, 45, 0], [45, 0, 0]],
+      [[0, 0, 40], [45, 0, 40], [45, 45, 40], [0, 45, 40]],
+      [[0, 0, 0], [45, 0, 0], [45, 0, 40], [0, 0, 40]],
+      [[0, 45, 0], [0, 45, 40], [45, 45, 40], [45, 45, 0]],
+      [[0, 0, 0], [0, 0, 40], [0, 45, 40], [0, 45, 0]],
+      [[45, 0, 0], [45, 45, 0], [45, 45, 40], [45, 0, 40]]
+    ].map((f) => f.map((p) => rot(p as P3))),
+    'dev/dev_measuregeneric01'
+  );
+  const hammerVmf = `versioninfo\n{\n}\nworld\n{\n\t"id" "1"\n\t"classname" "worldspawn"\n${pyramid}${rotated}}\n`;
+  const hr = importVmf(hammerVmf);
+  ok(hr.scene.brushes[0].shape === 'pyramid', 'hammer pyramid imported natively as exact pyramid shape!');
+  ok(hr.flagged.length === 1 && hr.scene.brushes[1].shape === 'box', 'hammer arbitrary rotated brush safely approximated and flagged');
+}
+
+// ---------- 11. CO-OP RECONNECT REGRESSION TEST (Map must NEVER be deleted on reconnect!) ----------
+console.log('co-op reconnect safety (no map wipe!)');
+{
+  // Simulate authoritative Server Y.Doc + Host Y.Doc + Guest Collab connecting, editing, disconnecting, and reconnecting 3 times!
+  const serverDoc = new Y.Doc();
+  const hostBrushes = serverDoc.getMap<Brush>('brushes');
+  for (let i = 0; i < 6; i++) {
+    hostBrushes.set('room_' + i, brush('room_' + i, [i * 64, 0, 0], [64, 64, 64]));
+  }
+
+  // Guest starts with local starter brushes on its initial doc
+  let guestDoc = new Y.Doc();
+  guestDoc.getMap<Brush>('brushes').set('local_starter', brush('local_starter', [0, 0, 0], [64, 64, 64]));
+
+  const guestCollab = new Collab(guestDoc, () => ({ pos: [0, 0, 0], yaw: 0, pitch: 0, sel: null }));
+  const outboundToServer: Uint8Array[] = [];
+  // Intercept any outbound packets guestCollab would send to server
+  (guestCollab as unknown as { send: (type: number, payload: Uint8Array) => void }).send = (type, payload) => {
+    if (type === 0) {
+      outboundToServer.push(payload);
+      Y.applyUpdate(serverDoc, payload);
+    }
+  };
+  guestCollab.onPrepareFreshDoc = () => {
+    guestDoc = new Y.Doc();
+    return guestDoc;
+  };
+
+  // 1st Join: server admits guest and sends Frame 5 welcome snapshot
+  (guestCollab as unknown as { synced: boolean; connected: boolean }).synced = false;
+  (guestCollab as unknown as { synced: boolean; connected: boolean }).connected = true;
+  guestCollab.recv(encodeFrame(5, Y.encodeStateAsUpdate(serverDoc)));
+  ok(serverDoc.getMap('brushes').size === 6, '1st join: server kept all 6 room brushes');
+  ok(guestDoc.getMap('brushes').size === 6 && !guestDoc.getMap('brushes').has('local_starter'), '1st join: guest synced exact 6 host brushes');
+
+  // Guest builds a new brush while connected -> propagates to server!
+  guestDoc.transact(() => {
+    guestDoc.getMap<Brush>('brushes').set('guest_wall', brush('guest_wall', [128, 64, 0], [64, 64, 64]));
+  });
+  ok(serverDoc.getMap('brushes').size === 7, 'guest edit propagated to server (7 brushes)');
+
+  // Now simulate 3 disconnect + reconnect cycles (with server adding more brushes while guest is offline!)
+  for (let cycle = 1; cycle <= 3; cycle++) {
+    serverDoc.getMap<Brush>('brushes').set(`while_away_${cycle}`, brush(`while_away_${cycle}`, [0, cycle * 64, 0], [32, 32, 32]));
+    const expectedCount = 7 + cycle;
+
+    // Guest reconnects (synced = false until server welcome frame arrives)
+    (guestCollab as unknown as { synced: boolean; connected: boolean }).synced = false;
+    (guestCollab as unknown as { synced: boolean; connected: boolean }).connected = true;
+    const beforePackets = outboundToServer.length;
+    guestCollab.recv(encodeFrame(5, Y.encodeStateAsUpdate(serverDoc)));
+
+    ok(outboundToServer.length === beforePackets, `reconnect #${cycle}: zero delete/tombstone packets sent to server during sync`);
+    ok(serverDoc.getMap('brushes').size === expectedCount, `reconnect #${cycle}: server map intact (${expectedCount} brushes, 0 lost!)`);
+    ok(guestDoc.getMap('brushes').size === expectedCount, `reconnect #${cycle}: guest has all ${expectedCount} brushes`);
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

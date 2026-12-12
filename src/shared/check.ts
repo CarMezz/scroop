@@ -6,12 +6,73 @@ export interface Issue {
   ids: string[];
 }
 
-const SPAWNS = ['info_player_start', 'info_player_coop', 'info_player_deathmatch'];
+export interface ConnectionRow {
+  output: string;
+  target: string;
+  input: string;
+  param: string;
+  delay: string;
+  refires: string;
+}
+
+/** Parses `Output,target,Input,param,delay,refires` lines into structured connection rows. */
+export function parseConnections(outputs: string): { rows: ConnectionRow[]; badLines: string[] } {
+  const rows: ConnectionRow[] = [];
+  const badLines: string[] = [];
+  for (const raw of (outputs ?? '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('//')) continue;
+    const parts = line.split(',');
+    if (parts.length < 3 || !parts[0].trim() || !parts[1].trim() || !parts[2].trim()) {
+      badLines.push(line);
+      continue;
+    }
+    rows.push({
+      output: parts[0].trim(),
+      target: parts[1].trim(),
+      input: parts[2].trim(),
+      param: (parts[3] ?? '').trim(),
+      delay: (parts[4] ?? '0').trim() || '0',
+      refires: (parts[5] ?? '-1').trim() || '-1'
+    });
+  }
+  return { rows, badLines };
+}
+
+export function formatConnections(rows: ConnectionRow[]): string {
+  return rows
+    .filter((r) => r.output.trim() && r.target.trim() && r.input.trim())
+    .map((r) => `${r.output.trim()},${r.target.trim()},${r.input.trim()},${r.param.trim()},${r.delay.trim() || '0'},${r.refires.trim() || '-1'}`)
+    .join('\n');
+}
+
+const SPAWNS = [
+  'info_player_start',
+  'info_player_coop',
+  'info_player_deathmatch',
+  'info_player_terrorist',
+  'info_player_counterterrorist'
+];
 const LIGHTS = ['light', 'light_spot', 'light_environment'];
+const SPECIAL_TARGETS = new Set(['!self', '!activator', '!caller', '!player', '!pvsplayer', '!picker']);
+
+function matchesTarget(pattern: string, names: Set<string>): boolean {
+  if (SPECIAL_TARGETS.has(pattern.toLowerCase())) return true;
+  if (names.has(pattern)) return true;
+  if (pattern.includes('*')) {
+    const re = new RegExp('^' + pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i');
+    for (const n of names) if (re.test(n)) return true;
+  }
+  return false;
+}
 
 /**
- * Approximate map sanity check. Leak detection voxelises the sealing world brushes (boxes, conservatively)
- * and flood-fills from every point entity: a path to the outside is a real leak; tiny gaps may be missed.
+ * Comprehensive map sanity check:
+ * - Missing geometry, player spawns, or lights
+ * - Identical overlapping brushes (z-fighting)
+ * - Broken I/O connections (malformed lines or missing targetname)
+ * - Missing required properties (teleporter target, changelevel map, empty prop model)
+ * - Voxel flood-fill leak detection (honoring func_detail & NON_SEALING materials)
  */
 export function checkScene(s: SceneData): Issue[] {
   const out: Issue[] = [];
@@ -21,17 +82,69 @@ export function checkScene(s: SceneData): Issue[] {
   if (!s.entities.some((e) => LIGHTS.includes(e.classname)))
     out.push({ level: 'warn', text: 'No light entity: the map will compile fullbright.', ids: [] });
 
+  // Z-fighting check (ignore triggers/ladders sharing space with geometry)
   const seen = new Map<string, string>();
   for (const b of s.brushes) {
-    const key = `${b.pos}|${b.size}|${b.shape}`;
+    if (b.ent?.classname.startsWith('trigger_') || b.ent?.classname === 'func_ladder') continue;
+    const key = `${b.pos}|${b.size}|${b.shape}|${b.ent?.classname ?? ''}`;
     const first = seen.get(key);
     if (first) out.push({ level: 'warn', text: 'Two identical brushes overlap (z-fighting).', ids: [first, b.id] });
     else seen.set(key, b.id);
   }
 
+  // Collect all targetnames for I/O validation
+  const names = new Set<string>();
+  for (const b of s.brushes) {
+    const tn = b.ent?.props.targetname?.trim();
+    if (tn) names.add(tn);
+  }
+  for (const e of s.entities) {
+    const tn = e.props.targetname?.trim();
+    if (tn) names.add(tn);
+  }
+
+  const checkIo = (id: string, label: string, outputs: string): void => {
+    const { rows, badLines } = parseConnections(outputs);
+    if (badLines.length) {
+      out.push({ level: 'warn', text: `${label}: malformed connection line "${badLines[0]}" (expected Output,target,Input,param,delay,refires).`, ids: [id] });
+    }
+    for (const r of rows) {
+      if (!matchesTarget(r.target, names)) {
+        out.push({ level: 'warn', text: `${label}: output ${r.output} targets "${r.target}", which does not exist on the map.`, ids: [id] });
+      }
+    }
+  };
+
+  for (const b of s.brushes) {
+    if (!b.ent) continue;
+    checkIo(b.id, b.ent.classname, b.ent.outputs);
+    if (b.ent.classname === 'trigger_teleport') {
+      const tgt = b.ent.props.target?.trim() ?? '';
+      if (!tgt || !matchesTarget(tgt, names))
+        out.push({ level: 'warn', text: `trigger_teleport has no valid destination target${tgt ? ` ("${tgt}")` : ''}.`, ids: [b.id] });
+    }
+    if (b.ent.classname === 'trigger_changelevel' && !b.ent.props.map?.trim()) {
+      out.push({ level: 'warn', text: 'trigger_changelevel has no "map" property set.', ids: [b.id] });
+    }
+  }
+
+  for (const e of s.entities) {
+    checkIo(e.id, e.classname, e.outputs);
+    if (e.classname.startsWith('prop_') && !e.props.model?.trim()) {
+      out.push({ level: 'warn', text: `${e.classname} has an empty "model" path.`, ids: [e.id] });
+    }
+  }
+
+  // Voxel flood-fill leak check
   const world = s.brushes.filter((b) => !b.ent && !NON_SEALING.has(b.material));
-  const starts = s.entities.filter((e) => e.classname !== 'info_target' && e.classname !== 'logic_relay');
-  if (!world.length || !starts.length) return out;
+  // Every point entity receives an `origin` in exportVmf, so vbsp flood-fills from all of them!
+  const starts = s.entities;
+  if (!world.length || !starts.length) {
+    if (s.brushes.length && !world.length) {
+      out.push({ level: 'error', text: 'Leak: there are no sealing world brushes (func_detail, clip and triggers do not seal).', ids: [] });
+    }
+    return out;
+  }
 
   const lo: V3 = [Infinity, Infinity, Infinity];
   const hi: V3 = [-Infinity, -Infinity, -Infinity];
@@ -84,10 +197,11 @@ export function checkScene(s: SceneData): Issue[] {
           y > 0 ? cur - nx : -1, y < ny - 1 ? cur + nx : -1,
           z > 0 ? cur - nx * ny : -1, z < nz - 1 ? cur + nx * ny : -1
         ];
-        for (const n of nb) if (n >= 0 && !grid[n] && !region[n]) {
-          region[n] = id;
-          stack.push(n);
-        }
+        for (const n of nb)
+          if (n >= 0 && !grid[n] && !region[n]) {
+            region[n] = id;
+            stack.push(n);
+          }
       }
     }
     if (regionLeaks[region[start]]) leaked.push(e.id);

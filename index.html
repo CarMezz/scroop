@@ -1,145 +1,431 @@
 <!doctype html>
-<html lang="en">
+<html lang="ru">
 <head>
   <meta charset="UTF-8" />
-  <title>SrcCoop Blockout</title>
+  <title>SrcCoop Blockout Studio</title>
   <link rel="stylesheet" href="/src/renderer/styles.css" />
 </head>
 <body>
   <div id="app">
     <header id="toolbar">
-      <button data-act="open" title="Open (Ctrl+O)">Open</button>
-      <button data-act="save" title="Save (Ctrl+S)">Save</button>
-      <button data-act="saveas" title="Save as (Ctrl+Shift+S)">Save As</button>
-      <button data-act="export" title="Export VMF (Ctrl+E)">Export VMF</button>
+      <button data-act="studio" class="studio-btn" data-i18n="tb.studio" title="Create & manage a full standalone Source game from scratch">Game Studio</button>
+      <button data-act="new" data-i18n="tb.new" title="New map (Ctrl+N)">New</button>
+      <button data-act="open" data-i18n="tb.open" title="Open .srcoop.json (Ctrl+O)">Open</button>
+      <button data-act="importvmf" data-i18n="tb.import" title="Import Hammer .vmf map">Import VMF</button>
+      <button data-act="save" data-i18n="tb.save" title="Save (Ctrl+S)">Save</button>
+      <button data-act="saveas" data-i18n="tb.saveas" title="Save as (Ctrl+Shift+S)">Save As</button>
+      <button data-act="export" data-i18n="tb.export" title="Export .vmf for Hammer (Ctrl+E)">Export VMF</button>
+      <button data-act="snapshots" data-i18n="tb.snaps" title="Restore points & Pre-Join Co-op backups">Backups</button>
       <span class="sep"></span>
-      <button data-act="undo" title="Undo (Ctrl+Z)">Undo</button>
-      <button data-act="redo" title="Redo (Ctrl+Y)">Redo</button>
+      <button data-act="undo" data-i18n="tb.undo" title="Undo (Ctrl+Z)">Undo</button>
+      <button data-act="redo" data-i18n="tb.redo" title="Redo (Ctrl+Y)">Redo</button>
       <span class="sep"></span>
-      <button data-act="tool-select" title="Select tool (V)">Select</button>
-      <button data-act="tool-draw" title="Draw brushes by dragging (B)">Draw</button>
+      <button data-act="tool-select" data-i18n="tb.select" title="Select tool (V)">Select</button>
+      <button data-act="tool-draw" data-i18n="tb.draw" title="Draw brushes on grid or surfaces (B)">Draw</button>
+      <button data-act="tool-measure" data-i18n="tb.measure" title="Ruler / distance & travel time (M)">Ruler</button>
       <select id="shape-sel" title="Shape for new brushes"></select>
-      <select id="mat-sel" title="Material for new brushes"></select>
-      <button data-act="brush" title="Add a 64 brush in front of the camera">+ Brush</button>
-      <select id="ent-add" title="Add entity"></select>
-      <button data-act="room">Sealed Room</button>
+      <select id="mat-sel" title="Material for new brushes (press I over a brush to pick)"></select>
+      <button data-act="brush" data-i18n="tb.brush" title="Add a 64x64x64 brush">+ Brush</button>
+      <select id="ent-add" title="Add point entity"></select>
+      <select id="prefab-add" title="Insert pre-wired gameplay prefab"></select>
       <span class="sep"></span>
-      <button data-act="dup" title="Duplicate (Ctrl+D)">Duplicate</button>
-      <button data-act="del" title="Delete (Del)">Delete</button>
-      <button data-act="rotl" title="Rotate 90 CW (Shift+T)">&#8635;</button>
-      <button data-act="rotr" title="Rotate 90 CCW (T)">&#8634;</button>
+      <button data-act="dup" data-i18n="tb.dup" title="Duplicate (Ctrl+D)">Dup</button>
+      <button data-act="del" data-i18n="tb.del" title="Delete (Del)">Del</button>
+      <button data-act="rotl" title="Rotate 90° CW (Shift+T)">&#8635;</button>
+      <button data-act="rotr" title="Rotate 90° CCW (T)">&#8634;</button>
+      <button data-act="punch" data-i18n="tb.punch" title="Carve selected cutter brush out of overlapping walls (Ctrl+Shift+X)">Punch Hole</button>
       <span class="sep"></span>
-      <button data-act="translate" title="Move (W)">Move</button>
-      <button data-act="scale" title="Scale (R)">Scale</button>
-      <label>Grid <select id="snap"></select></label>
+      <button data-act="translate" data-i18n="tb.move" title="Move gizmo (W)">Move</button>
+      <button data-act="scale" data-i18n="tb.scale" title="One-sided Face Push/Pull handles (R)">Push/Pull</button>
+      <label><span data-i18n="tb.grid">Grid</span> <select id="snap" title="Grid step ([ / ])"></select></label>
       <span class="sep"></span>
-      <label>View <select id="view-sel" title="1-4">
-        <option value="persp">3D</option><option value="top">Top</option><option value="front">Front</option><option value="side">Side</option>
+      <label><span data-i18n="tb.view">View</span> <select id="view-sel" title="1-5 / F2">
+        <option value="persp">3D (1)</option>
+        <option value="top">Top (2)</option>
+        <option value="front">Front (3)</option>
+        <option value="side">Side (4)</option>
+        <option value="quad">4-Quad (5)</option>
       </select></label>
-      <button data-act="wire" title="Wireframe (Z)">Wire</button>
-      <button data-act="frame" title="Frame selection (F)">Frame</button>
-      <button data-act="check" title="Check the map for leaks and problems">Check</button>
+      <button data-act="wire" data-i18n="tb.wire" title="Wireframe (Z)">Wire</button>
+      <button data-act="links" data-i18n="tb.links" title="Show 3D I/O logic connection wires (L)">I/O Links</button>
+      <button data-act="player" data-i18n="tb.player" title="Show 72u Source player scale mannequin (P)">72u</button>
+      <button data-act="roofs" data-i18n="tb.roofs" title="Cutaway ceilings & roofs to edit interiors (Alt+C)">No Roof</button>
+      <button data-act="frame" data-i18n="tb.frame" title="Frame selection (F)">Frame</button>
+      <button data-act="check" data-i18n="tb.check" title="Check map for leaks, broken I/O, and problems">Check</button>
       <span class="sep"></span>
-      <label>Compile <select id="preset" title="Compile preset">
-        <option value="quick">Quick (no vis)</option><option value="fast">Fast</option><option value="normal">Normal</option><option value="final">Final</option>
-      </select></label>
-      <button data-act="compile" id="btn-compile" class="accent" title="F5">Compile &amp; Run</button>
-      <button data-act="runonly" title="Launch the game with the last built map">Run</button>
-      <label class="chk"><input type="checkbox" id="run-game" checked /> Run game</label>
+      <select id="preset" title="Compile preset">
+        <option value="quick">Quick (no vis)</option>
+        <option value="fast">Fast</option>
+        <option value="normal">Normal</option>
+        <option value="final">Final</option>
+      </select>
+      <button data-act="compile" id="btn-compile" class="accent" data-i18n="tb.compile" title="Compile & launch map (F5)">Compile &amp; Run</button>
+      <button data-act="cancelcompile" id="btn-cancel-compile" class="danger" data-i18n="tb.cancel" hidden>Stop</button>
+      <button data-act="runonly" data-i18n="tb.run" title="Launch game with last compiled .bsp">Run</button>
+      <label class="chk"><input type="checkbox" id="run-game" checked /> <span data-i18n="tb.rungame">Run</span></label>
       <span class="spacer"></span>
-      <button data-act="net">Co-op</button>
-      <button data-act="settings">Settings</button>
-      <button data-act="help" title="F1">?</button>
+      <button data-act="palette" data-i18n="tb.cmd" title="Quick Command Palette (Ctrl+K)">Search (Ctrl+K)</button>
+      <button data-act="net" data-i18n="tb.net">Co-op</button>
+      <button data-act="settings" data-i18n="tb.settings">Settings</button>
+      <button data-act="help" data-i18n="tb.help" title="Manual & Shortcuts (F1)">Manual</button>
+      <button id="lang-btn" class="small" title="Switch interface language (RU / EN)">RU</button>
     </header>
+
     <aside id="outliner">
-      <div class="panel-title">Players</div>
+      <div class="panel-title"><span data-i18n="ol.players">Co-op Players</span></div>
       <div id="peers"></div>
-      <div class="panel-title">Outliner</div>
+      <div class="panel-title">
+        <span data-i18n="ol.visgroups">Visgroups (Layers)</span>
+        <button id="vis-showall" class="small" data-i18n="ol.showall">Show All</button>
+      </div>
+      <div id="visgroups"></div>
+      <div class="panel-title"><span data-i18n="ol.outliner">Outliner</span></div>
       <input id="filter" type="text" placeholder="Filter..." />
       <div id="outlist"></div>
     </aside>
+
     <main id="stage">
       <canvas id="viewport"></canvas>
+      <div id="quad-overlay" hidden>
+        <div class="q-vline"></div>
+        <div class="q-hline"></div>
+        <span class="q-tag q-tl" data-qview="persp" title="Click to maximize 3D">3D Perspective (1)</span>
+        <span class="q-tag q-tr" data-qview="top" title="Click to maximize Top">Top X/Y (2)</span>
+        <span class="q-tag q-bl" data-qview="front" title="Click to maximize Front">Front X/Z (3)</span>
+        <span class="q-tag q-br" data-qview="side" title="Click to maximize Side">Side Y/Z (4)</span>
+      </div>
       <div id="hud" hidden></div>
       <div id="marquee" hidden></div>
+      <div id="tip" hidden></div>
       <div id="chat" hidden>
         <div id="chat-log"></div>
         <input id="chat-in" type="text" placeholder="Chat (Enter)" maxlength="300" />
       </div>
     </main>
+
     <aside id="inspector"></aside>
+
     <section id="console" class="collapsed">
       <div class="cons-head">
-        <span class="title">Compile log</span>
+        <span class="title">Compile &amp; Studio Log</span>
         <span class="spacer"></span>
         <button id="cons-clear">Clear</button>
         <button id="cons-toggle">Show / Hide</button>
       </div>
       <div id="log"></div>
     </section>
+
     <footer id="status"></footer>
   </div>
 
   <datalist id="dl-point"></datalist>
   <datalist id="dl-brush"></datalist>
+  <datalist id="dl-targets"></datalist>
+  <datalist id="dl-mats"></datalist>
   <datalist id="dl-sky">
     <option value="sky_day01_01"></option><option value="sky_day01_04"></option><option value="sky_day01_09"></option>
     <option value="sky_day02_01"></option><option value="sky_day02_05"></option><option value="sky_day02_10"></option>
-    <option value="sky_wasteland02"></option><option value="sky_tr01_01"></option><option value="sky_black_nofog"></option>
+    <option value="sky_day03_01"></option><option value="sky_wasteland02"></option><option value="sky_borealis01"></option>
+    <option value="sky_tr01_01"></option><option value="sky_black_nofog"></option>
   </datalist>
 
+  <!-- GAME STUDIO MODAL (Create & manage a full standalone Source game from scratch!) -->
+  <div class="modal" id="studio-modal" hidden>
+    <div class="box wide">
+      <h3>SrcCoop Game Studio — Создание своей игры на Source</h3>
+      <div class="tabs">
+        <button data-st-tab="st-create" class="on">1. Новая игра с нуля</button>
+        <button data-st-tab="st-maps">2. Главы и карты игры</button>
+        <button data-st-tab="st-mats">3. Свои материалы (.VMT)</button>
+      </div>
+
+      <div id="st-create">
+        <div class="hint tight">Создаёт полноценную отдельную игру (мод в <code>steamapps/sourcemods</code>) с рабочим <code>gameinfo.txt</code>, привязкой библиотек движка (<code>gamebin</code> + VPK), конфигами меню, папками ресурсов и готовым играбельным первым уровнем выбранного жанра!</div>
+        <div class="path" style="margin-top:8px">
+          <input id="st-name" type="text" placeholder="Название игры (напр. Project Boreal)" maxlength="40" />
+          <input id="st-author" type="text" placeholder="Автор / Студия" maxlength="32" style="max-width:200px" />
+        </div>
+        <label>Выберите жанр и стартовый шаблон игры:</label>
+        <div class="tpl-grid" id="st-templates">
+          <button class="tpl-card on" data-tpl="story">
+            <b>Сюжетный FPS / Приключение</b>
+            <small>Интро с затемнением и титрами главы, HEV-костюм, раздвижная дверь с кнопкой, оружие, враги и триггер финала.</small>
+          </button>
+          <button class="tpl-card" data-tpl="horror">
+            <b>Хоррор / Выживание</b>
+            <small>Тёмная атмосфера, густой туман, точечный тревожный свет, фонарик/батареи, монтировка и засада в темноте.</small>
+          </button>
+          <button class="tpl-card" data-tpl="puzzle">
+            <b>Головоломка / Тест-камеры</b>
+            <small>Чистая тестовая камера, гравипушка, логический счётчик <code>math_counter</code> на 2 кнопки для разблокировки двери.</small>
+          </button>
+          <button class="tpl-card" data-tpl="coop">
+            <b>Кооп / Мультиплеер Арена</b>
+            <small>Симметричная арена с мостом, 4 рампами, укрытиями, точками спавна Co-op и Deathmatch, дробовиком и аптечками.</small>
+          </button>
+          <button class="tpl-card" data-tpl="sandbox">
+            <b>Чистая песочница (Sandbox)</b>
+            <small>Базовая герметичная комната со светом и стартом игрока — идеальный чистый лист для своего мира.</small>
+          </button>
+        </div>
+        <div class="btns" style="justify-content:space-between;align-items:center">
+          <div id="studio-msg" class="hint tight" style="flex:1"></div>
+          <button id="st-create-btn" class="accent">Создать игру и открыть Уровень 1</button>
+        </div>
+      </div>
+
+      <div id="st-maps" hidden>
+        <div id="st-game-banner" class="desc-box"></div>
+        <div class="path" style="margin-top:8px">
+          <button id="st-save-proj" class="accent">Сохранить текущую карту в игру</button>
+          <button id="st-launch-menu">Запустить Главное Меню игры</button>
+          <button id="st-pick-other">Выбрать другую игру...</button>
+        </div>
+        <label>Добавить новую главу / карту в проект:</label>
+        <div class="path">
+          <input id="st-new-map-name" type="text" placeholder="Имя карты (напр. ch2_facility)" maxlength="36" />
+          <select id="st-new-map-tpl" style="max-width:190px">
+            <option value="intro_level">Мини-уровень (2 зала)</option>
+            <option value="room">Закрытая комната</option>
+            <option value="outdoor">Улица (Skybox + Солнце)</option>
+            <option value="horror_level">Хоррор-зал</option>
+            <option value="puzzle_level">Тест-камера</option>
+            <option value="arena">Арена</option>
+            <option value="empty">Пустая карта</option>
+          </select>
+          <button id="st-new-map-btn" class="accent">+ Создать карту</button>
+        </div>
+        <label>Карты вашей игры (<code>maps_src/</code> и скомпилированные <code>maps/*.bsp</code>):</label>
+        <div id="st-map-list"></div>
+      </div>
+
+      <div id="st-mats" hidden>
+        <div class="hint tight">Создавайте собственные цветные материалы Source (<code>.vmt</code>) прямо здесь без VTFEdit! Они сразу работают в игре с настоящими звуками шагов, физикой пуль и освещением.</div>
+        <div class="path" style="margin-top:8px">
+          <input id="cm-name" type="text" placeholder="Имя материала (напр. neon_cyan)" maxlength="32" />
+          <input id="cm-color" type="color" value="#3aa8ff" title="Цвет материала" />
+          <select id="cm-pattern" style="max-width:145px">
+            <option value="grid">Сетка (Blockout Grid)</option>
+            <option value="flat">Матовая стена</option>
+            <option value="brick">Кирпич</option>
+            <option value="metal">Металл (с бликом)</option>
+            <option value="neon">Светящийся неон</option>
+            <option value="glass">Прозрачное стекло</option>
+          </select>
+          <select id="cm-surf" style="max-width:130px" title="Физика и звук шагов">
+            <option value="concrete">Бетон (concrete)</option>
+            <option value="metal">Металл (metal)</option>
+            <option value="wood">Дерево (wood)</option>
+            <option value="tile">Плитка (tile)</option>
+            <option value="dirt">Земля (dirt)</option>
+            <option value="grass">Трава (grass)</option>
+            <option value="glass">Стекло (glass)</option>
+            <option value="carpet">Ковёр (carpet)</option>
+          </select>
+          <button id="cm-create-btn" class="accent">+ Создать .VMT</button>
+        </div>
+        <div id="cm-list" style="margin-top:10px"></div>
+      </div>
+
+      <div class="btns"><button data-close>Закрыть / Close</button></div>
+    </div>
+  </div>
+
+  <!-- NEW MAP TEMPLATES MODAL -->
+  <div class="modal" id="new-modal" hidden>
+    <div class="box wide">
+      <h3>New Map / Новая карта</h3>
+      <div class="tpl-grid">
+        <button data-new="intro_level" class="tpl-card on">
+          <b>Готовый мини-уровень (2 комнаты + дверь)</b>
+          <small>Стартовый зал с интро-титрами, кнопка, дверь, коридор, главный зал с врагами/предметами и финиш. Сразу играется!</small>
+        </button>
+        <button data-new="room" class="tpl-card">
+          <b>Стартовая комната 512x512</b>
+          <small>Герметичная коробка с info_player_start и светом — классический быстрый старт.</small>
+        </button>
+        <button data-new="outdoor" class="tpl-card">
+          <b>Уличный двор (Skybox + Солнце)</b>
+          <small>Герметичный купол неба, солнце light_environment, туман, здание с дверным проёмом и крышей.</small>
+        </button>
+        <button data-new="arena" class="tpl-card">
+          <b>Кооп / Deathmatch Арена</b>
+          <small>Симметричная арена с центральным мостом, 4 рампами, укрытиями, оружием и спавнами.</small>
+        </button>
+        <button data-new="puzzle_level" class="tpl-card">
+          <b>Головоломка с двумя кнопками</b>
+          <small>Две кнопки подключены к math_counter для открытия запертой двери + гравипушка.</small>
+        </button>
+        <button data-new="empty" class="tpl-card">
+          <b>Пустая карта</b>
+          <small>Абсолютно пустая сцена с нуля.</small>
+        </button>
+      </div>
+      <div class="btns"><button data-close>Cancel</button></div>
+    </div>
+  </div>
+
+  <!-- COMMAND PALETTE MODAL (Ctrl+K) -->
+  <div class="modal" id="palette-modal" hidden>
+    <div class="box">
+      <h3>Quick Search / Палитра команд (Ctrl+K)</h3>
+      <div class="path"><input id="pal-in" type="text" placeholder="Type tool, prefab, entity, shape, action..." /></div>
+      <div id="palette-list"></div>
+      <div class="btns"><button data-close>Close (Esc)</button></div>
+    </div>
+  </div>
+
+  <!-- SNAPSHOTS / RECOVERY BACKUPS MODAL -->
+  <div class="modal" id="snapshots-modal" hidden>
+    <div class="box">
+      <h3>Safety Backups &amp; Snapshots / Точки восстановления</h3>
+      <div class="hint tight">Автоматически сохраняет резервные копии перед входом в Co-op комнату, перед созданием новой карты и во время работы, чтобы карта никогда не потерялась.</div>
+      <div class="path" style="margin-top:8px"><button id="snap-take" class="accent">+ Создать снимок текущей карты</button></div>
+      <div id="snap-list" style="margin-top:8px;max-height:300px;overflow-y:auto"></div>
+      <div class="btns"><button data-close>Close</button></div>
+    </div>
+  </div>
+
+  <!-- REPLACE MATERIAL MODAL -->
+  <div class="modal" id="repmat-modal" hidden>
+    <div class="box">
+      <h3>Replace Material / Замена материала</h3>
+      <label>Find material (Что заменить):</label>
+      <div class="path"><input id="rm-from" type="text" list="dl-mats" /></div>
+      <label>Replace with (На что заменить):</label>
+      <div class="path"><input id="rm-to" type="text" list="dl-mats" /></div>
+      <label class="chk" style="margin-top:10px;display:flex;align-items:center;gap:6px">
+        <input id="rm-sel-only" type="checkbox" /> Only in current selection (только в выделенных брашах)
+      </label>
+      <div class="btns"><button id="rm-apply" class="accent">Replace</button><button data-close>Cancel</button></div>
+    </div>
+  </div>
+
+  <!-- SETTINGS MODAL -->
   <div class="modal" id="settings-modal" hidden>
     <div class="box">
-      <h3>Compiler settings</h3>
-      <label>Detected Steam games</label>
-      <div class="path"><select id="s-detect"><option value="">Click Detect...</option></select><button id="s-detect-btn">Detect</button></div>
-      <label>Bin dir (contains vbsp / vvis / vrad)</label>
-      <div class="path"><input id="s-bin" type="text" /><button data-pick="s-bin" data-kind="dir">...</button></div>
-      <label>Game dir (contains gameinfo.txt)</label>
-      <div class="path"><input id="s-game" type="text" /><button data-pick="s-game" data-kind="dir">...</button></div>
-      <label>Game exe</label>
-      <div class="path"><input id="s-exe" type="text" /><button data-pick="s-exe" data-kind="file">...</button></div>
-      <label>Launch args</label>
-      <div class="path"><input id="s-args" type="text" /></div>
-      <label>Threads (0 = auto) and extra args for vbsp / vvis / vrad</label>
-      <div class="path"><input id="s-threads" type="number" min="0" max="64" style="max-width:60px" /><input id="s-vbsp" type="text" placeholder="vbsp" /><input id="s-vvis" type="text" placeholder="vvis" /><input id="s-vrad" type="text" placeholder="vrad" /></div>
+      <h3>Settings / Настройки компилятора</h3>
+      <label>Game used for compiling and running</label>
+      <div class="path"><input id="s-current" type="text" readonly /><button id="s-change" class="accent">Change game...</button></div>
+      <details>
+        <summary>Advanced (paths and compiler arguments)</summary>
+        <label>Bin dir (contains vbsp / vvis / vrad)</label>
+        <div class="path"><input id="s-bin" type="text" /><button data-pick="s-bin" data-kind="dir">...</button></div>
+        <label>Game dir (contains gameinfo.txt)</label>
+        <div class="path"><input id="s-game" type="text" /><button data-pick="s-game" data-kind="dir">...</button></div>
+        <label>Game exe</label>
+        <div class="path"><input id="s-exe" type="text" /><button data-pick="s-exe" data-kind="file">...</button></div>
+        <label>Launch args</label>
+        <div class="path"><input id="s-args" type="text" /></div>
+        <label>Threads (0 = auto) and extra args for vbsp / vvis / vrad</label>
+        <div class="path"><input id="s-threads" type="number" min="0" max="64" style="max-width:60px" /><input id="s-vbsp" type="text" placeholder="vbsp" /><input id="s-vvis" type="text" placeholder="vvis" /><input id="s-vrad" type="text" placeholder="vrad" /></div>
+      </details>
       <div class="btns"><button id="s-save" class="accent">Save</button><button data-close>Cancel</button></div>
     </div>
   </div>
 
-  <div class="modal" id="net-modal" hidden>
+  <!-- GAME SETUP WIZARD MODAL -->
+  <div class="modal" id="setup-modal" hidden>
     <div class="box">
-      <h3>Co-op session</h3>
-      <label>Your name</label>
-      <div class="path"><input id="n-name" type="text" value="Player" maxlength="16" /></div>
-      <label>Room password (optional, same for host and guests)</label>
-      <div class="path"><input id="n-pass" type="text" maxlength="64" /></div>
-      <label>Host: port</label>
-      <div class="path"><input id="n-port" type="number" value="12345" /><button id="n-host" class="accent">Host</button></div>
-      <label>Join: address (ip:port)</label>
-      <div class="path"><input id="n-addr" type="text" placeholder="192.168.0.10:12345" /><button id="n-join">Join</button></div>
-      <div id="n-info" class="hint"></div>
-      <div class="btns"><button id="n-leave">Disconnect</button><button data-close>Close</button></div>
+      <h3>Для какой игры компилируем карту?</h3>
+      <div class="hint tight">Выберите установленную игру Steam, укажите папку своего мода или создайте полноценную новую игру с нуля.</div>
+      <div id="setup-list"></div>
+      <button id="setup-pick" class="big" style="margin-top:10px">Указать свою папку игры или мода...<br /><small>Достаточно выбрать корень игры, папку мода или bin — остальное найдётся само.</small></button>
+      <div class="path" style="margin-top:8px"><input id="setup-name" type="text" placeholder="Название НОВОЙ игры" maxlength="40" /><button id="setup-create" class="accent">Создать игру</button></div>
+      <div id="setup-msg" class="hint tight"></div>
+      <div class="btns"><button id="setup-open-studio" class="studio-btn">Открыть Студию Игры...</button><button id="setup-adv">Advanced...</button><button data-close>Later</button></div>
     </div>
   </div>
 
+  <!-- WELCOME MODAL -->
+  <div class="modal" id="welcome-modal" hidden>
+    <div class="box">
+      <h3>Добро пожаловать в SrcCoop Blockout Studio!</h3>
+      <div class="hint tight">Современный кооперативный редактор уровней и игр на Source Engine — быстрее и удобнее Hammer:
+• <b>Push/Pull граней (R):</b> тяните любую грань браша или целой комнаты за маркер — противоположная стена стоит на месте!
+• <b>CSG Вырез проёмов (Ctrl+Shift+X) и Арки:</b> прорубайте двери и окна в стенах в 1 клик без кривых микро-брашей.
+• <b>Визуальный I/O и 3D-связи (L):</b> соединяйте кнопки, двери и триггеры через выпадающие списки без ручного ввода запятых.
+• <b>Студия игры:</b> создайте свою отдельную игру в Steam с рабочим меню, главами и своими текстурами за 10 секунд!</div>
+      <div class="btns">
+        <button id="w-studio" class="studio-btn">Создать свою игру</button>
+        <button id="w-manual">Мануал (F1)</button>
+        <button id="w-go" class="accent">Начать строить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CO-OP MODAL -->
+  <div class="modal" id="net-modal" hidden>
+    <div class="box">
+      <h3>Co-op Session / Совместное строительство</h3>
+      <label>Your name / Ваше имя</label>
+      <div class="path"><input id="n-name" type="text" value="Player" maxlength="16" /></div>
+      <label>Room password (optional / пароль комнаты)</label>
+      <div class="path"><input id="n-pass" type="text" maxlength="64" /></div>
+      <label>Host: port</label>
+      <div class="path"><input id="n-host-port" type="number" value="12345" /><button id="n-host" class="accent">Host Room</button></div>
+      <label>Join: address (ip:port)</label>
+      <div class="path">
+        <input id="n-addr" type="text" placeholder="192.168.0.10:12345" />
+        <button id="n-join" class="accent">Join</button>
+        <button id="n-reconnect" title="Safe reconnect without losing the room map">Reconnect</button>
+      </div>
+      <label class="chk" style="margin-top:8px;display:flex;align-items:center;gap:6px">
+        <input id="n-autorec" type="checkbox" checked /> Авто-переподключение при обрыве связи (безопасная синхронизация)
+      </label>
+      <div id="n-info" class="hint"></div>
+      <div class="btns"><button id="n-leave" class="danger">Disconnect</button><button data-close>Close</button></div>
+    </div>
+  </div>
+
+  <!-- MANUAL & SHORTCUTS MODAL -->
   <div class="modal" id="help-modal" hidden>
     <div class="box wide">
-      <h3>Controls</h3>
-      <pre class="help">RMB + WASD/QE   fly (3D) / drag to pan (2D)     Wheel   fly speed / zoom
-LMB             select (drag = box select)         Shift/Ctrl+LMB   add/remove
-Alt+LMB         ping everyone in the co-op room
+      <div class="tabs">
+        <button data-tab="m-ru" class="on">Русский</button>
+        <button data-tab="m-en">English</button>
+        <button data-tab="m-keys">Горячие клавиши / Shortcuts</button>
+      </div>
+      <div id="m-ru" class="manual">
+        <h3>Почему это в разы быстрее и удобнее Hammer</h3>
+        <ol>
+          <li><b>Своя игра за 10 секунд (Студия игры).</b> Нажмите <b>Студия игры</b> вверху &rarr; введите название и выберите жанр (FPS, Хоррор, Пазл, Кооп). Программа создаст полноценный мод с рабочим <code>gameinfo.txt</code>, привязкой <code>client.dll/server.dll</code>, главами, главным меню и стартовым уровнем. В соседней вкладке можно создавать свои цветные <code>.vmt</code> материалы со звуками шагов без VTFEdit!</li>
+          <li><b>Рисование (B) и одностороннее вытягивание граней Push/Pull (R).</b> Нажмите <kbd>B</kbd> и тяните по сетке (или поверх другого браша). Нажмите <kbd>R</kbd> &mdash; появятся 6 цветных маркеров на гранях: тяните любую стену, пол или потолок (даже у целой выделенной группы комнат!), противоположная грань остаётся строго на месте.</li>
+          <li><b>4-оконный режим как в Hammer + полноэкранный 3D.</b> Клавиши <kbd>1</kbd>&ndash;<kbd>4</kbd> переключают 3D / Top / Front / Side, а <kbd>5</kbd> (или <kbd>F2</kbd>) включает <b>4-Quad режим</b> (все 4 проекции одновременно!).</li>
+          <li><b>Вырезание дверей и окон в 1 клик (Punch Hole / CSG).</b> Поставьте браш сквозь стену между двумя комнатами и нажмите <b>Вырез (CSG)</b> (<kbd>Ctrl+Shift+X</kbd>) &mdash; в стене аккуратно прорежется проём из чистых прямоугольных брашей без микро-осколков. Кнопка <b>Сделать арку</b> превращает стену в сводчатую арку.</li>
+          <li><b>Готовые префабы и визуальная логика I/O.</b> В меню <b>+ Префаб...</b> есть готовые двери с кнопками, авто-двери с сенсорами, лифты, плавные лестницы с playerclip, телепорты, переходы между уровнями и интро главы. В инспекторе связи настраиваются удобными карточками с автоподстановкой всех имён на карте, а клавиша <kbd>L</kbd> показывает 3D-провода логики прямо в мире!</li>
+          <li><b>Слои (Visgroups), Срез крыш и Масштаб игрока.</b> Слева в один клик скрываются триггеры, клипы или скайбокс. <kbd>Alt+C</kbd> («Срез крыш») временно скрывает потолки, чтобы удобно расставлять мебель и врагов сверху! <kbd>P</kbd> ставит силуэт игрока 72 юнита, <kbd>M</kbd> измеряет расстояния и время бега.</li>
+          <li><b>Безопасный Co-op и Бэкапы.</b> Стройте карту с друзьями по сети. Переподключение теперь работает через изолированный <code>Y.Doc</code> и авто-бэкапы («Бэкапы» в тулбаре) &mdash; карта никогда не удалится при реконнекте.</li>
+        </ol>
+      </div>
+      <div id="m-en" class="manual" hidden>
+        <h3>Studio Quick Start</h3>
+        <ol>
+          <li><b>Game Studio.</b> Open <b>Game Studio</b> to scaffold a complete standalone Source mod (working <code>gameinfo.txt</code> with <code>gamebin</code> &amp; VPK mounts, chapter configs, custom <code>.vmt</code> material maker without VTFEdit, and genre starter levels).</li>
+          <li><b>Draw (B) &amp; One-Sided Face Push/Pull (R).</b> Drag on the grid with <kbd>B</kbd>. Press <kbd>R</kbd> to pull individual faces of a brush or multi-brush group while keeping the opposite face anchored.</li>
+          <li><b>Single &amp; 4-Quad View.</b> <kbd>1</kbd>&ndash;<kbd>4</kbd> for 3D / Top / Front / Side, <kbd>5</kbd> or <kbd>F2</kbd> for classic 4-Quad split view.</li>
+          <li><b>Safe CSG Hole Punch &amp; Archways.</b> Overlap a box with walls and press <b>Punch Hole</b> (<kbd>Ctrl+Shift+X</kbd>) for instant leak-safe doorways and windows, or generate vaulted archways and smooth playerclip stairs.</li>
+          <li><b>Prefabs &amp; Visual I/O.</b> Drop pre-wired doors, lifts, teleporters, and chapter intros from <b>+ Prefab...</b>. Edit I/O visually with targetname autocomplete and view 3D logic wires (<kbd>L</kbd>).</li>
+          <li><b>Bulletproof Co-op &amp; Snapshots.</b> Host or Join with auto-reconnect and fresh-doc sync (zero tombstone wipes) plus automatic local recovery snapshots.</li>
+        </ol>
+      </div>
+      <pre id="m-keys" class="help" hidden>RMB + WASD/QE (+Shift)  Fly in 3D / Drag to pan in 2D    Wheel   Fly speed (3D) / Zoom (2D)
+LMB                     Select (drag = box select)       Shift/Ctrl+LMB   Add/Toggle selection
+Alt+LMB                 Ping spot for everyone in Co-op
 
-V select   B draw (drag on the grid; on a brush top it draws on top)
-W move     R scale     T / Shift+T rotate 90     Arrows/PgUp/PgDn  nudge by grid
-1 3D  2 Top  3 Front  4 Side     Z wireframe     F frame     Home reset camera
-[ ]  grid size           H hide selection / Shift+H show all
-Ctrl+D duplicate   Ctrl+C / X / V copy / cut / paste (text: share in chat!)
-Ctrl+A all   Ctrl+H hollow   Del delete   Ctrl+Z / Y undo / redo
-Ctrl+S save   Ctrl+Shift+S save as   Ctrl+O open   Ctrl+E export VMF   F5 compile
+V  Select tool          B  Draw brush tool               M  Measure ruler (distance &amp; walk time)
+W  Move gizmo           R  Push/Pull 6 face handles      I  Eyedropper pick material (Shift+I = Isolate)
+T / Shift+T             Rotate 90° CCW / CW              Ctrl+M / Ctrl+Shift+M   Mirror X / Y
+Ctrl+Shift+X            Punch Hole / Doorway (safe CSG)  Ctrl+H   Hollow box
+Ctrl+G / Ctrl+U         Group / Ungroup selection        Ctrl+I   Toggle Ignore Groups
+Ctrl+T                  Tie brush to func_detail         Ctrl+Shift+W   Move brush back to World
+Ctrl+B                  Snap selection to grid           [ / ]    Decrease / Increase grid size
 
-Brush entities (func_detail, triggers, doors...): select brushes, set Entity class in the Inspector.
-Entity connections: one per line in the Inspector, "Output,target,Input,param,delay,refires".</pre>
+1  3D   2  Top   3  Front   4  Side   5 / F2  4-Quad Split View
+Z  Wireframe            L  Toggle 3D I/O logic wires     P  Toggle 72u player scale mannequin
+Alt+C  Cutaway roofs    H  Hide selected (Shift+H = Show All)    F  Frame selection
+Ctrl+K  Command Palette Ctrl+D  Duplicate   Ctrl+C/X/V  Copy/Cut/Paste JSON   Ctrl+Z/Y  Undo/Redo
+Ctrl+N  New   Ctrl+O  Open   Ctrl+S  Save   Ctrl+E  Export VMF   F5  Compile &amp; Run   F1  Manual</pre>
       <div class="btns"><button data-close class="accent">Close</button></div>
     </div>
   </div>

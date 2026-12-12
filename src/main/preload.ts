@@ -9,6 +9,14 @@ const api: ElectronApi = {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   setSettings: (s) => ipcRenderer.invoke('settings:set', s),
   detectSteam: () => ipcRenderer.invoke('steam:detect'),
+  pickGameFolder: () => ipcRenderer.invoke('game:pick'),
+  createGame: (req) => ipcRenderer.invoke('game:create', req),
+  getProjectInfo: () => ipcRenderer.invoke('project:info'),
+  openProjectMap: (name) => ipcRenderer.invoke('project:open-map', name),
+  saveProjectMap: (name, content) => ipcRenderer.invoke('project:save-map', name, content),
+  setProjectStartMap: (name, alsoMenuBg) => ipcRenderer.invoke('project:set-start', name, alsoMenuBg),
+  createCustomMaterial: (req) => ipcRenderer.invoke('project:create-mat', req),
+  launchModMenu: () => ipcRenderer.invoke('project:launch-menu'),
   compile: (req) => ipcRenderer.invoke('compile', req),
   cancelCompile: () => ipcRenderer.invoke('compile:cancel'),
   onLog: (cb) => {
@@ -17,7 +25,7 @@ const api: ElectronApi = {
   autosaveWrite: (content) => ipcRenderer.invoke('autosave:write', content),
   autosaveRead: () => ipcRenderer.invoke('autosave:read'),
   autosaveClear: () => ipcRenderer.invoke('autosave:clear'),
-  hostStart: (port, password) => ipcRenderer.invoke('host:start', port, password),
+  hostStart: (port, password, initialUpdate) => ipcRenderer.invoke('host:start', port, password, initialUpdate),
   hostStop: () => ipcRenderer.invoke('host:stop')
 };
 
