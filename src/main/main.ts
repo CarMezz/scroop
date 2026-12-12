@@ -47,6 +47,12 @@ function createWindow(): void {
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) void win.loadURL(devUrl);
   else void win.loadFile(join(__dirname, '../renderer/index.html'));
+  win.webContents.on('did-finish-load', () => {
+    if (!win.isDestroyed()) {
+      win.focus();
+      win.webContents.focus();
+    }
+  });
 }
 
 // ---------- settings ----------
@@ -142,6 +148,10 @@ async function pickGameFolder(win: BrowserWindow | null): Promise<ResolveResult 
     properties: ['openDirectory']
   };
   const r = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+  if (win && !win.isDestroyed()) {
+    win.focus();
+    win.webContents.focus();
+  }
   if (r.canceled || r.filePaths.length === 0) return null;
   return resolveGameFolder(r.filePaths[0], realEnv(), detectSteam());
 }
@@ -606,6 +616,17 @@ const autosavePath = (): string => join(app.getPath('userData'), 'autosave.srcoo
 function registerIpc(): void {
   const winOf = (sender: Electron.WebContents): BrowserWindow | null => BrowserWindow.fromWebContents(sender);
 
+  const restoreFocus = (w: BrowserWindow | null): void => {
+    if (w && !w.isDestroyed()) {
+      w.focus();
+      w.webContents.focus();
+    }
+  };
+
+  ipcMain.handle('win:focus', (e) => {
+    restoreFocus(winOf(e.sender));
+  });
+
   ipcMain.handle('file:save', async (e, o: { defaultName: string; filters: FileFilter[]; content: string; path?: string }) => {
     if (o.path) {
       await writeFile(o.path, o.content, 'utf8');
@@ -614,6 +635,7 @@ function registerIpc(): void {
     const w = winOf(e.sender);
     const opts: Electron.SaveDialogOptions = { defaultPath: o.defaultName, filters: o.filters };
     const r = w ? await dialog.showSaveDialog(w, opts) : await dialog.showSaveDialog(opts);
+    restoreFocus(w);
     if (r.canceled || !r.filePath) return null;
     await writeFile(r.filePath, o.content, 'utf8');
     return r.filePath;
@@ -623,6 +645,7 @@ function registerIpc(): void {
     const w = winOf(e.sender);
     const opts: Electron.OpenDialogOptions = { properties: ['openFile'], filters: o.filters };
     const r = w ? await dialog.showOpenDialog(w, opts) : await dialog.showOpenDialog(opts);
+    restoreFocus(w);
     if (r.canceled || r.filePaths.length === 0) return null;
     return { path: r.filePaths[0], content: await readFile(r.filePaths[0], 'utf8') };
   });
@@ -634,6 +657,7 @@ function registerIpc(): void {
         ? { properties: ['openDirectory'] }
         : { properties: ['openFile'], filters: [{ name: 'Executable', extensions: ['exe'] }, { name: 'All', extensions: ['*'] }] };
     const r = w ? await dialog.showOpenDialog(w, opts) : await dialog.showOpenDialog(opts);
+    restoreFocus(w);
     return r.canceled || r.filePaths.length === 0 ? null : r.filePaths[0];
   });
 

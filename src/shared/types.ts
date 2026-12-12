@@ -144,25 +144,25 @@ export const SHAPES = [
 export type Shape = (typeof SHAPES)[number];
 
 export const SHAPE_LABEL: Record<Shape, string> = {
-  box: 'Box (Коробка)',
-  wedge0: 'Ramp +X (Рампа +X)',
-  wedge1: 'Ramp +Y (Рампа +Y)',
-  wedge2: 'Ramp -X (Рампа -X)',
-  wedge3: 'Ramp -Y (Рампа -Y)',
-  wedge_top0: 'Ceiling Slope +X',
-  wedge_top1: 'Ceiling Slope +Y',
-  wedge_top2: 'Ceiling Slope -X',
-  wedge_top3: 'Ceiling Slope -Y',
-  prism0: 'Corner 45° (+X/+Y)',
-  prism1: 'Corner 45° (-X/+Y)',
-  prism2: 'Corner 45° (-X/-Y)',
-  prism3: 'Corner 45° (+X/-Y)',
-  gable0: 'Roof Ridge X (Крыша X)',
-  gable1: 'Roof Ridge Y (Крыша Y)',
-  pyramid: 'Pyramid (Пирамида)',
-  cone8: 'Cone 8 (Конус 8)',
-  cone12: 'Cone 12 (Конус 12)',
-  cone16: 'Cone 16 (Конус 16)',
+  box: 'Box',
+  wedge0: 'Wedge +X',
+  wedge1: 'Wedge +Y',
+  wedge2: 'Wedge -X',
+  wedge3: 'Wedge -Y',
+  wedge_top0: 'Inv Wedge +X',
+  wedge_top1: 'Inv Wedge +Y',
+  wedge_top2: 'Inv Wedge -X',
+  wedge_top3: 'Inv Wedge -Y',
+  prism0: 'Corner 45 (+X+Y)',
+  prism1: 'Corner 45 (-X+Y)',
+  prism2: 'Corner 45 (-X-Y)',
+  prism3: 'Corner 45 (+X-Y)',
+  gable0: 'Gable X',
+  gable1: 'Gable Y',
+  pyramid: 'Pyramid',
+  cone8: 'Cone 8',
+  cone12: 'Cone 12',
+  cone16: 'Cone 16',
   cyl8: 'Cylinder 8',
   cyl12: 'Cylinder 12',
   cyl16: 'Cylinder 16',
@@ -863,6 +863,7 @@ export interface ElectronApi {
   autosaveClear(): Promise<void>;
   hostStart(port: number, password: string, initialUpdate?: Uint8Array): Promise<HostInfo>;
   hostStop(): Promise<void>;
+  focusWindow?(): Promise<void>;
 }
 
 declare global {

@@ -164,7 +164,9 @@ const fillMat = new THREE.MeshBasicMaterial({
   color: SEL, transparent: true, opacity: 0.16, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1
 });
 const uid = (): string => crypto.randomUUID().slice(0, 8);
-const typing = (t: EventTarget | null): boolean => t instanceof HTMLElement && /^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName);
+const typing = (t: EventTarget | null): boolean =>
+  t instanceof HTMLElement && (/^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName) || t.isContentEditable);
+const anyModalOpen = (): boolean => typeof document !== 'undefined' && document.querySelector('.modal:not([hidden])') !== null;
 const q = (n: number): number => Math.round(n * 1000) / 1000;
 const same = (a: V3, b: V3): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 const dimText = (size: V3): string => swapYZ(size).map((n) => Math.round(n)).join(' x ');
@@ -755,6 +757,17 @@ export class Viewport {
 
   redo(): void {
     this.undoManager.redo();
+  }
+
+  /** Releases pointer lock, camera fly state, and stuck movement keys when opening UI dialogs. */
+  releaseInputLock(): void {
+    this.keys.clear();
+    this.cancelDraw();
+    if (this.look) {
+      this.look = false;
+      document.exitPointerLock?.();
+    }
+    this.panning = null;
   }
 
   // ---------- Visgroups & Visibility ----------
@@ -2614,7 +2627,7 @@ export class Viewport {
   }
 
   private onKey(e: KeyboardEvent): void {
-    if (typing(e.target)) return;
+    if (typing(e.target) || typing(document.activeElement) || anyModalOpen()) return;
     this.keys.add(e.code);
     if (this.look) return;
     const ctrl = e.ctrlKey || e.metaKey;

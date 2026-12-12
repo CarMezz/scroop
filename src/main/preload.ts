@@ -26,7 +26,8 @@ const api: ElectronApi = {
   autosaveRead: () => ipcRenderer.invoke('autosave:read'),
   autosaveClear: () => ipcRenderer.invoke('autosave:clear'),
   hostStart: (port, password, initialUpdate) => ipcRenderer.invoke('host:start', port, password, initialUpdate),
-  hostStop: () => ipcRenderer.invoke('host:stop')
+  hostStop: () => ipcRenderer.invoke('host:stop'),
+  focusWindow: () => ipcRenderer.invoke('win:focus')
 };
 
 contextBridge.exposeInMainWorld('api', api);

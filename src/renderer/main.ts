@@ -28,7 +28,6 @@ import {
   Shape,
   SteamGame,
   swapYZ,
-  TRIGGER_MAT,
   V3
 } from '../shared/types';
 import { exportVmf } from '../shared/vmfExporter';
@@ -92,6 +91,112 @@ interface SnapshotEntry {
 }
 let snapshots: SnapshotEntry[] = [];
 
+// ---------- Non-blocking In-App Dialogs & Focus Management ----------
+// Native window.alert/confirm/prompt break Win32 WebContents keyboard focus in Electron.
+
+let dialogResolve: ((res: { ok: boolean; value: string }) => void) | null = null;
+
+function focusElement(el: HTMLElement | null): void {
+  const apply = (): void => {
+    if (!el || el.hidden) return;
+    el.focus();
+    if (el instanceof HTMLInputElement && el.type === 'text') {
+      try {
+        el.setSelectionRange(el.value.length, el.value.length);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  if (api?.focusWindow) {
+    void api.focusWindow().finally(() => requestAnimationFrame(apply));
+  } else {
+    requestAnimationFrame(apply);
+  }
+}
+
+function openModal(id: string, focusInputId?: string): void {
+  vp.releaseInputLock();
+  const modal = $(id);
+  modal.hidden = false;
+  const target = focusInputId
+    ? document.getElementById(focusInputId)
+    : modal.querySelector<HTMLElement>(
+        'input[type="text"]:not([readonly]), input:not([type]):not([readonly]), input[type="number"]:not([readonly])'
+      );
+  focusElement(target);
+}
+
+function closeDialog(ok: boolean): void {
+  const fn = dialogResolve;
+  dialogResolve = null;
+  const val = $<HTMLInputElement>('dlg-input').value;
+  $('dialog-modal').hidden = true;
+  fn?.({ ok, value: val });
+}
+
+function showDialog(opts: {
+  title?: string;
+  message: string;
+  mode: 'alert' | 'confirm' | 'prompt';
+  initial?: string;
+}): Promise<{ ok: boolean; value: string }> {
+  if (dialogResolve) closeDialog(false);
+  vp.releaseInputLock();
+  $('dlg-title').textContent = opts.title ?? 'SrcCoop';
+  $('dlg-msg').textContent = opts.message;
+  const wrap = $('dlg-input-wrap');
+  const inp = $<HTMLInputElement>('dlg-input');
+  wrap.hidden = opts.mode !== 'prompt';
+  inp.value = opts.initial ?? '';
+  $('dlg-yes').textContent = opts.mode === 'confirm' ? tr('m.yes') : tr('m.ok');
+  const noBtn = $('dlg-no');
+  noBtn.textContent = opts.mode === 'confirm' ? tr('m.no') : tr('m.cancel');
+  noBtn.hidden = opts.mode === 'alert';
+  $('dialog-modal').hidden = false;
+  focusElement(opts.mode === 'prompt' ? inp : $('dlg-yes'));
+  return new Promise((resolve) => {
+    dialogResolve = resolve;
+  });
+}
+
+async function uiAlert(message: string, title?: string): Promise<void> {
+  await showDialog({ title, message, mode: 'alert' });
+}
+
+async function uiConfirm(message: string, title?: string): Promise<boolean> {
+  const r = await showDialog({ title, message, mode: 'confirm' });
+  return r.ok;
+}
+
+async function uiPrompt(message: string, initial = '', title?: string): Promise<string | null> {
+  const r = await showDialog({ title, message, mode: 'prompt', initial });
+  return r.ok ? r.value.trim() : null;
+}
+
+$('dlg-yes').addEventListener('click', () => closeDialog(true));
+$('dlg-no').addEventListener('click', () => closeDialog(false));
+$('dlg-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    closeDialog(true);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeDialog(false);
+  }
+});
+
+// Ensure clicking any input inside Electron always restores OS window focus if lost
+window.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (e.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) {
+      void api?.focusWindow?.();
+    }
+  },
+  true
+);
+
 // ---------- small helpers ----------
 
 const srcPos = (p: V3): V3 => [p[0], 0 - p[2], p[1]];
@@ -131,7 +236,7 @@ function chat(from: string, text: string, color = '#ddd'): void {
 }
 
 function setTitle(): void {
-  document.title = `${dirty ? '* ' : ''}${mapName()} - SrcCoop Blockout Studio`;
+  document.title = `${dirty ? '* ' : ''}${mapName()} - SrcCoop Blockout`;
 }
 
 function download(name: string, content: string): void {
@@ -158,7 +263,6 @@ function loadStoredSnapshots(): void {
 
 function persistSnapshots(): void {
   try {
-    // Cap persisted snapshots to top 8 under 1.5MB total
     const slim = snapshots.slice(0, 8).filter((s) => s.json.length < 250000);
     localStorage.setItem('srcoop.snapshots', JSON.stringify(slim));
   } catch {
@@ -187,7 +291,7 @@ function renderSnapshots(): void {
   const box = $('snap-list');
   box.textContent = '';
   if (!snapshots.length) {
-    box.appendChild(h('div', 'hint', 'Пока нет сохранённых точек восстановления / No snapshots yet.'));
+    box.appendChild(h('div', 'hint', getLang() === 'ru' ? 'Снимков пока нет.' : 'No snapshots saved yet.'));
     return;
   }
   for (const s of snapshots) {
@@ -200,9 +304,9 @@ function renderSnapshots(): void {
     sub.style.color = 'var(--dim)';
     sub.style.fontSize = '11px';
     info.append(title, sub);
-    const btn = h('button', 'accent small', 'Restore / Восстановить');
-    btn.addEventListener('click', () => {
-      if (collab.connected && !confirm('Replace the shared Co-op map for everyone with this backup?')) return;
+    const btn = h('button', 'accent small', getLang() === 'ru' ? 'Восстановить' : 'Restore');
+    btn.addEventListener('click', async () => {
+      if (collab.connected && !(await uiConfirm('Replace the shared Co-op map for everyone with this snapshot?'))) return;
       try {
         const sc = normalizeScene(JSON.parse(s.json));
         replaceLocalOrSharedScene(sc);
@@ -210,7 +314,7 @@ function renderSnapshots(): void {
         setTitle();
         $('snapshots-modal').hidden = true;
       } catch (e) {
-        alert((e as Error).message);
+        await uiAlert((e as Error).message);
       }
     });
     row.append(info, btn);
@@ -218,11 +322,6 @@ function renderSnapshots(): void {
   }
 }
 
-/**
- * Safely replaces the scene:
- * - If offline, swaps to a brand-new Y.Doc first so old Yjs history never bloats or collides with future Co-op sessions.
- * - If online in Co-op, applies cleanly as one shared transaction.
- */
 function replaceLocalOrSharedScene(sc: SceneData): void {
   if (!collab.connected) {
     const fresh = new Y.Doc();
@@ -246,6 +345,7 @@ function applyI18n(): void {
   $<HTMLInputElement>('filter').placeholder = tr('ol.filter');
   populateEntityDropdown();
   populatePrefabDropdown();
+  populateMaterialSelect();
   renderVisgroups();
   refresh(true);
 }
@@ -278,7 +378,7 @@ async function saveScene(saveAs: boolean): Promise<void> {
 
 function loadText(text: string, path: string | null, hint = ''): void {
   try {
-    if (dirty) takeSnapshot(`Before opening ${hint || path || 'map'}`);
+    if (dirty) takeSnapshot(`Before open (${mapName()})`);
     const sc = normalizeScene(JSON.parse(text));
     replaceLocalOrSharedScene(sc);
     filePath = path;
@@ -290,11 +390,13 @@ function loadText(text: string, path: string | null, hint = ''): void {
     setTitle();
     refresh(true);
   } catch (e) {
-    alert(`Cannot open map: ${(e as Error).message}`);
+    void uiAlert(`Cannot open map: ${(e as Error).message}`);
   }
 }
 
 async function openScene(): Promise<void> {
+  if (dirty && !(await uiConfirm(getLang() === 'ru' ? 'Несохранённые изменения будут заменены. Продолжить?' : 'Discard unsaved changes?')))
+    return;
   if (api) {
     const r = await api.openFile({ filters: SCENE_FILTER });
     if (r) loadText(r.content, r.path);
@@ -328,8 +430,9 @@ async function readTextFile(filters: { name: string; extensions: string[] }[], a
 }
 
 async function importVmfFile(): Promise<void> {
-  if (dirty && !confirm('Discard unsaved changes? (A local backup snapshot will still be kept)')) return;
-  if (collab.connected && !confirm('You are in a co-op session: this replaces the shared map for everyone. Continue?')) return;
+  if (dirty && !(await uiConfirm(getLang() === 'ru' ? 'Несохранённые изменения будут заменены. Продолжить?' : 'Discard unsaved changes?')))
+    return;
+  if (collab.connected && !(await uiConfirm('Replace the shared Co-op map for everyone?'))) return;
   const f = await readTextFile(VMF_FILTER, '.vmf');
   if (!f) return;
   try {
@@ -349,7 +452,7 @@ async function importVmfFile(): Promise<void> {
     setTitle();
     refresh(true);
   } catch (e) {
-    alert(`Cannot import: ${(e as Error).message}`);
+    await uiAlert(`Cannot import: ${(e as Error).message}`);
   }
 }
 
@@ -365,7 +468,7 @@ function scheduleAutosave(): void {
   window.clearTimeout(autosaveTimer);
   autosaveTimer = window.setTimeout(() => {
     if (api) void api.autosaveWrite(JSON.stringify(vp.getScene()));
-    if (++autoSnapCounter % 15 === 0) takeSnapshot(`Auto-backup (${mapName()})`);
+    if (++autoSnapCounter % 15 === 0) takeSnapshot(`Auto (${mapName()})`);
   }, 4000);
 }
 
@@ -380,7 +483,7 @@ vp.onDocChange = () => {
 // ---------- compile ----------
 
 async function compile(runOnly = false): Promise<void> {
-  if (!api) return alert('Compiling only works in the desktop app.');
+  if (!api) return uiAlert('Compiling is available in the desktop build.');
   if (compiling) return;
   if (!(await ensureGame(() => void compile(runOnly)))) return;
   compiling = true;
@@ -405,7 +508,7 @@ async function compile(runOnly = false): Promise<void> {
     });
     if (res.leak) {
       vp.setLeak(res.leak.map(fromSource));
-      chat('compiler', 'Leak found: the red line shows where the map is open.', '#ff6b6b');
+      chat('vbsp', 'Leak detected — red pointfile drawn in viewport.', '#e05a5a');
     }
   } finally {
     compiling = false;
@@ -420,7 +523,7 @@ async function compile(runOnly = false): Promise<void> {
 
 const actions: Record<string, () => void> = {
   studio: () => void openStudio(),
-  new: () => ($('new-modal').hidden = false),
+  new: () => openModal('new-modal'),
   open: () => void openScene(),
   importvmf: () => void importVmfFile(),
   save: () => void saveScene(false),
@@ -428,7 +531,7 @@ const actions: Record<string, () => void> = {
   export: () => void exportFile(),
   snapshots: () => {
     renderSnapshots();
-    $('snapshots-modal').hidden = false;
+    openModal('snapshots-modal');
   },
   undo: () => vp.undo(),
   redo: () => vp.redo(),
@@ -442,9 +545,13 @@ const actions: Record<string, () => void> = {
   rotr: () => vp.rotateSelected(1),
   punch: () => {
     const n = vp.carveWithSelection();
-    if (!n) alert(getLang() === 'ru'
-      ? 'Выделите браш-«резак», пересекающий стену, и нажмите «Вырез (CSG)», чтобы прорубить аккуратный дверной или оконный проём.'
-      : 'Select a cutter box overlapping a wall brush, then click Punch Hole to carve an opening.');
+    if (!n) {
+      void uiAlert(
+        getLang() === 'ru'
+          ? 'Выделите браш-резак, пересекающий стену (обычный box), и нажмите «Вырез».'
+          : 'Select a cutter box overlapping a world box brush, then click Carve.'
+      );
+    }
   },
   translate: () => vp.setMode('translate'),
   scale: () => vp.setMode('scale'),
@@ -465,7 +572,7 @@ const actions: Record<string, () => void> = {
   palette: () => openPalette(),
   net: () => void openNet(),
   settings: () => void openSettings(),
-  help: () => ($('help-modal').hidden = false)
+  help: () => openModal('help-modal')
 };
 
 document.querySelectorAll<HTMLButtonElement>('button[data-act]').forEach((b) =>
@@ -497,9 +604,9 @@ function populateMaterialSelect(): void {
 
   if (customMats.length) {
     const grp = document.createElement('optgroup');
-    grp.label = getLang() === 'ru' ? 'Материалы вашей игры' : 'Custom Game Materials';
+    grp.label = getLang() === 'ru' ? 'Текстуры мода' : 'Mod Textures';
     for (const cm of customMats) {
-      grp.appendChild(new Option(cm.material.replace(/^SRCOOP\//, '★ ').toLowerCase(), cm.material));
+      grp.appendChild(new Option(cm.material.toLowerCase(), cm.material));
       dlMats.appendChild(new Option(cm.material));
     }
     matSel.appendChild(grp);
@@ -578,12 +685,19 @@ if (api) api.onLog(log);
 
 document.querySelectorAll<HTMLElement>('.modal').forEach((m) => {
   m.addEventListener('mousedown', (e) => {
-    if (e.target === m) m.hidden = true;
+    if (e.target === m && m.id !== 'dialog-modal') m.hidden = true;
   });
   m.querySelectorAll<HTMLElement>('[data-close]').forEach((b) => b.addEventListener('click', () => (m.hidden = true)));
 });
 
 window.addEventListener('keydown', (e) => {
+  if (!$('dialog-modal').hidden) {
+    if (e.code === 'Escape') {
+      e.preventDefault();
+      closeDialog(false);
+    }
+    return;
+  }
   const ctrl = e.ctrlKey || e.metaKey;
   const typing = e.target instanceof HTMLElement && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName);
   if (ctrl && e.code === 'KeyK') {
@@ -594,7 +708,7 @@ window.addEventListener('keydown', (e) => {
     void saveScene(e.shiftKey);
   } else if (ctrl && e.code === 'KeyN') {
     e.preventDefault();
-    $('new-modal').hidden = false;
+    openModal('new-modal');
   } else if (ctrl && e.code === 'KeyO') {
     e.preventDefault();
     void openScene();
@@ -606,7 +720,7 @@ window.addEventListener('keydown', (e) => {
     void compile(false);
   } else if (e.code === 'F1' || (!typing && e.key === '?')) {
     e.preventDefault();
-    $('help-modal').hidden = false;
+    openModal('help-modal');
   } else if (e.code === 'Escape') {
     document.querySelectorAll<HTMLElement>('.modal').forEach((m) => (m.hidden = true));
   }
@@ -623,34 +737,34 @@ interface PaletteCmd {
 function buildPaletteCommands(): PaletteCmd[] {
   const ru = getLang() === 'ru';
   const cmds: PaletteCmd[] = [
-    { title: ru ? 'Открыть Студию Игры (Создать игру с нуля)' : 'Open Game Studio (Create New Game)', cat: 'Studio', run: () => void openStudio() },
-    { title: ru ? 'Проверить карту на утечки и ошибки (Check)' : 'Check Map for Leaks & Broken I/O', cat: 'Map', run: actions.check },
-    { title: ru ? 'Обернуть карту в Skybox + Солнце' : 'Seal Outdoor Map with Skybox + Sunlight', cat: 'Generator', run: () => void vp.sealWithSkybox(256) },
-    { title: ru ? 'Вырезать проём в стене (Punch Hole / CSG)' : 'Punch Hole / Carve Doorway (Ctrl+Shift+X)', cat: 'Modeling', run: actions.punch },
-    { title: ru ? 'Превратить стену в арку (Make Archway)' : 'Make Vaulted Archway from Box', cat: 'Generator', run: () => void vp.archSelected(ui.archPillar, ui.archBevel) },
-    { title: ru ? 'Сделать полую комнату (Hollow Ctrl+H)' : 'Hollow Box into Room (Ctrl+H)', cat: 'Generator', run: () => void vp.hollowSelected(ui.hollow, ui.hollowMode) },
-    { title: ru ? 'Сделать лестницу с плавным Playerclip' : 'Generate Stairs with Smooth Playerclip', cat: 'Generator', run: () => void vp.stairsSelected(ui.stairDir, ui.stepH, true) },
-    { title: ru ? 'Выровнять выделенное по сетке (Ctrl+B)' : 'Snap Selection to Grid (Ctrl+B)', cat: 'Transform', run: () => vp.snapSelectedToGrid() },
-    { title: ru ? 'Заменить материал на всей карте...' : 'Replace Material across Map...', cat: 'Material', run: () => openReplaceMat() },
-    { title: ru ? '4-оконный режим Quad View (5 / F2)' : 'Toggle 4-Quad Split View (5 / F2)', cat: 'View', run: () => vp.setView(vp.view === 'quad' ? 'persp' : 'quad') },
-    { title: ru ? 'Срез крыш / Скрыть потолки (Alt+C)' : 'Toggle Roof Cutaway (Alt+C)', cat: 'View', run: () => vp.setHideRoofs(!vp.hideRoofs) },
-    { title: ru ? 'Силуэт игрока 72 юнита (P)' : 'Toggle 72u Player Scale Mannequin (P)', cat: 'View', run: () => vp.setShowPlayer(!vp.showPlayer) },
-    { title: ru ? 'Показать все скрытые объекты (Shift+H)' : 'Show All Hidden Objects (Shift+H)', cat: 'View', run: () => vp.showAll() },
-    { title: ru ? 'Точки восстановления и бэкапы' : 'Safety Backups & Restore Snapshots', cat: 'File', run: actions.snapshots }
+    { title: ru ? 'Мод / Игра (проект)' : 'Mod / Game Setup', cat: 'Project', run: () => void openStudio() },
+    { title: ru ? 'Проверить карту (Check)' : 'Check Map', cat: 'Map', run: actions.check },
+    { title: ru ? 'Обернуть в Skybox + Солнце' : 'Skybox Shell + light_environment', cat: 'Build', run: () => void vp.sealWithSkybox(256) },
+    { title: ru ? 'Вырезать проём (Carve Ctrl+Shift+X)' : 'Carve Opening (Ctrl+Shift+X)', cat: 'CSG', run: actions.punch },
+    { title: ru ? 'Арка из коробки (Arch)' : 'Make Arch from Box', cat: 'Build', run: () => void vp.archSelected(ui.archPillar, ui.archBevel) },
+    { title: ru ? 'Полость (Hollow Ctrl+H)' : 'Hollow Box (Ctrl+H)', cat: 'Build', run: () => void vp.hollowSelected(ui.hollow, ui.hollowMode) },
+    { title: ru ? 'Лестница + Playerclip' : 'Stairs + Playerclip', cat: 'Build', run: () => void vp.stairsSelected(ui.stairDir, ui.stepH, true) },
+    { title: ru ? 'Выровнять по сетке (Ctrl+B)' : 'Snap Selection to Grid (Ctrl+B)', cat: 'Edit', run: () => vp.snapSelectedToGrid() },
+    { title: ru ? 'Замена текстуры...' : 'Replace Texture...', cat: 'Texture', run: () => openReplaceMat() },
+    { title: ru ? '4-View режим (5 / F2)' : 'Toggle 4-View Split (5 / F2)', cat: 'View', run: () => vp.setView(vp.view === 'quad' ? 'persp' : 'quad') },
+    { title: ru ? 'Скрыть крыши (Alt+C)' : 'Toggle Hide Roofs (Alt+C)', cat: 'View', run: () => vp.setHideRoofs(!vp.hideRoofs) },
+    { title: ru ? 'Габарит игрока 72u (P)' : 'Toggle 32x32x72 Player Hull (P)', cat: 'View', run: () => vp.setShowPlayer(!vp.showPlayer) },
+    { title: ru ? 'Показать все скрытые (Shift+H)' : 'Show All Hidden (Shift+H)', cat: 'View', run: () => vp.showAll() },
+    { title: ru ? 'Локальные снимки (История)' : 'Local History Snapshots', cat: 'File', run: actions.snapshots }
   ];
   for (const p of PREFABS) {
-    cmds.push({ title: `${ru ? 'Префаб' : 'Prefab'}: ${ru ? p.labelRu : p.label}`, cat: 'Prefab', run: () => vp.insertPrefab(p.id) });
+    cmds.push({ title: `${ru ? p.labelRu : p.label}`, cat: 'Prefab', run: () => vp.insertPrefab(p.id) });
   }
   for (const c of POINT_CLASSES) {
-    cmds.push({ title: `+ Entity: ${c}`, cat: ENTITY_DEFS[c].category ?? 'Entity', run: () => void vp.addEntity(c) });
+    cmds.push({ title: c, cat: 'Point Entity', run: () => void vp.addEntity(c) });
   }
   for (const c of BRUSH_CLASSES) {
-    cmds.push({ title: `Tie Brush -> ${c}`, cat: 'Brush Entity', run: () => vp.setBrushEntity(c) });
+    cmds.push({ title: `Tie -> ${c}`, cat: 'Brush Entity', run: () => vp.setBrushEntity(c) });
   }
   for (const s of SHAPES) {
     cmds.push({
-      title: `Shape: ${SHAPE_LABEL[s]}`,
-      cat: 'Shape',
+      title: SHAPE_LABEL[s],
+      cat: 'Primitive',
       run: () => {
         vp.drawShape = s;
         shapeSel.value = s;
@@ -665,11 +779,10 @@ let palFiltered: PaletteCmd[] = [];
 let palIdx = 0;
 
 function openPalette(): void {
-  $('palette-modal').hidden = false;
   const inp = $<HTMLInputElement>('pal-in');
   inp.value = '';
   renderPalette('');
-  setTimeout(() => inp.focus(), 10);
+  openModal('palette-modal', 'pal-in');
 }
 
 function renderPalette(query: string): void {
@@ -706,14 +819,14 @@ $('pal-in').addEventListener('keydown', (e) => {
   }
 });
 
-// ---------- Replace Material Modal & Snapshots Modal ----------
+// ---------- Replace Material & Snapshots ----------
 
 function openReplaceMat(initialFrom?: string): void {
   const selMat = initialFrom ?? vp.selectedBrushes[0]?.material ?? vp.drawMaterial;
   $<HTMLInputElement>('rm-from').value = selMat;
   $<HTMLInputElement>('rm-to').value = vp.drawMaterial;
   $<HTMLInputElement>('rm-sel-only').checked = vp.selectedBrushes.length > 1;
-  $('repmat-modal').hidden = false;
+  openModal('repmat-modal', 'rm-to');
 }
 
 $('rm-apply').addEventListener('click', () => {
@@ -723,21 +836,21 @@ $('rm-apply').addEventListener('click', () => {
     $<HTMLInputElement>('rm-sel-only').checked
   );
   $('repmat-modal').hidden = true;
-  log(`Replaced material on ${n} brush(es).\n`);
+  log(`Replaced texture on ${n} brush(es).\n`);
   refresh(true);
 });
 
 $('snap-take').addEventListener('click', () => {
-  takeSnapshot(`Manual backup (${mapName()})`);
+  takeSnapshot(`Manual (${mapName()})`);
   renderSnapshots();
 });
 
-// ---------- Settings & Game Setup ----------
+// ---------- Settings & Game Picker ----------
 
 async function openSettings(): Promise<void> {
-  if (!api) return alert('Settings are only available in the desktop app.');
+  if (!api) return uiAlert('Settings are only available in the desktop build.');
   const s = await api.getSettings();
-  $<HTMLInputElement>('s-current').value = s.gameDir ? `${s.gameDir.split(/[\\/]/).pop()}   (${s.gameDir})` : 'Not set yet';
+  $<HTMLInputElement>('s-current').value = s.gameDir ? `${s.gameDir.split(/[\\/]/).pop()}   (${s.gameDir})` : 'Not configured';
   $<HTMLInputElement>('s-bin').value = s.binDir;
   $<HTMLInputElement>('s-game').value = s.gameDir;
   $<HTMLInputElement>('s-exe').value = s.gameExe;
@@ -746,7 +859,7 @@ async function openSettings(): Promise<void> {
   $<HTMLInputElement>('s-vbsp').value = s.vbspArgs;
   $<HTMLInputElement>('s-vvis').value = s.vvisArgs;
   $<HTMLInputElement>('s-vrad').value = s.vradArgs;
-  $('settings-modal').hidden = false;
+  openModal('settings-modal', 's-bin');
 }
 
 document.querySelectorAll<HTMLButtonElement>('button[data-pick]').forEach((b) =>
@@ -811,7 +924,7 @@ function renderSetupList(list: SteamGame[]): void {
       h(
         'div',
         'hint tight',
-        'No Steam games with Source tools found. Install "Source SDK Base 2013 Singleplayer" from Steam (Library -> Tools), or pick a folder below.'
+        'No Steam games with Source tools detected. Install "Source SDK Base 2013 Singleplayer" in Steam (Library -> Tools) or browse manually.'
       )
     );
   for (const g of list) {
@@ -825,11 +938,11 @@ function renderSetupList(list: SteamGame[]): void {
 }
 
 async function openSetup(done?: () => void): Promise<void> {
-  if (!api) return void alert('Game setup is only available in the desktop app.');
+  if (!api) return uiAlert('Game configuration is only available in the desktop build.');
   setupDone = done ?? null;
   $('setup-msg').textContent = '';
   $('settings-modal').hidden = true;
-  $('setup-modal').hidden = false;
+  openModal('setup-modal', 'setup-name');
   renderSetupList(await api.detectSteam());
 }
 
@@ -843,7 +956,7 @@ async function ensureGame(next: () => void): Promise<boolean> {
   const list = await api.detectSteam();
   if (list.length === 1) {
     await applyGame(list[0]);
-    log(`Using ${list[0].label} (found automatically). Change it any time in Settings.\n`);
+    log(`Using ${list[0].label} (auto-detected).\n`);
     return true;
   }
   await openSetup(next);
@@ -867,22 +980,25 @@ $('setup-pick').addEventListener('click', async () => {
 });
 $('setup-create').addEventListener('click', async () => {
   const name = $<HTMLInputElement>('setup-name').value;
-  if (!name.trim()) return void ($('setup-msg').textContent = 'Type a name for your new game first.');
+  if (!name.trim()) return void ($('setup-msg').textContent = 'Enter a mod name.');
   const r = await api?.createGame({ name, template: 'story' });
   if (!r) return;
   if (r.game) {
     await chooseGame(r.game, r.notes);
-    if (r.starterMap && (!dirty || confirm('Open the new game\'s starter Chapter 1 map?'))) {
+    if (r.starterMap && (!dirty || (await uiConfirm('Load the new mod starter map?')))) {
       loadText(r.starterMap, r.starterMapPath ?? null, 'ch1_start');
     }
   } else $('setup-msg').textContent = r.notes.join('\n');
 });
 
-// ---------- GAME STUDIO (Create & Manage Standalone Source Games From Scratch) ----------
+// ---------- Mod / Project Setup ----------
 
 function switchStudioTab(tabId: string): void {
   document.querySelectorAll<HTMLElement>('[data-st-tab]').forEach((b) => b.classList.toggle('on', b.dataset.stTab === tabId));
   for (const id of ['st-create', 'st-maps', 'st-mats']) $(id).hidden = id !== tabId;
+  if (tabId === 'st-create') focusElement($('st-name'));
+  else if (tabId === 'st-maps') focusElement($('st-new-map-name'));
+  else if (tabId === 'st-mats') focusElement($('cm-name'));
 }
 
 document.querySelectorAll<HTMLElement>('[data-st-tab]').forEach((b) =>
@@ -900,16 +1016,16 @@ document.querySelectorAll<HTMLElement>('#st-templates [data-tpl]').forEach((card
 );
 
 async function openStudio(defaultTab?: string): Promise<void> {
-  $('studio-modal').hidden = false;
   $('studio-msg').textContent = '';
-  if (api) {
+  let tab = defaultTab ?? 'st-create';
+  if (api && !defaultTab) {
     const info = await api.getProjectInfo();
-    switchStudioTab(defaultTab ?? (info ? 'st-maps' : 'st-create'));
-    await refreshStudioInfo();
-  } else {
-    switchStudioTab('st-create');
-    $('studio-msg').textContent = 'Note: Desktop app (Electron) is required to write mod folders to Steam sourcemods. You can still preview starter levels via New!';
+    if (info) tab = 'st-maps';
   }
+  openModal('studio-modal');
+  switchStudioTab(tab);
+  if (api) await refreshStudioInfo();
+  else $('studio-msg').textContent = 'Desktop build is required to write sourcemod directories.';
 }
 
 async function refreshStudioInfo(): Promise<void> {
@@ -922,26 +1038,25 @@ async function refreshStudioInfo(): Promise<void> {
   cmList.textContent = '';
 
   if (!info) {
-    banner.textContent = 'Игра ещё не выбрана. Создайте новую игру во вкладке «1. Новая игра с нуля» или выберите существующую папку.';
+    banner.textContent = getLang() === 'ru' ? 'Мод не выбран. Создайте новый или укажите папку игры.' : 'No active game configured.';
     return;
   }
-  banner.textContent = `Активная игра: ${info.title}  (${info.gameDir})  |  Стартовая карта: ${info.startMap || '(не задана)'}`;
+  banner.textContent = `${info.title}  |  ${info.gameDir}  |  start: ${info.startMap || '-'}`;
 
   if (!info.maps.length) {
-    mapList.appendChild(h('div', 'hint tight', 'В проекте пока нет сохранённых карт. Нажмите «Сохранить текущую карту в игру» или создайте новую главу выше.'));
+    mapList.appendChild(h('div', 'hint tight', getLang() === 'ru' ? 'Нет карт в проекте.' : 'No maps in project directory.'));
   }
   for (const m of info.maps) {
     const row = h('div', 'map-row');
-    const title = h('b', '', m.name);
-    row.appendChild(title);
-    if (m.isStart) row.appendChild(h('span', 'pill acc', 'Chapter 1 Start'));
-    if (m.hasJson) row.appendChild(h('span', 'pill ok', '.srcoop.json'));
-    if (m.hasBsp) row.appendChild(h('span', 'pill ok', '.bsp ready'));
+    row.appendChild(h('b', '', m.name));
+    if (m.isStart) row.appendChild(h('span', 'tag acc', 'start'));
+    if (m.hasJson) row.appendChild(h('span', 'tag ok', 'src'));
+    if (m.hasBsp) row.appendChild(h('span', 'tag ok', 'bsp'));
 
     if (m.hasJson) {
-      const openBtn = h('button', 'small', 'Открыть');
+      const openBtn = h('button', 'small', getLang() === 'ru' ? 'Открыть' : 'Open');
       openBtn.addEventListener('click', async () => {
-        if (dirty && !confirm('Discard unsaved changes?')) return;
+        if (dirty && !(await uiConfirm(getLang() === 'ru' ? 'Сбросить несохранённые правки?' : 'Discard unsaved changes?'))) return;
         const f = await api.openProjectMap(m.name);
         if (f) {
           loadText(f.content, f.path, m.name);
@@ -952,8 +1067,8 @@ async function refreshStudioInfo(): Promise<void> {
     }
 
     if (!m.isStart) {
-      const startBtn = h('button', 'small', 'Сделать стартовой');
-      startBtn.title = 'Записывает эту карту в cfg/chapter1.cfg и фон главного меню';
+      const startBtn = h('button', 'small', 'chapter1');
+      startBtn.title = 'Set as chapter1.cfg & menu background map';
       startBtn.addEventListener('click', async () => {
         await api.setProjectStartMap(m.name, true);
         await refreshStudioInfo();
@@ -962,8 +1077,8 @@ async function refreshStudioInfo(): Promise<void> {
     }
 
     if (m.name !== mapName()) {
-      const linkBtn = h('button', 'small', '+ Переход сюда');
-      linkBtn.title = 'Поставить на текущую карту триггер перехода (trigger_changelevel + info_landmark) на эту карту';
+      const linkBtn = h('button', 'small', '+ changelevel');
+      linkBtn.title = 'Insert trigger_changelevel + info_landmark pointing to this map';
       linkBtn.addEventListener('click', () => {
         const lm = `lm_to_${m.name}`;
         vp.insertPrefab('level_exit');
@@ -989,21 +1104,20 @@ async function refreshStudioInfo(): Promise<void> {
   customMats = info.customMaterials;
   populateMaterialSelect();
   if (!customMats.length) {
-    cmList.appendChild(h('div', 'hint tight', 'Пока нет кастомных материалов. Создайте первый материал выше!'));
+    cmList.appendChild(h('div', 'hint tight', getLang() === 'ru' ? 'Пользовательских .vmt пока нет.' : 'No custom .vmt files yet.'));
   } else {
     for (const cm of customMats) {
       const row = h('div', 'map-row');
       const sw = h('span');
       Object.assign(sw.style, {
-        width: '16px',
-        height: '16px',
-        borderRadius: '3px',
+        width: '12px',
+        height: '12px',
         background: cm.color,
         border: '1px solid #000',
         display: 'inline-block'
       });
-      row.append(sw, h('b', '', cm.material), h('span', 'pill', cm.pattern), h('span', 'pill', cm.surfaceprop));
-      const useBtn = h('button', 'small accent', 'Выбрать / Применить');
+      row.append(sw, h('b', '', cm.material), h('span', 'tag', cm.pattern), h('span', 'tag', cm.surfaceprop));
+      const useBtn = h('button', 'small', getLang() === 'ru' ? 'Применить' : 'Use');
       useBtn.addEventListener('click', () => {
         vp.drawMaterial = cm.material;
         matSel.value = cm.material;
@@ -1018,14 +1132,15 @@ async function refreshStudioInfo(): Promise<void> {
 }
 
 $('st-create-btn').addEventListener('click', async () => {
-  if (!api) return alert('Creating a standalone Source mod folder requires the desktop app.');
+  if (!api) return uiAlert('Desktop build is required to create sourcemod folders.');
   const name = $<HTMLInputElement>('st-name').value.trim();
   const author = $<HTMLInputElement>('st-author').value.trim();
   if (!name) {
-    $('studio-msg').textContent = 'Введите название вашей новой игры!';
+    $('studio-msg').textContent = getLang() === 'ru' ? 'Укажите название мода.' : 'Enter a mod title.';
+    focusElement($('st-name'));
     return;
   }
-  $('studio-msg').textContent = 'Создание структуры игры и стартового уровня...';
+  $('studio-msg').textContent = getLang() === 'ru' ? 'Создание файлов мода...' : 'Writing mod directory...';
   const r = await api.createGame({ name, author, template: selectedGameTpl });
   if (!r.game) {
     $('studio-msg').textContent = r.notes.join('\n');
@@ -1033,7 +1148,7 @@ $('st-create-btn').addEventListener('click', async () => {
   }
   await applyGame(r.game);
   showConsole();
-  log(`\n=== Game Studio: ${name} ===\n${r.notes.join('\n')}\n`);
+  log(`\n=== Mod Created: ${name} ===\n${r.notes.join('\n')}\n`);
   if (r.starterMap) {
     loadText(r.starterMap, r.starterMapPath ?? null, 'ch1_start');
   }
@@ -1042,7 +1157,7 @@ $('st-create-btn').addEventListener('click', async () => {
 
 $('st-save-proj').addEventListener('click', async () => {
   if (!api) return;
-  const name = prompt('Имя карты в проекте (латиницей, например ch1_start или ch2_lab):', mapName());
+  const name = await uiPrompt(getLang() === 'ru' ? 'Имя файла карты (латиницей):' : 'Map filename:', mapName(), 'Save to Mod');
   if (!name) return;
   const savedPath = await api.saveProjectMap(name, JSON.stringify(vp.getScene(), null, 2));
   if (savedPath) {
@@ -1057,7 +1172,7 @@ $('st-launch-menu').addEventListener('click', async () => {
   if (!api) return;
   showConsole();
   const ok = await api.launchModMenu();
-  if (!ok) alert('Не удалось запустить exe игры. Проверьте настройки игры.');
+  if (!ok) await uiAlert(getLang() === 'ru' ? 'Исполняемый файл игры не найден. Проверьте «Пути».' : 'Game executable not found.');
 });
 
 $('st-pick-other').addEventListener('click', () => {
@@ -1068,8 +1183,11 @@ $('st-pick-other').addEventListener('click', () => {
 $('st-new-map-btn').addEventListener('click', async () => {
   if (!api) return;
   const rawName = $<HTMLInputElement>('st-new-map-name').value.trim();
-  if (!rawName) return alert('Введите имя новой карты (например ch2_sewers).');
-  if (dirty && !confirm('Текущая карта не сохранена. Продолжить?')) return;
+  if (!rawName) {
+    focusElement($('st-new-map-name'));
+    return;
+  }
+  if (dirty && !(await uiConfirm(getLang() === 'ru' ? 'Текущая карта не сохранена. Продолжить?' : 'Discard unsaved changes?'))) return;
   const tpl = $<HTMLSelectElement>('st-new-map-tpl').value as StarterMapKind;
   vp.loadStarterTemplate(tpl, rawName.toUpperCase());
   const savedPath = await api.saveProjectMap(rawName, JSON.stringify(vp.getScene(), null, 2));
@@ -1084,9 +1202,12 @@ $('st-new-map-btn').addEventListener('click', async () => {
 });
 
 $('cm-create-btn').addEventListener('click', async () => {
-  if (!api) return alert('Custom .VMT writing requires the desktop app.');
+  if (!api) return uiAlert('Desktop build is required to write .vmt files.');
   const name = $<HTMLInputElement>('cm-name').value.trim();
-  if (!name) return alert('Введите название материала (латиницей, например neon_blue).');
+  if (!name) {
+    focusElement($('cm-name'));
+    return;
+  }
   try {
     const req: CustomMatRequest = {
       name,
@@ -1100,18 +1221,18 @@ $('cm-create-btn').addEventListener('click', async () => {
     if (vp.selectedBrushes.length) vp.updateSelectedBrushes({ material: cm.material });
     $<HTMLInputElement>('cm-name').value = '';
     await refreshStudioInfo();
-    log(`Created custom Source material: ${cm.material}\n`);
+    log(`Wrote material: ${cm.material}\n`);
   } catch (e) {
-    alert((e as Error).message);
+    await uiAlert((e as Error).message);
   }
 });
 
-// ---------- New Map, Welcome, Manual ----------
+// ---------- New Map & Reference ----------
 
-function newMap(kind: StarterMapKind): void {
-  if (dirty && !confirm('Discard unsaved changes? (A backup snapshot will be saved automatically)')) return;
-  if (collab.connected && !confirm('You are in a co-op session: this replaces the shared map for everyone. Continue?')) return;
-  if (dirty) takeSnapshot(`Before new map (${mapName()})`);
+async function createNewMap(kind: StarterMapKind): Promise<void> {
+  if (dirty && !(await uiConfirm(getLang() === 'ru' ? 'Сбросить несохранённые изменения?' : 'Discard unsaved changes?'))) return;
+  if (collab.connected && !(await uiConfirm('Replace the shared Co-op map for everyone?'))) return;
+  if (dirty) takeSnapshot(`Before new (${mapName()})`);
   if (!collab.connected) {
     const fresh = new Y.Doc();
     vp.replaceDoc(fresh);
@@ -1133,7 +1254,7 @@ function newMap(kind: StarterMapKind): void {
   refresh(true);
 }
 document.querySelectorAll<HTMLElement>('[data-new]').forEach((b) =>
-  b.addEventListener('click', () => newMap(b.dataset.new as StarterMapKind))
+  b.addEventListener('click', () => void createNewMap(b.dataset.new as StarterMapKind))
 );
 
 document.querySelectorAll<HTMLElement>('[data-tab]').forEach((b) =>
@@ -1143,34 +1264,19 @@ document.querySelectorAll<HTMLElement>('[data-tab]').forEach((b) =>
   })
 );
 
-const closeWelcome = (): void => {
-  localStorage.setItem('srcoop.welcome', '2');
-  $('welcome-modal').hidden = true;
-};
-$('w-go').addEventListener('click', closeWelcome);
-$('w-manual').addEventListener('click', () => {
-  closeWelcome();
-  $('help-modal').hidden = false;
-});
-$('w-studio').addEventListener('click', () => {
-  closeWelcome();
-  void openStudio('st-create');
-});
-
 function tipText(): string {
   if (!vp.brushes.size) return tr('tip.empty');
   const ents = [...vp.entities.values()];
   if (!ents.some((e) => e.classname.startsWith('info_player_'))) return tr('tip.spawn');
   if (!ents.some((e) => e.classname.startsWith('light'))) return tr('tip.light');
-  if (api && !gameReady) return tr('tip.ready');
   return '';
 }
 
-// ---------- Co-op (With Reconnect Safety & Fresh Y.Doc Isolation) ----------
+// ---------- Co-op Network ----------
 
 async function openNet(): Promise<void> {
   $<HTMLButtonElement>('n-reconnect').disabled = !collab.canReconnect;
-  $('net-modal').hidden = false;
+  openModal('net-modal', 'n-addr');
 }
 
 function netInfo(t: string): void {
@@ -1191,17 +1297,12 @@ collab.onPeers = (p) => {
 };
 collab.onPing = (p) => {
   vp.ping(p.pos, p.color);
-  chat('•', `${p.name} pinged a spot`, p.color);
+  chat('*', `${p.name} pinged`, p.color);
 };
 
-/**
- * CRITICAL FIX FOR CO-OP RECONNECT MAP DELETION:
- * Never `.clear()` an existing Y.Doc! Save a pre-join backup snapshot if needed,
- * then create and attach a brand-new `Y.Doc` right before applying the host's authoritative state.
- */
 collab.onPrepareFreshDoc = () => {
   if (dirty && !collab.isJoinSession) {
-    takeSnapshot(`Pre-Join local backup (${mapName()})`);
+    takeSnapshot(`Pre-connect (${mapName()})`);
   }
   const fresh = new Y.Doc();
   vp.replaceDoc(fresh);
@@ -1218,29 +1319,28 @@ $('n-autorec').addEventListener('change', (e) => {
 });
 
 $('n-host').addEventListener('click', async () => {
-  if (!api) return netInfo('Hosting is only available in the desktop app.');
+  if (!api) return netInfo('Hosting requires the desktop build.');
   const port = Number($<HTMLInputElement>('n-host-port').value) || 12345;
   const pw = $<HTMLInputElement>('n-pass').value;
   try {
-    // Seed embedded server immediately with the host's current Yjs state before accepting guests!
     const seed = Y.encodeStateAsUpdate(vp.doc);
     const info = await api.hostStart(port, pw, seed);
     hosting = true;
     collab.connect(`ws://127.0.0.1:${info.port}`, $<HTMLInputElement>('n-name').value, pw, false);
     netInfo(
-      `Hosting on port ${info.port}. Friends join with: ${info.ips.map((ip) => `${ip}:${info.port}`).join(' or ') || '(use VPN IP)'}${pw ? '  (password set)' : ''}`
+      `Listening on ${info.port}. Address: ${info.ips.map((ip) => `${ip}:${info.port}`).join(' / ') || '127.0.0.1:' + info.port}${pw ? ' (password active)' : ''}`
     );
   } catch (e) {
-    netInfo(`Cannot host: ${(e as Error).message}`);
+    netInfo(`Host error: ${(e as Error).message}`);
   }
 });
 
 $('n-join').addEventListener('click', () => {
   let a = $<HTMLInputElement>('n-addr').value.trim();
-  if (!a) return netInfo('Enter the host address, e.g. 192.168.0.10:12345');
+  if (!a) return netInfo('Specify host ip:port');
   if (!/^wss?:\/\//.test(a)) a = `ws://${a}`;
   if (dirty && !collab.isJoinSession) {
-    takeSnapshot(`Before joining ${a}`);
+    takeSnapshot(`Pre-connect (${mapName()})`);
   }
   collab.connect(a, $<HTMLInputElement>('n-name').value, $<HTMLInputElement>('n-pass').value, true);
 });
@@ -1271,8 +1371,8 @@ function renderPeers(): void {
   if (!collab.connected) {
     const d = h('div', 'hint', tr('ol.nocoop'));
     if (collab.canReconnect) {
-      const rb = h('button', 'small accent', 'Reconnect / Переподключиться');
-      rb.style.marginTop = '6px';
+      const rb = h('button', 'small', 'Reconnect');
+      rb.style.marginTop = '4px';
       rb.addEventListener('click', () => collab.reconnectNow());
       d.append(h('br'), rb);
     }
@@ -1282,14 +1382,14 @@ function renderPeers(): void {
   const me = h('div', 'peer');
   const dot = h('i');
   dot.style.background = collab.color;
-  me.append(dot, h('span', '', `${collab.name} (you)`));
+  me.append(dot, h('span', '', `${collab.name} (local)`));
   box.appendChild(me);
   for (const p of collab.peerList) {
     const row = h('div', 'peer');
     const d = h('i');
     d.style.background = p.color;
     row.append(d, h('span', '', p.name));
-    row.title = 'Click to jump to this player';
+    row.title = 'Teleport camera to peer';
     row.addEventListener('click', () => vp.jumpTo(p.pos, p.yaw, p.pitch));
     box.appendChild(row);
   }
@@ -1307,7 +1407,6 @@ function renderVisgroups(): void {
     const dot = h('i');
     dot.style.background = cat.color;
     chip.append(dot, h('span', '', ru ? cat.labelRu : cat.label));
-    chip.title = 'Click to show/hide category';
     chip.addEventListener('click', () => {
       vp.toggleCategory(cat.id);
       renderVisgroups();
@@ -1318,8 +1417,8 @@ function renderVisgroups(): void {
     const off = vp.hiddenLayers.has(layer);
     const chip = h('button', `vis-chip${off ? ' off' : ''}`);
     const dot = h('i');
-    dot.style.background = '#e9c46a';
-    chip.append(dot, h('span', '', `#${layer}`));
+    dot.style.background = '#c9a654';
+    chip.append(dot, h('span', '', layer));
     chip.addEventListener('click', () => {
       vp.toggleLayer(layer);
       renderVisgroups();
@@ -1341,14 +1440,14 @@ $('filter').addEventListener('input', (e) => {
 function itemRow(id: string, cls: string, label: string, group?: string, locked?: boolean): HTMLElement {
   const vis = vp.isItemVisible(id);
   const row = h('div', `item ${cls}${vp.selected.has(id) ? ' sel' : ''}${!vis ? ' off' : ''}`);
-  const eye = h('span', 'eye', vp.hidden.has(id) ? '\u25cb' : '\u25cf');
-  eye.title = 'Show / hide (H)';
+  const eye = h('span', 'eye', vp.hidden.has(id) ? '-' : '+');
+  eye.title = 'Toggle visibility (H)';
   eye.addEventListener('click', (e) => {
     e.stopPropagation();
     vp.setHidden([id], !vp.hidden.has(id));
   });
   row.appendChild(eye);
-  if (locked) row.appendChild(h('span', 'badge', '🔒'));
+  if (locked) row.appendChild(h('span', 'badge', 'L'));
   if (group) row.appendChild(h('span', 'badge', 'G'));
   row.appendChild(h('span', '', label));
   row.addEventListener('click', (e) => vp.select(id, e.ctrlKey || e.shiftKey ? 'toggle' : 'set', !e.altKey));
@@ -1370,16 +1469,16 @@ function renderOutliner(): void {
   };
   vp.brushes.forEach((b) => {
     const dims = swapYZ(b.size).join('x');
-    const tn = b.ent?.props.targetname ? ` "${b.ent.props.targetname}"` : '';
-    add(b.id, b.ent ? 'bent' : 'brush', `${b.ent ? b.ent.classname + tn : 'brush'}  ${b.shape === 'box' ? '' : b.shape + '  '}${dims}`, b.group, b.locked);
+    const tn = b.ent?.props.targetname ? ` [${b.ent.props.targetname}]` : '';
+    add(b.id, b.ent ? 'bent' : 'brush', `${b.ent ? b.ent.classname + tn : 'world'} ${b.shape === 'box' ? '' : b.shape + ' '}${dims}`, b.group, b.locked);
   });
   vp.entities.forEach((e) =>
-    add(e.id, 'ent', e.props.targetname ? `${e.classname}  "${e.props.targetname}"` : e.classname, e.group, e.locked)
+    add(e.id, 'ent', e.props.targetname ? `${e.classname} [${e.props.targetname}]` : e.classname, e.group, e.locked)
   );
-  if (shown > LIMIT) box.appendChild(h('div', 'hint', `...${shown - LIMIT} more (use the filter)`));
+  if (shown > LIMIT) box.appendChild(h('div', 'hint', `...${shown - LIMIT} more`));
 }
 
-// ---------- Rich Inspector (Visual I/O, Spawnflags, Color Picker, CSG, Generators) ----------
+// ---------- Inspector ----------
 
 function refreshTargetDatalist(): void {
   const dl = $('dl-targets');
@@ -1492,7 +1591,7 @@ function flagsEditor(
       apply({ ...props, spawnflags: String(next) });
     });
     lab.append(cb, h('span', '', label));
-    lab.title = `${label} (bit ${bit})`;
+    lab.title = `bit ${bit}`;
     grid.appendChild(lab);
   }
   parent.appendChild(grid);
@@ -1504,7 +1603,7 @@ function kvEditor(parent: HTMLElement, props: Record<string, string>, apply: (p:
     const row = h('div', 'row1 kv');
     const lab = h('label', '', k);
     lab.title = k;
-    lab.style.width = '84px';
+    lab.style.width = '82px';
 
     if (COLOR_KEYS.has(k.toLowerCase())) {
       const nums = v.trim().split(/\s+/).map(Number);
@@ -1518,8 +1617,7 @@ function kvEditor(parent: HTMLElement, props: Record<string, string>, apply: (p:
       picker.addEventListener('input', () => {
         const [r, g, b] = hexToRgbNums(picker.value);
         const br = Number.isFinite(nums[3]) ? nums[3] : 300;
-        const nv = hasBright ? `${r} ${g} ${b} ${br}` : `${r} ${g} ${b}`;
-        txt.value = nv;
+        txt.value = hasBright ? `${r} ${g} ${b} ${br}` : `${r} ${g} ${b}`;
       });
       picker.addEventListener('change', () => {
         forceInspector = true;
@@ -1529,7 +1627,7 @@ function kvEditor(parent: HTMLElement, props: Record<string, string>, apply: (p:
         forceInspector = true;
         apply({ ...props, [k]: txt.value });
       });
-      const del = h('button', 'small', '\u2715');
+      const del = h('button', 'small', 'x');
       del.addEventListener('click', () => {
         const { [k]: _gone, ...rest } = props;
         forceInspector = true;
@@ -1548,8 +1646,8 @@ function kvEditor(parent: HTMLElement, props: Record<string, string>, apply: (p:
       forceInspector = true;
       apply({ ...props, [k]: inp.value });
     });
-    const del = h('button', 'small', '\u2715');
-    del.title = 'Remove property';
+    const del = h('button', 'small', 'x');
+    del.title = 'Delete key';
     del.addEventListener('click', () => {
       const { [k]: _gone, ...rest } = props;
       forceInspector = true;
@@ -1558,17 +1656,16 @@ function kvEditor(parent: HTMLElement, props: Record<string, string>, apply: (p:
     row.append(lab, inp, del);
     parent.appendChild(row);
 
-    // Quick compass buttons for angles / movedir / pushdir
     if (DIR_KEYS.has(k.toLowerCase())) {
       const bar = h('div', 'row-wrap');
-      bar.style.paddingLeft = '94px';
+      bar.style.paddingLeft = '90px';
       const dirs: [string, string][] = [
         ['+X', '0 0 0'],
         ['+Y', '0 90 0'],
         ['-X', '0 180 0'],
         ['-Y', '0 270 0'],
         ['Up', '-90 0 0'],
-        ['Down', '90 0 0']
+        ['Dn', '90 0 0']
       ];
       for (const [lbl, val] of dirs) {
         const b = h('button', 'small', lbl);
@@ -1586,7 +1683,7 @@ function kvEditor(parent: HTMLElement, props: Record<string, string>, apply: (p:
   const k = h('input');
   k.type = 'text';
   k.placeholder = 'key';
-  k.style.flex = '0 0 84px';
+  k.style.flex = '0 0 82px';
   const v = h('input');
   v.type = 'text';
   v.placeholder = 'value';
@@ -1645,23 +1742,22 @@ function outputsEditor(parent: HTMLElement, classname: string, brush: boolean, o
     const r1 = h('div', 'io-row');
     const outIn = h('input');
     outIn.type = 'text';
-    outIn.placeholder = 'Output (OnTrigger)';
+    outIn.placeholder = 'Output';
     outIn.value = r.output;
     outIn.setAttribute('list', dlOutId);
 
     const tgtIn = h('input');
     tgtIn.type = 'text';
-    tgtIn.placeholder = 'Target name';
+    tgtIn.placeholder = 'Target';
     tgtIn.value = r.target;
     tgtIn.setAttribute('list', 'dl-targets');
 
-    const delBtn = h('button', 'small', '\u2715');
-    delBtn.title = 'Delete connection';
+    const delBtn = h('button', 'small', 'x');
     delBtn.addEventListener('click', () => {
       rows.splice(idx, 1);
       commitRows();
     });
-    r1.append(outIn, h('span', 'io-arrow', '→'), tgtIn, delBtn);
+    r1.append(outIn, h('span', 'io-sep', '->'), tgtIn, delBtn);
 
     const r2 = h('div', 'io-row');
     const dlInId = `dl-io-in-${idx}`;
@@ -1671,27 +1767,27 @@ function outputsEditor(parent: HTMLElement, classname: string, brush: boolean, o
 
     const actIn = h('input');
     actIn.type = 'text';
-    actIn.placeholder = 'Input (Open)';
+    actIn.placeholder = 'Input';
     actIn.value = r.input;
     actIn.setAttribute('list', dlInId);
 
     const paramIn = h('input');
     paramIn.type = 'text';
-    paramIn.placeholder = 'Param';
+    paramIn.placeholder = 'param';
     paramIn.value = r.param;
-    paramIn.style.maxWidth = '68px';
+    paramIn.style.maxWidth = '64px';
 
     const delayIn = h('input');
     delayIn.type = 'number';
     delayIn.step = '0.1';
     delayIn.min = '0';
-    delayIn.title = 'Delay (seconds)';
+    delayIn.title = 'Delay (sec)';
     delayIn.value = r.delay;
-    delayIn.style.maxWidth = '50px';
+    delayIn.style.maxWidth = '48px';
 
     const onceSel = h('select');
-    onceSel.style.maxWidth = '56px';
-    onceSel.add(new Option('∞', '-1'));
+    onceSel.style.maxWidth = '50px';
+    onceSel.add(new Option('inf', '-1'));
     onceSel.add(new Option('1x', '1'));
     onceSel.value = r.refires === '1' ? '1' : '-1';
 
@@ -1712,7 +1808,7 @@ function outputsEditor(parent: HTMLElement, classname: string, brush: boolean, o
   });
 
   const addRow = h('div', 'row1');
-  const addBtn = h('button', 'small accent', tr('in.addio'));
+  const addBtn = h('button', 'small', tr('in.addio'));
   addBtn.addEventListener('click', () => {
     const defOut = def.outputs?.[0] ?? (brush ? 'OnTrigger' : 'OnMapSpawn');
     const firstTarget = vp.allTargetnames[0] ?? 'door1';
@@ -1723,7 +1819,7 @@ function outputsEditor(parent: HTMLElement, classname: string, brush: boolean, o
   parent.appendChild(addRow);
 
   const det = h('details');
-  det.style.margin = '4px 10px';
+  det.style.margin = '4px 8px';
   const sum = h('summary', '', tr('in.rawio'));
   const ta = h('textarea');
   ta.rows = 3;
@@ -1742,12 +1838,12 @@ function outputsEditor(parent: HTMLElement, classname: string, brush: boolean, o
 
 function renderMapPanel(box: HTMLElement): void {
   box.appendChild(h('div', 'panel-title', tr('in.map')));
-  textRow(box, tr('in.title'), vp.mapTitle, '', 'Chapter 1: Facility', (v) => vp.setMapTitle(v));
+  textRow(box, tr('in.title'), vp.mapTitle, '', 'Chapter 1', (v) => vp.setMapTitle(v));
   textRow(box, tr('in.skybox'), vp.skyname, 'dl-sky', DEFAULT_SKY, (v) => vp.setSky(v || DEFAULT_SKY));
-  box.appendChild(h('div', 'hint', `${vp.brushes.size} brushes, ${vp.entities.size} entities`));
+  box.appendChild(h('div', 'hint', `${vp.brushes.size} solids, ${vp.entities.size} point entities`));
 
   const wrap = h('div', 'row-wrap');
-  const checkBtn = h('button', 'accent', tr('in.checkmap'));
+  const checkBtn = h('button', '', tr('in.checkmap'));
   checkBtn.addEventListener('click', actions.check);
   const skyBtn = h('button', '', tr('in.sealsky'));
   skyBtn.addEventListener('click', () => vp.sealWithSkybox(256));
@@ -1761,7 +1857,6 @@ function renderMapPanel(box: HTMLElement): void {
     for (const i of issues) {
       const d = h('div', `issue ${i.level}`, i.text);
       if (i.ids.length) {
-        d.title = 'Click to select & frame';
         d.addEventListener('click', () => {
           vp.select(i.ids, 'set', false);
           vp.frameSelected();
@@ -1780,15 +1875,6 @@ function renderMapPanel(box: HTMLElement): void {
     r.appendChild(c);
     box.appendChild(r);
   }
-  box.appendChild(
-    h(
-      'div',
-      'hint',
-      getLang() === 'ru'
-        ? 'Совет: нажмите B для рисования, R для вытягивания отдельных граней, 5 для 4-оконного режима или Ctrl+K для быстрого поиска всего.'
-        : 'Tip: press B to draw, R for one-sided Face Push/Pull, 5 for 4-Quad View, or Ctrl+K for Command Palette.'
-    )
-  );
 }
 
 function renderInspector(): void {
@@ -1800,10 +1886,10 @@ function renderInspector(): void {
 
   const n = brs.length + ents.length;
   const anyLocked = brs.some((b) => b.locked) || ents.some((e) => e.locked);
-  const titleText = n > 1 ? `${n} objects` : brs[0] ? (brs[0].ent?.classname ?? 'Brush') : ents[0].classname;
+  const titleText = n > 1 ? `${n} selected` : brs[0] ? (brs[0].ent?.classname ?? 'worldsolid') : ents[0].classname;
   const head = h('div', 'panel-title');
   head.appendChild(h('span', '', titleText));
-  const lockBtn = h('button', 'small', anyLocked ? `🔓 ${tr('in.unlock')}` : `🔒 ${tr('in.lock')}`);
+  const lockBtn = h('button', 'small', anyLocked ? tr('in.unlock') : tr('in.lock'));
   lockBtn.addEventListener('click', () => {
     vp.setLockedSelected(!anyLocked);
     refresh(true);
@@ -1811,7 +1897,6 @@ function renderInspector(): void {
   head.appendChild(lockBtn);
   box.appendChild(head);
 
-  // Quick Transform, Grouping & Layer bar
   const tfBar = h('div', 'row-wrap');
   if (n > 1) {
     const gb = h('button', 'small', tr('in.group'));
@@ -1833,18 +1918,17 @@ function renderInspector(): void {
   simB.addEventListener('click', () => vp.selectSimilar());
   const snapB = h('button', 'small', tr('in.snapgrid'));
   snapB.addEventListener('click', () => vp.snapSelectedToGrid());
-  const fxB = h('button', 'small', 'Flip X');
+  const fxB = h('button', 'small', 'Mirror X');
   fxB.addEventListener('click', () => vp.flipSelected('x'));
-  const fyB = h('button', 'small', 'Flip Y');
+  const fyB = h('button', 'small', 'Mirror Y');
   fyB.addEventListener('click', () => vp.flipSelected('y'));
-  const fzB = h('button', 'small', 'Flip Z');
+  const fzB = h('button', 'small', 'Mirror Z');
   fzB.addEventListener('click', () => vp.flipSelected('z'));
   tfBar.append(simB, snapB, fxB, fyB, fzB);
   box.appendChild(tfBar);
 
-  // Layer tag
   const curLayer = brs[0]?.layer ?? ents[0]?.layer ?? '';
-  textRow(box, tr('in.layer'), curLayer, '', 'e.g. floor2, roof, props', (v) => {
+  textRow(box, tr('in.layer'), curLayer, '', 'visgroup name', (v) => {
     const layer = v || undefined;
     if (brs.length) vp.updateSelectedBrushes({ layer });
     if (ents.length) vp.updateSelectedEntities({ layer });
@@ -1860,12 +1944,20 @@ function renderInspector(): void {
     const mats = [...customNames, ...MATERIALS, ...extra].map((m): [string, string] => [m, m]);
     selectRow(box, tr('in.material'), mats, one((b) => b.material), (v) => vp.updateSelectedBrushes({ material: v }), !one((b) => b.material));
 
-    const repBtn = h('button', 'small', '⇄');
+    const repBtn = h('button', 'small', '...');
     repBtn.title = tr('in.repmat');
     repBtn.addEventListener('click', () => openReplaceMat(brs[0].material));
-    textRow(box, tr('in.custommat'), one((b) => b.material), 'dl-mats', 'brick/brickwall003a', (v) => {
-      if (v) vp.updateSelectedBrushes({ material: v });
-    }, repBtn);
+    textRow(
+      box,
+      tr('in.custommat'),
+      one((b) => b.material),
+      'dl-mats',
+      'brick/brickwall003a',
+      (v) => {
+        if (v) vp.updateSelectedBrushes({ material: v });
+      },
+      repBtn
+    );
 
     const shapes = SHAPES.map((s): [string, string] => [s, SHAPE_LABEL[s]]);
     selectRow(box, tr('in.shape'), shapes, one((b) => b.shape), (v) => vp.updateSelectedBrushes({ shape: v as Shape }), !one((b) => b.shape));
@@ -1886,10 +1978,10 @@ function renderInspector(): void {
       tr('in.entity'),
       one((b) => b.ent?.classname ?? ''),
       'dl-brush',
-      '(world geometry)',
+      'worldspawn',
       (v) => {
         if (v && ENTITY_DEFS[v] && !ENTITY_DEFS[v].brush) {
-          alert(`${v} is a point entity; pick a brush entity such as func_detail, func_door or trigger_multiple.`);
+          void uiAlert(`${v} is a point entity; choose a brush entity such as func_detail or trigger_multiple.`);
           return refresh(true);
         }
         vp.setBrushEntity(v || null);
@@ -1897,9 +1989,8 @@ function renderInspector(): void {
       toWorldBtn
     );
 
-    // Texture UV & Lightmap controls
     const detUv = h('details');
-    detUv.style.margin = '4px 10px';
+    detUv.style.margin = '4px 8px';
     detUv.appendChild(h('summary', '', tr('in.uv')));
     const b0 = brs[0];
     const uvRow = h('div', 'row3');
@@ -1927,7 +2018,7 @@ function renderInspector(): void {
     lmIn.value = String(b0.lightmap ?? 16);
     lmIn.addEventListener('change', () => vp.updateSelectedBrushes({ lightmap: Math.max(2, Math.round(Number(lmIn.value) || 16)) }));
 
-    uvRow.append(h('label', '', 'Scale/Rot/LM'), scIn, rotIn, lmIn);
+    uvRow.append(h('label', '', 'UV / Deg / LM'), scIn, rotIn, lmIn);
     detUv.appendChild(uvRow);
     box.appendChild(detUv);
   }
@@ -1945,7 +2036,6 @@ function renderInspector(): void {
       outputsEditor(box, ent.classname, true, ent.outputs, (s) => vp.updateBrush(b.id, { ent: { ...ent, outputs: s } }));
     }
   } else if (brs.length > 1 && brs.every((b) => b.ent && b.ent.classname === brs[0].ent?.classname)) {
-    // Multi-brush entity editing (e.g. grouped multi-brush func_door or trigger_multiple!)
     const ent = brs[0].ent!;
     const def = defOf(ent.classname, true);
     if (def.desc) box.appendChild(h('div', 'desc-box', def.desc));
@@ -1965,7 +2055,7 @@ function renderInspector(): void {
     textRow(box, tr('in.class'), e.classname, 'dl-point', '', (v) => {
       if (!v) return refresh(true);
       if (ENTITY_DEFS[v]?.brush) {
-        alert(`${v} is a brush entity: select a brush and set its Brush Entity field instead.`);
+        void uiAlert(`${v} is a brush entity: select a brush and set its Class field instead.`);
         return refresh(true);
       }
       vp.updateEntity(e.id, { classname: v, props: { ...defOf(v).props, ...e.props } });
@@ -1977,11 +2067,10 @@ function renderInspector(): void {
     outputsEditor(box, e.classname, false, e.outputs, (s) => vp.updateEntity(e.id, { outputs: s }));
   }
 
-  // CSG, Split, Archway, Hollow, Stairs & Array Generators
   if (brs.length) {
     box.appendChild(h('div', 'sub', tr('in.csg')));
     const csgRow = h('div', 'row-wrap');
-    const punchBtn = h('button', 'small accent', tr('in.punch_btn'));
+    const punchBtn = h('button', 'small', tr('in.punch_btn'));
     punchBtn.addEventListener('click', actions.punch);
     const spX = h('button', 'small', 'Split X');
     spX.addEventListener('click', () => vp.splitSelected('x'));
@@ -1993,44 +2082,42 @@ function renderInspector(): void {
     box.appendChild(csgRow);
 
     if (brs.some((b) => b.shape === 'box' && !b.ent)) {
-      // Hollow row (with Closed / Corridor / Open-Top mode!)
       const hr = h('div', 'row1');
       hr.appendChild(h('label', '', tr('in.hollow')));
       const t = h('input');
       t.type = 'number';
       t.min = '1';
-      t.style.maxWidth = '48px';
+      t.style.maxWidth = '46px';
       t.value = String(ui.hollow);
       t.addEventListener('change', () => (ui.hollow = Math.max(1, Number(t.value) || 16)));
       const hMode = h('select');
-      hMode.add(new Option('Closed Room', 'closed'));
-      hMode.add(new Option('Open Courtyard', 'open_top'));
-      hMode.add(new Option('Corridor X', 'corridor_x'));
-      hMode.add(new Option('Corridor Y', 'corridor_z'));
+      hMode.add(new Option('Closed (6)', 'closed'));
+      hMode.add(new Option('Open top (5)', 'open_top'));
+      hMode.add(new Option('Tube X (4)', 'corridor_x'));
+      hMode.add(new Option('Tube Y (4)', 'corridor_z'));
       hMode.value = ui.hollowMode;
       hMode.addEventListener('change', () => (ui.hollowMode = hMode.value as HollowMode));
-      const hb = h('button', 'small', 'Make');
+      const hb = h('button', 'small', 'Apply');
       hb.addEventListener('click', () => {
         ui.hollow = Math.max(1, Number(t.value) || 16);
-        if (!vp.hollowSelected(ui.hollow, ui.hollowMode)) alert('Box is too thin for that wall thickness.');
+        if (!vp.hollowSelected(ui.hollow, ui.hollowMode)) void uiAlert('Brush is smaller than 2x wall thickness.');
       });
       hr.append(t, hMode, hb);
       box.appendChild(hr);
 
-      // Stairs row (with Smooth Playerclip option!)
       const sr = h('div', 'row1');
       sr.appendChild(h('label', '', tr('in.stairs')));
       const step = h('input');
       step.type = 'number';
       step.min = '1';
-      step.style.maxWidth = '44px';
+      step.style.maxWidth = '42px';
       step.value = String(ui.stepH);
       step.title = 'Step height';
       step.addEventListener('change', () => (ui.stepH = Math.max(1, Number(step.value) || 8)));
       const dir = h('select');
       ['+X', '+Y', '-X', '-Y'].forEach((d, i) => dir.add(new Option(d, String(i))));
       dir.value = String(ui.stairDir);
-      dir.style.maxWidth = '54px';
+      dir.style.maxWidth = '50px';
       dir.addEventListener('change', () => (ui.stairDir = Number(dir.value)));
       const clipLab = h('label', 'chk');
       clipLab.style.width = 'auto';
@@ -2038,9 +2125,8 @@ function renderInspector(): void {
       clipCb.type = 'checkbox';
       clipCb.checked = ui.stairClip;
       clipCb.addEventListener('change', () => (ui.stairClip = clipCb.checked));
-      clipLab.append(clipCb, document.createTextNode(' Clip'));
-      clipLab.title = 'Overlay smooth TOOLS/TOOLSPLAYERCLIP ramp';
-      const sb = h('button', 'small', 'Make');
+      clipLab.append(clipCb, document.createTextNode(' clip'));
+      const sb = h('button', 'small', 'Apply');
       sb.addEventListener('click', () => {
         ui.stepH = Math.max(1, Number(step.value) || 8);
         vp.stairsSelected(ui.stairDir, ui.stepH, ui.stairClip);
@@ -2048,9 +2134,8 @@ function renderInspector(): void {
       sr.append(step, dir, clipLab, sb);
       box.appendChild(sr);
 
-      // Archway row
       const ar = h('div', 'row1');
-      ar.appendChild(h('label', '', 'Archway'));
+      ar.appendChild(h('label', '', tr('in.arch_btn')));
       const pwIn = h('input');
       pwIn.type = 'number';
       pwIn.min = '8';
@@ -2061,37 +2146,36 @@ function renderInspector(): void {
       bvIn.type = 'number';
       bvIn.min = '8';
       bvIn.value = String(ui.archBevel);
-      bvIn.title = 'Arch bevel size';
+      bvIn.title = 'Bevel size';
       bvIn.addEventListener('change', () => (ui.archBevel = Math.max(8, Number(bvIn.value) || 32)));
-      const ab = h('button', 'small', tr('in.arch_btn'));
+      const ab = h('button', 'small', 'Apply');
       ab.addEventListener('click', () => {
-        if (!vp.archSelected(ui.archPillar, ui.archBevel)) alert('Wall box is too small for an archway (try at least 128x128).');
+        if (!vp.archSelected(ui.archPillar, ui.archBevel)) void uiAlert('Brush is too narrow/short for an arch.');
       });
       ar.append(pwIn, bvIn, ab);
       box.appendChild(ar);
     }
   }
 
-  // Linear Array Cloner (works for ANY selection of brushes & entities!)
   const arrRow = h('div', 'row3');
   arrRow.appendChild(h('label', '', tr('in.array')));
   const cntIn = h('input');
   cntIn.type = 'number';
   cntIn.min = '1';
   cntIn.max = '32';
-  cntIn.title = 'Copy count';
+  cntIn.title = 'Copies';
   cntIn.value = String(ui.arrCount);
   cntIn.addEventListener('change', () => (ui.arrCount = Math.max(1, Math.min(32, Number(cntIn.value) || 3))));
   const offIn = h('input');
   offIn.type = 'text';
   offIn.value = ui.arrOffset.join(' ');
-  offIn.title = 'Step offset X Y Z (Source units)';
+  offIn.title = 'Offset X Y Z';
   offIn.style.flex = '2';
   offIn.addEventListener('change', () => {
     const p = offIn.value.trim().split(/[\s,]+/).map(Number);
     if (p.length === 3 && p.every(Number.isFinite)) ui.arrOffset = p as V3;
   });
-  const arrBtn = h('button', 'small', 'Clone');
+  const arrBtn = h('button', 'small', 'Apply');
   arrBtn.addEventListener('click', () => {
     const p = offIn.value.trim().split(/[\s,]+/).map(Number);
     if (p.length === 3 && p.every(Number.isFinite)) ui.arrOffset = p as V3;
@@ -2149,22 +2233,21 @@ function sync(): void {
 
   const bad = issues.filter((i) => i.level === 'error').length;
   const bits = [
-    `Grid ${vp.snap}`,
-    vp.tool === 'draw' ? 'Draw' : vp.tool === 'measure' ? 'Ruler' : vp.mode === 'scale' ? 'Push/Pull (R)' : 'Move (W)',
-    `View: ${vp.view === 'persp' ? '3D' : vp.view === 'quad' ? '4-Quad' : vp.view}`,
-    vp.view === 'persp' || vp.view === 'quad' ? `Speed ${Math.round(vp.speed)}` : '',
-    vp.ignoreGroups ? 'Groups Ignored (Ctrl+I)' : '',
-    `${vp.brushes.size} brushes, ${vp.entities.size} entities`,
-    vp.selected.size ? `${vp.selected.size} sel` : '',
-    vp.hidden.size || vp.hiddenCategories.size ? 'filtered' : '',
-    `Co-op: ${netStatus}`
+    `grid:${vp.snap}`,
+    vp.tool === 'draw' ? 'block' : vp.tool === 'measure' ? 'measure' : vp.mode === 'scale' ? 'resize' : 'move',
+    `view:${vp.view === 'persp' ? '3d' : vp.view}`,
+    vp.view === 'persp' || vp.view === 'quad' ? `spd:${Math.round(vp.speed)}` : '',
+    vp.ignoreGroups ? 'ungrouped-pick' : '',
+    `solids:${vp.brushes.size} ents:${vp.entities.size}`,
+    vp.selected.size ? `sel:${vp.selected.size}` : '',
+    `net:${netStatus}`
   ].filter(Boolean);
   const st = $('status');
-  st.textContent = bits.join('  |  ');
+  st.textContent = bits.join('   ');
   if (vp.hasLeak) {
-    st.appendChild(h('span', 'bad', '  |  LEAK shown (red line)'));
+    st.appendChild(h('span', 'bad', '   [LEAK]'));
   } else if (bad) {
-    st.appendChild(h('span', 'bad', `  |  ${bad} error(s): press Check`));
+    st.appendChild(h('span', 'bad', `   [${bad} ERR]`));
   }
 }
 
@@ -2175,6 +2258,7 @@ async function init(): Promise<void> {
   applyI18n();
   setTitle();
   renderPeers();
+  let restored = false;
   if (api) {
     const s = await api.getSettings();
     gameReady = !!(s.binDir && s.gameDir);
@@ -2184,26 +2268,36 @@ async function init(): Promise<void> {
     if (saved) {
       try {
         const sc = normalizeScene(JSON.parse(saved));
-        if (sc.brushes.length + sc.entities.length > 0 && confirm('Restore the unsaved map from the last session?')) {
-          vp.loadScene(sc);
-          dirty = true;
-          setTitle();
-        } else void api.autosaveClear();
+        if (sc.brushes.length + sc.entities.length > 0) {
+          // Put starter room in background while asking via non-blocking DOM dialog (never native confirm()!)
+          vp.sealedRoom();
+          window.clearTimeout(autosaveTimer);
+          vp.undoManager.clear();
+          dirty = false;
+          const yes = await uiConfirm(
+            getLang() === 'ru' ? 'Восстановить несохранённую карту из прошлой сессии?' : 'Restore unsaved map from previous session?',
+            'Autosave'
+          );
+          if (yes) {
+            replaceLocalOrSharedScene(sc);
+            dirty = true;
+            restored = true;
+            setTitle();
+          } else {
+            void api.autosaveClear();
+          }
+        }
       } catch {
         void api.autosaveClear();
       }
     }
   }
-  if (vp.brushes.size + vp.entities.size === 0) {
+  if (!restored && vp.brushes.size + vp.entities.size === 0) {
     vp.sealedRoom();
     window.clearTimeout(autosaveTimer);
     vp.undoManager.clear();
     dirty = false;
     setTitle();
-  }
-  if (localStorage.getItem('srcoop.welcome') !== '2') {
-    $('welcome-modal').hidden = false;
-    localStorage.setItem('srcoop.welcome', '2');
   }
   refresh(true);
 }
