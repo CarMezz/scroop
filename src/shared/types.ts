@@ -666,6 +666,18 @@ export interface BrushEnt {
   outputs: string;
 }
 
+export interface Displacement {
+  power: 2 | 3;
+  /** Row-major height offsets ((2^power + 1)^2 values: 25 for power 2, 81 for power 3). */
+  heights: number[];
+}
+
+export interface CordonBox {
+  lo: V3;
+  hi: V3;
+  active: boolean;
+}
+
 export interface Brush {
   id: string;
   pos: V3;
@@ -673,6 +685,16 @@ export interface Brush {
   material: string;
   shape: Shape;
   ent?: BrushEnt;
+  /** Arbitrary 3D Euler rotation in degrees [rx, ry, rz] around `pos` (Three YXZ order). */
+  rot?: V3;
+  /** Custom convex polyhedron faces in normalized [-0.5..0.5]^3 local space (from Clip Tool or VMF import). */
+  polys?: V3[][];
+  /** Per-face material overrides (face index -> material path). */
+  faceMats?: Record<number, string>;
+  /** Texture UV offset [shiftU, shiftV]. */
+  uvShift?: [number, number];
+  /** Source Engine displacement terrain on top face of box brush. */
+  disp?: Displacement;
   /** Shared group ID: selects together and merges multi-solid brush entities on VMF export. */
   group?: string;
   /** User layer / visgroup tag. */
@@ -703,6 +725,8 @@ export interface SceneMeta {
   skyname: string;
   /** Displayed as chapter/map title in Source (`worldspawn` `message`). */
   title?: string;
+  /** Optional Hammer cordon bounds for fast sub-map test compiles. */
+  cordon?: CordonBox;
 }
 
 export interface SceneData {
@@ -864,6 +888,7 @@ export interface ElectronApi {
   hostStart(port: number, password: string, initialUpdate?: Uint8Array): Promise<HostInfo>;
   hostStop(): Promise<void>;
   focusWindow?(): Promise<void>;
+  loadGameFgds?(): Promise<{ files: string[]; texts: string[] }>;
 }
 
 declare global {

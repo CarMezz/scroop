@@ -40,12 +40,17 @@ export function findGames(libs: string[], env: Env): SteamGame[] {
   for (const lib of libs)
     for (const g of STEAM_GAMES) {
       const root = path.join(lib, 'steamapps', 'common', g.dir);
-      const binDir = path.join(root, 'bin');
+      const binCandidates = [path.join(root, 'bin'), path.join(root, 'bin', 'x64')];
+      const binDir = binCandidates.find((b) => fs.exists(path.join(b, 'vbsp' + ext))) ?? '';
+      // For SDK 2013 SP, prefer episodic or sourcetest if hl2 has no client.dll, but gameinfo.txt is in hl2/episodic/sourcetest
       const gameDir = path.join(root, g.game);
-      if (fs.exists(path.join(binDir, 'vbsp' + ext)) && fs.exists(path.join(gameDir, 'gameinfo.txt'))) {
+      if (binDir && fs.exists(path.join(gameDir, 'gameinfo.txt'))) {
         let gameExe = path.join(root, g.exe + ext);
         if (!fs.exists(gameExe)) {
-          const alt = KNOWN_EXES.map((e) => path.join(root, e + ext)).find((p) => fs.exists(p));
+          const alt = [
+            ...KNOWN_EXES.map((e) => path.join(root, e + ext)),
+            ...KNOWN_EXES.map((e) => path.join(root, 'bin', 'win64', e + ext))
+          ].find((p) => fs.exists(p));
           if (alt) gameExe = alt;
         }
         games.push({ label: g.label, binDir, gameDir, gameExe, appId: g.appId });
@@ -74,9 +79,11 @@ export function resolveGameFolder(pickedIn: string, env: Env, known: SteamGame[]
   const hasInfo = (d: string): boolean => fs.exists(path.join(d, 'gameinfo.txt'));
   const hasTools = (d: string): boolean => fs.exists(path.join(d, 'vbsp' + ext));
 
-  // Picked the bin folder itself: continue from the game root above it.
   let picked = pickedIn;
-  if (hasTools(picked) && !hasInfo(picked)) picked = path.dirname(picked);
+  if (hasTools(picked) && !hasInfo(picked)) {
+    picked = path.dirname(picked);
+    if (path.basename(picked).toLowerCase() === 'bin') picked = path.dirname(picked);
+  }
 
   let gameDir = '';
   if (hasInfo(picked)) gameDir = picked;
@@ -105,7 +112,8 @@ export function resolveGameFolder(pickedIn: string, env: Env, known: SteamGame[]
     picked
   ];
   let binDir = binCandidates.find(hasTools) ?? '';
-  let exeRoots = [path.dirname(binDir || picked), picked, up];
+  let exeRoots = [path.dirname(binDir || picked), path.dirname(path.dirname(binDir || picked)), picked, up];
+  let matchedAppId: number | undefined;
   if (!binDir) {
     const base = known.find((g) => g.binDir);
     if (!base) {
@@ -113,22 +121,26 @@ export function resolveGameFolder(pickedIn: string, env: Env, known: SteamGame[]
       return { game: null, notes };
     }
     binDir = base.binDir;
+    matchedAppId = base.appId;
     exeRoots = [path.dirname(base.gameExe), ...exeRoots];
     notes.push(`Compiler tools: using ${base.label}.`);
   } else notes.push(`Compiler tools: ${binDir}`);
 
   let gameExe = '';
   outer: for (const r of exeRoots) {
-    for (const exeName of KNOWN_EXES) {
-      const e = path.join(r, exeName + ext);
-      if (fs.exists(e)) {
-        gameExe = e;
-        break outer;
+    for (const sub of ['', path.join('bin', 'win64')]) {
+      const dir = sub ? path.join(r, sub) : r;
+      for (const exeName of KNOWN_EXES) {
+        const e = path.join(dir, exeName + ext);
+        if (fs.exists(e)) {
+          gameExe = e;
+          break outer;
+        }
       }
     }
   }
   if (!gameExe) notes.push('Game executable not found: maps will compile, but "Run game" will not launch anything. You can set the exe in Settings -> Advanced.');
-  return { game: { label: path.basename(gameDir), binDir, gameDir, gameExe }, notes };
+  return { game: { label: path.basename(gameDir), binDir, gameDir, gameExe, appId: matchedAppId }, notes };
 }
 
 export const safeGameName = (s: string): string => s.replace(/[^\w \-]/g, '').trim().slice(0, 40);
@@ -138,15 +150,25 @@ export interface GameInfoOptions {
   author?: string;
   template?: GameTemplate;
   appId?: number;
-  /** Base game folder name (e.g. 'hl2', 'hl2mp', 'episodic'). When set, generates a guaranteed-bootable standalone SearchPaths block. */
+  /** Base game folder name (e.g. 'hl2', 'hl2mp', 'episodic', 'cstrike', 'portal'). */
   baseGameFolder?: string;
 }
 
+/** Extracts `SteamAppId` from a `gameinfo.txt` string, if present. */
+export function parseSteamAppId(gameInfoText: string): number | null {
+  const m = gameInfoText.match(/^\s*SteamAppId\s+(\d+)/im);
+  return m ? Number(m[1]) : null;
+}
+
 /**
- * Generates or updates a `gameinfo.txt` for a standalone Source mod:
- * - If `opts.baseGameFolder` is provided, generates a clean, bootable Source 2013 / HL2 `gameinfo.txt`
- *   with proper `gamebin |all_source_engine_paths|<base>/bin` and VPK mounts so `client.dll`/`server.dll` always load!
- * - Otherwise rewrites `game` and `title` in an existing `gameinfo.txt` string (preserving backward compatibility).
+ * Adapts an existing base game's `gameinfo.txt` (preserving its exact SteamAppId, 64-bit/Anniversary mounts,
+ * episodic/hl2_complete/VPK entries!) or generates a clean fallback when `base` is empty.
+ *
+ * CRITICAL FOR PREVENTING "Engine Error: Could not load library client":
+ * 1. Preserves the base game's real `SteamAppId` and VPK search paths that match its `client.dll` / `server.dll`.
+ * 2. Rewrites any `|gameinfo_path|` references in the base game's `SearchPaths` to `|all_source_engine_paths|<baseFolder>/...`
+ *    so moving `gameinfo.txt` into `sourcemods/<mod>` never breaks relative mounts!
+ * 3. Prepends `game+mod+mod_write+default_write_path |gameinfo_path|.` and `gamebin |gameinfo_path|bin` at the top of `SearchPaths`.
  */
 export function makeGameInfo(base: string, title: string, opts?: GameInfoOptions): string {
   const name = safeGameName(title) || 'My Game';
@@ -156,10 +178,32 @@ export function makeGameInfo(base: string, title: string, opts?: GameInfoOptions
       .replace(/^(\s*title\s+)"[^"]*"/im, `$1"${name.toUpperCase()}"`);
   }
 
-  const author = safeGameName(opts.author ?? '') || 'Indie Studio';
-  const mp = opts.template === 'coop' || opts.baseGameFolder === 'hl2mp' || opts.baseGameFolder === 'cstrike';
-  const appId = opts.appId ?? (mp ? 243750 : 243730);
   const bg = opts.baseGameFolder;
+  const author = safeGameName(opts.author ?? '') || 'Indie Developer';
+
+  // When actual base gameinfo.txt content is provided, adapt it losslessly!
+  if (base && /SearchPaths/i.test(base)) {
+    let out = base
+      .replace(/^(\s*game\s+)"[^"]*"/im, `$1"${name}"`)
+      .replace(/^(\s*title\s+)"[^"]*"/im, `$1"${name.toUpperCase()}"`);
+
+    // Rewrite relative |gameinfo_path| mounts inside SearchPaths to |all_source_engine_paths|<bg>
+    out = out.replace(/\|gameinfo_path\|\.\.[\\/]?/gi, '|all_source_engine_paths|');
+    out = out.replace(/\|gameinfo_path\|\.(?=["\s\r\n]|$)/gi, `|all_source_engine_paths|${bg}`);
+    out = out.replace(/\|gameinfo_path\|/gi, `|all_source_engine_paths|${bg}/`);
+
+    // Inject our mod's own root and bin right at the start of SearchPaths {
+    const modHeader =
+      `\t\t\tgame+mod+mod_write+default_write_path\t|gameinfo_path|.\n` +
+      `\t\t\tgamebin\t\t\t\t|gameinfo_path|bin\n` +
+      `\t\t\tgamebin\t\t\t\t|all_source_engine_paths|${bg}/bin\n`;
+    out = out.replace(/(SearchPaths\s*\{[\r\n]+)/i, `$1${modHeader}`);
+    return out;
+  }
+
+  // Fallback synthetic gameinfo.txt when base text isn't supplied (e.g. unit tests)
+  const mp = opts.template === 'coop' || bg === 'hl2mp' || bg === 'cstrike';
+  const appId = opts.appId ?? (mp ? 243750 : 243730);
   const gameType = mp ? 'multiplayer_only' : 'singleplayer_only';
 
   const extraMounts =
@@ -208,10 +252,6 @@ function hexToRgbFloat(hex: string): [string, string, string] {
   return [r.toFixed(3), g.toFixed(3), b.toFixed(3)];
 }
 
-/**
- * Generates a ready-to-use Source Engine `.vmt` material file using built-in HL2/SDK base textures
- * tinted with `$color` and configured with real `$surfaceprop` physics & footsteps — zero VTFEdit required!
- */
 export function makeCustomVmt(req: CustomMatRequest): string {
   const [r, g, b] = hexToRgbFloat(req.color);
   const surf = (req.surfaceprop || 'concrete').replace(/[^\w]/g, '');

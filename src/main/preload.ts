@@ -27,7 +27,8 @@ const api: ElectronApi = {
   autosaveClear: () => ipcRenderer.invoke('autosave:clear'),
   hostStart: (port, password, initialUpdate) => ipcRenderer.invoke('host:start', port, password, initialUpdate),
   hostStop: () => ipcRenderer.invoke('host:stop'),
-  focusWindow: () => ipcRenderer.invoke('win:focus')
+  focusWindow: () => ipcRenderer.invoke('win:focus'),
+  loadGameFgds: () => ipcRenderer.invoke('fgd:load')
 };
 
 contextBridge.exposeInMainWorld('api', api);

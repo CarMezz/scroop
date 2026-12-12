@@ -2,7 +2,20 @@ import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import * as Y from 'yjs';
 import { parseConnections } from '../shared/check';
-import { flipShape, rotateShape, solidFor } from '../shared/geometry';
+import {
+  clipWorldSolid,
+  DispPreset,
+  dispSide,
+  flipShape,
+  makeDisplacement,
+  orient,
+  rotateShape,
+  Solid,
+  solidFor,
+  solidForBrush,
+  solidToNormalizedPolys,
+  worldSolidForBrush
+} from '../shared/geometry';
 import {
   archParts,
   boundsOf,
@@ -25,8 +38,10 @@ import {
   Brush,
   BrushEnt,
   CLIP_MAT,
+  CordonBox,
   DEFAULT_SKY,
   defOf,
+  Displacement,
   effectiveMaterial,
   Entity,
   LADDER_MAT,
@@ -41,11 +56,21 @@ import {
   V3
 } from '../shared/types';
 
-export type Mode = 'translate' | 'scale';
-export type Tool = 'select' | 'draw' | 'measure';
+export type Mode = 'translate' | 'scale' | 'rotate';
+export type Tool = 'select' | 'draw' | 'clip' | 'face' | 'sculpt' | 'measure';
+export type ClipMode = 'both' | 'back' | 'front';
 export type ViewKind = 'persp' | 'top' | 'front' | 'side' | 'quad';
 export type PaneKind = Exclude<ViewKind, 'quad'>;
 export type VisCategory = 'world' | 'detail' | 'movers' | 'triggers' | 'clips' | 'sky' | 'lights' | 'entities';
+
+export interface UserPrefab {
+  id: string;
+  name: string;
+  brushes: Brush[];
+  entities: Entity[];
+}
+
+const USER_PREFABS_KEY = 'srcoop.userPrefabs';
 
 export const VIS_CATEGORIES: { id: VisCategory; label: string; labelRu: string; color: string }[] = [
   { id: 'world', label: 'World', labelRu: 'Стены/Мир', color: '#9e9e9e' },
@@ -69,7 +94,9 @@ interface Item {
   kind: 'brush' | 'entity';
   point: boolean;
   classname: string;
-  shape: string;
+  geoKey: string;
+  ownsGeo: boolean;
+  faceCount: number;
   mesh: THREE.Mesh;
   edges: THREE.LineSegments;
   fill: THREE.Mesh;
@@ -93,6 +120,12 @@ interface FaceDragState {
   curHi: V3;
   plane: THREE.Plane;
   brushes: Map<string, { lo: V3; hi: V3 }>;
+}
+
+interface SolidGeoEntry {
+  geo: THREE.BufferGeometry;
+  edges: THREE.EdgesGeometry;
+  faceCount: number;
 }
 
 const AX = ['x', 'y', 'z'] as const;
@@ -139,7 +172,6 @@ const TEX: Record<string, [string, number, TexStyle?]> = {
   'LIGHTS/WHITE001': ['#fff5d6', 1, 'flat']
 };
 
-/** Per-view basis in Three space: screen-right and screen-up, plus the axis perpendicular to the screen. */
 const BASIS: Record<Exclude<PaneKind, 'persp'>, { right: V3; up: V3; depth: 0 | 1 | 2; planeAxes: [number, number] }> = {
   top: { right: [1, 0, 0], up: [0, 0, -1], depth: 1, planeAxes: [0, 2] },
   front: { right: [1, 0, 0], up: [0, 1, 0], depth: 2, planeAxes: [0, 1] },
@@ -155,10 +187,10 @@ const FACE_DEFS: { axis: 0 | 1 | 2; side: 'lo' | 'hi'; dir: V3; color: number }[
   { axis: 2, side: 'lo', dir: [0, 0, -1], color: 0x52b788 }
 ];
 
-const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
 const sphereGeo = new THREE.SphereGeometry(0.5, 16, 12);
 const handleGeo = new THREE.OctahedronGeometry(1, 0);
-const boxEdges = new THREE.EdgesGeometry(boxGeo);
+const boxEdges = new THREE.EdgesGeometry(unitBoxGeo);
 const coneGeo = new THREE.ConeGeometry(10, 32, 4).rotateX(-Math.PI / 2);
 const fillMat = new THREE.MeshBasicMaterial({
   color: SEL, transparent: true, opacity: 0.16, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1
@@ -170,25 +202,131 @@ const anyModalOpen = (): boolean =>
   typeof document !== 'undefined' &&
   (document.querySelector('.modal:not([hidden])') !== null || !document.getElementById('playtest-overlay')?.hidden);
 const q = (n: number): number => Math.round(n * 1000) / 1000;
+const qDeg = (deg: number): number => {
+  const r = Math.round(deg * 10) / 10;
+  return Math.abs(r) < 0.05 ? 0 : Object.is(r, -0) ? 0 : r;
+};
 const same = (a: V3, b: V3): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+const hasNonZeroRot = (r?: V3): boolean => !!r && (Math.abs(r[0]) > 1e-3 || Math.abs(r[1]) > 1e-3 || Math.abs(r[2]) > 1e-3);
 const dimText = (size: V3): string => swapYZ(size).map((n) => Math.round(n)).join(' x ');
 
-const shapeGeos = new Map<string, { geo: THREE.BufferGeometry; edges: THREE.EdgesGeometry }>();
-function shapeGeo(shape: string): { geo: THREE.BufferGeometry; edges: THREE.EdgesGeometry } {
-  if (shape === 'box') return { geo: boxGeo, edges: boxEdges };
+function buildGeoFromSolid(s: Solid, edgeThreshold = 3): SolidGeoEntry {
+  const pos: number[] = [];
+  const triToFace: number[] = [];
+  const geo = new THREE.BufferGeometry();
+  let cursor = 0;
+  s.faces.forEach((f, fi) => {
+    const start = cursor;
+    for (let i = 1; i < f.length - 1; i++) {
+      for (const k of [0, i, i + 1]) {
+        pos.push(...s.verts[f[k]]);
+        cursor++;
+      }
+      triToFace.push(fi);
+    }
+    geo.addGroup(start, cursor - start, fi);
+  });
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  geo.userData.triToFace = triToFace;
+  return { geo, edges: new THREE.EdgesGeometry(geo, edgeThreshold), faceCount: s.faces.length };
+}
+
+function buildDispGeo(b: Brush): SolidGeoEntry {
+  const disp = b.disp!;
+  const n = dispSide(disp.power);
+  const sy = Math.max(1, b.size[1]);
+  const pos: number[] = [];
+  const triToFace: number[] = [];
+  const geo = new THREE.BufferGeometry();
+  let cursor = 0;
+
+  const pushTri = (a: V3, p2: V3, c: V3, fi: number): void => {
+    pos.push(...a, ...p2, ...c);
+    cursor += 3;
+    triToFace.push(fi);
+  };
+  const pushQuad = (a: V3, p2: V3, c: V3, d: V3, fi: number): void => {
+    pushTri(a, p2, c, fi);
+    pushTri(a, c, d, fi);
+  };
+
+  const gridPt = (r: number, c: number): V3 => {
+    const u = c / (n - 1);
+    const v = r / (n - 1);
+    const h = disp.heights[r * n + c] ?? 0;
+    return [-0.5 + u, 0.5 + h / sy, 0.5 - v];
+  };
+
+  // Group 0..2, 4..5: bottom & 4 side skirts (face indices matching box() where 3 is top +Y)
+  const g0Start = cursor;
+  // Bottom (-Y, face 2)
+  pushQuad([-0.5, -0.5, -0.5], [0.5, -0.5, -0.5], [0.5, -0.5, 0.5], [-0.5, -0.5, 0.5], 2);
+  // Front skirt (+Z, row = 0)
+  for (let c = 0; c < n - 1; c++) {
+    const t0 = gridPt(0, c);
+    const t1 = gridPt(0, c + 1);
+    pushQuad([t0[0], -0.5, 0.5], [t1[0], -0.5, 0.5], t1, t0, 1);
+  }
+  // Back skirt (-Z, row = n-1)
+  for (let c = 0; c < n - 1; c++) {
+    const t0 = gridPt(n - 1, c + 1);
+    const t1 = gridPt(n - 1, c);
+    pushQuad([t0[0], -0.5, -0.5], [t1[0], -0.5, -0.5], t1, t0, 0);
+  }
+  // Right skirt (+X, col = n-1)
+  for (let r = 0; r < n - 1; r++) {
+    const t0 = gridPt(r, n - 1);
+    const t1 = gridPt(r + 1, n - 1);
+    pushQuad([0.5, -0.5, t0[2]], [0.5, -0.5, t1[2]], t1, t0, 4);
+  }
+  // Left skirt (-X, col = 0)
+  for (let r = 0; r < n - 1; r++) {
+    const t0 = gridPt(r + 1, 0);
+    const t1 = gridPt(r, 0);
+    pushQuad([-0.5, -0.5, t0[2]], [-0.5, -0.5, t1[2]], t1, t0, 5);
+  }
+  geo.addGroup(g0Start, cursor - g0Start, 0);
+
+  // Group 1 (material index 3 = top surface)
+  const topStart = cursor;
+  for (let r = 0; r < n - 1; r++) {
+    for (let c = 0; c < n - 1; c++) {
+      const p00 = gridPt(r, c);
+      const p10 = gridPt(r, c + 1);
+      const p11 = gridPt(r + 1, c + 1);
+      const p01 = gridPt(r + 1, c);
+      // Outward normal +Y: CCW seen from above (+Y): p00 (z=+0.5, x=-0.5) -> p10 (x=+0.5) -> p11 (z=-0.5) -> p01
+      pushTri(p00, p10, p11, 3);
+      pushTri(p00, p11, p01, 3);
+    }
+  }
+  geo.addGroup(topStart, cursor - topStart, 3);
+
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  geo.userData.triToFace = triToFace;
+  return { geo, edges: new THREE.EdgesGeometry(geo, 8), faceCount: 6 };
+}
+
+const shapeGeos = new Map<string, SolidGeoEntry>();
+function shapeGeo(shape: Shape): SolidGeoEntry {
   let r = shapeGeos.get(shape);
   if (!r) {
-    const s = solidFor(shape as Shape);
-    const pos: number[] = [];
-    for (const f of s.faces)
-      for (let i = 1; i < f.length - 1; i++) for (const k of [0, i, i + 1]) pos.push(...s.verts[f[k]]);
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geo.computeVertexNormals();
-    r = { geo, edges: new THREE.EdgesGeometry(geo, 5) };
+    r = buildGeoFromSolid(solidFor(shape), 5);
     shapeGeos.set(shape, r);
   }
   return r;
+}
+
+function brushGeoKey(b: Brush): string {
+  if (b.polys && b.polys.length >= 4) {
+    return `poly:${b.polys.length}:${b.polys.map((f) => f.map((v) => v.join(',')).join(';')).join('|')}`;
+  }
+  if (b.disp && b.shape === 'box') {
+    return `disp:${b.disp.power}:${b.size[1]}:${b.disp.heights.join(',')}`;
+  }
+  return `shape:${b.shape ?? 'box'}`;
 }
 
 function tagTexture(name: string, color: string): THREE.CanvasTexture {
@@ -312,13 +450,28 @@ function makeMaterial(base: string, alpha: number, style: TexStyle = 'grid'): TH
   });
 }
 
+function sourceAnglesToDir(str: string | undefined): THREE.Vector3 {
+  const a = (str ?? '0 0 0').trim().split(/\s+/).map(Number);
+  const p = ((Number.isFinite(a[0]) ? a[0] : 0) * Math.PI) / 180;
+  const y = ((Number.isFinite(a[1]) ? a[1] : 0) * Math.PI) / 180;
+  return new THREE.Vector3(Math.cos(p) * Math.cos(y), -Math.sin(p), -Math.cos(p) * Math.sin(y)).normalize();
+}
+
+function dirToSourceAngles(d: THREE.Vector3): string {
+  const len = d.length() || 1;
+  const nx = d.x / len;
+  const ny = d.y / len;
+  const nz = d.z / len;
+  const pitch = qDeg((-Math.asin(Math.max(-1, Math.min(1, ny))) * 180) / Math.PI);
+  let yaw = qDeg((Math.atan2(-nz, nx) * 180) / Math.PI);
+  yaw = ((yaw % 360) + 360) % 360;
+  return `${pitch} ${yaw} 0`;
+}
+
 export class Viewport {
   onEvent: () => void = () => {};
-  /** Fired whenever the underlying Y.Doc changes (including after replaceDoc). */
   onDocChange: () => void = () => {};
-  /** Fired when the user Alt+clicks the world: share a ping with other players. */
   onPing: (pos: V3) => void = () => {};
-  /** Fired when Eyedropper (I) picks a brush material. */
   onPickMaterial: (mat: string) => void = () => {};
 
   doc!: Y.Doc;
@@ -330,6 +483,10 @@ export class Viewport {
   snap = 16;
   mode: Mode = 'translate';
   tool: Tool = 'select';
+  clipMode: ClipMode = 'both';
+  sculptRadius = 128;
+  sculptStrength = 16;
+  lastEditedFace: { brushId: string; faceIdx: number } | null = null;
   view: ViewKind = 'persp';
   wire = false;
   showLinks = true;
@@ -341,7 +498,6 @@ export class Viewport {
   hidden = new Set<string>();
   hiddenCategories = new Set<VisCategory>();
   hiddenLayers = new Set<string>();
-  /** What the Draw tool creates. */
   drawShape: Shape = 'box';
   drawMaterial: string = MATERIALS[0];
   drawLevel = 0;
@@ -366,10 +522,10 @@ export class Viewport {
   private tc: TransformControls;
   private pivot = new THREE.Object3D();
   private group = false;
-  private groupStart = new Map<string, V3>();
+  private groupStart = new Map<string, { pos: V3; quat: THREE.Quaternion; angles?: string }>();
   private pivotStart = new THREE.Vector3();
 
-  // Direct Push/Pull Face Handles (used in Scale mode 'R' for single AND multi-brush selection!)
+  // Direct Push/Pull Face Handles
   private faceGroup = new THREE.Group();
   private faceHandles: THREE.Mesh[] = [];
   private faceBox: THREE.LineSegments;
@@ -377,12 +533,16 @@ export class Viewport {
   private faceDrag: FaceDragState | null = null;
   private faceHudExtra = '';
 
-  // 3D Logic I/O Wires, Measure Ruler & Player Reference Mannequin
+  // 3D Logic I/O Wires, Measure Ruler, Clip Line, Cordon Box & Player Reference Mannequin
   private linkGroup = new THREE.Group();
   private linksDirty = true;
   private playerMannequin: THREE.Group;
+  private cordonMesh: THREE.LineSegments;
   private rulerLine: THREE.Line | null = null;
   private measuring: { a: V3; b: V3 } | null = null;
+  private clipLine: THREE.Line | null = null;
+  private clipping: { a: V3; b: V3; viewDir: V3; pane: PaneRect } | null = null;
+  private sculpting: Map<string, Displacement> | null = null;
   private lastPointer = { x: 0, y: 0 };
 
   private grids: Record<'xz' | 'xy' | 'zy', THREE.GridHelper | null> = { xz: null, xy: null, zy: null };
@@ -427,9 +587,17 @@ export class Viewport {
       this.mats.set(name, makeMaterial(col, alpha, style ?? 'grid'));
     }
     this.scene.add(new THREE.AxesHelper(64));
+    this.pivot.rotation.order = 'YXZ';
     this.scene.add(this.pivot);
     this.scene.add(this.linkGroup);
     this.buildGrids();
+
+    // Cordon visualization box
+    this.cordonMesh = new THREE.LineSegments(boxEdges, new THREE.LineBasicMaterial({ color: 0xe05a5a, depthTest: false }));
+    this.cordonMesh.renderOrder = 16;
+    this.cordonMesh.visible = false;
+    this.cordonMesh.raycast = () => {};
+    this.scene.add(this.cordonMesh);
 
     // Build 6 Face Push/Pull handles
     this.faceBox = new THREE.LineSegments(boxEdges, new THREE.LineBasicMaterial({ color: 0xffd166, depthTest: false }));
@@ -448,7 +616,7 @@ export class Viewport {
     this.faceGroup.visible = false;
     this.scene.add(this.faceGroup);
 
-    // Build 32x72x32 Source Player Scale Mannequin (eye height 64u, step height 18u)
+    // Build 32x72x32 Source Player Scale Mannequin
     this.playerMannequin = this.buildPlayerMannequin();
     this.playerMannequin.visible = false;
     this.scene.add(this.playerMannequin);
@@ -469,12 +637,10 @@ export class Viewport {
     requestAnimationFrame(this.loop);
   }
 
-  /**
-   * Swaps to a fresh Y.Doc cleanly without mutating or `.clear()`ing the old Y.Doc.
-   * This prevents CRDT tombstones from wiping shared maps when reconnecting to Co-op rooms!
-   */
   replaceDoc(next: Y.Doc): void {
     this.cancelDraw();
+    this.cancelClip();
+    this.sculpting = null;
     this.faceDrag = null;
     this.tc.detach();
     this.detachDocListeners?.();
@@ -515,7 +681,10 @@ export class Viewport {
       this.flushGizmo();
       this.onEvent();
     };
-    const onMeta = (): void => this.onEvent();
+    const onMeta = (): void => {
+      this.syncCordonVisual();
+      this.onEvent();
+    };
     const onDocUpd = (): void => this.onDocChange();
 
     this.brushes.observe(onBrushes);
@@ -533,10 +702,10 @@ export class Viewport {
 
     this.brushes.forEach((b) => this.applyBrush(b));
     this.entities.forEach((en) => this.applyEntity(en));
+    this.syncCordonVisual();
     this.linksDirty = true;
   }
 
-  /** Registers or updates a custom material's live 3D shader appearance (e.g. from Game Studio). */
   registerCustomMaterial(name: string, color: string, pattern: string): void {
     const key = name.toUpperCase();
     const alpha = pattern === 'glass' ? 0.42 : 1;
@@ -547,7 +716,9 @@ export class Viewport {
     this.mats.set(key, mat);
     this.mats.set(name, mat);
     this.brushes.forEach((b) => {
-      if (b.material.toUpperCase() === key) this.applyBrush(b);
+      if (b.material.toUpperCase() === key || Object.values(b.faceMats ?? {}).some((fm) => fm.toUpperCase() === key)) {
+        this.applyBrush(b);
+      }
     });
   }
 
@@ -573,6 +744,18 @@ export class Viewport {
     return this.meta.get('title') ?? '';
   }
 
+  get cordon(): CordonBox | undefined {
+    const raw = this.meta.get('cordon');
+    if (!raw) return undefined;
+    try {
+      const p = JSON.parse(raw) as CordonBox;
+      if (Array.isArray(p.lo) && Array.isArray(p.hi) && p.lo.length === 3 && p.hi.length === 3) return p;
+    } catch {
+      /* ignore */
+    }
+    return undefined;
+  }
+
   setSky(s: string): void {
     if (/^[\w-]{1,64}$/.test(s)) this.doc.transact(() => this.meta.set('skyname', s));
   }
@@ -582,7 +765,47 @@ export class Viewport {
     this.doc.transact(() => this.meta.set('title', clean));
   }
 
-  /** Collects all unique `targetname`s on the map for autocomplete & visual I/O dropdowns. */
+  // ---------- Cordon Bounds ----------
+
+  private syncCordonVisual(): void {
+    const c = this.cordon;
+    if (!c || !c.active) {
+      this.cordonMesh.visible = false;
+      return;
+    }
+    this.cordonMesh.visible = true;
+    this.cordonMesh.position.set((c.lo[0] + c.hi[0]) / 2, (c.lo[1] + c.hi[1]) / 2, (c.lo[2] + c.hi[2]) / 2);
+    this.cordonMesh.scale.set(
+      Math.max(16, c.hi[0] - c.lo[0]),
+      Math.max(16, c.hi[1] - c.lo[1]),
+      Math.max(16, c.hi[2] - c.lo[2])
+    );
+  }
+
+  setCordonFromSelection(pad = 64): CordonBox | null {
+    const bb = this.selectionBounds() ?? this.allBounds();
+    const lo: V3 = bb ? [snapTo(bb.lo[0] - pad, 32), snapTo(bb.lo[1] - 32, 32), snapTo(bb.lo[2] - pad, 32)] : [-512, -64, -512];
+    const hi: V3 = bb ? [snapTo(bb.hi[0] + pad, 32), snapTo(bb.hi[1] + pad, 32), snapTo(bb.hi[2] + pad, 32)] : [512, 384, 512];
+    const next: CordonBox = { lo, hi, active: true };
+    this.doc.transact(() => this.meta.set('cordon', JSON.stringify(next)));
+    return next;
+  }
+
+  toggleCordon(): boolean {
+    const cur = this.cordon;
+    if (!cur) {
+      this.setCordonFromSelection(64);
+      return true;
+    }
+    const next: CordonBox = { ...cur, active: !cur.active };
+    this.doc.transact(() => this.meta.set('cordon', JSON.stringify(next)));
+    return next.active;
+  }
+
+  clearCordon(): void {
+    this.doc.transact(() => this.meta.delete('cordon'));
+  }
+
   get allTargetnames(): string[] {
     const set = new Set<string>();
     this.brushes.forEach((b) => {
@@ -596,7 +819,6 @@ export class Viewport {
     return [...set].sort();
   }
 
-  /** Collects all user-defined `layer` names currently used on brushes or entities. */
   get allLayers(): string[] {
     const set = new Set<string>();
     this.brushes.forEach((b) => {
@@ -646,7 +868,6 @@ export class Viewport {
     this.select([...this.items.keys()].filter((id) => this.isItemVisible(id)));
   }
 
-  /** Selects every brush sharing the selected brush's material (or entity classname). */
   selectSimilar(): void {
     const brs = this.selectedBrushes;
     const ents = this.selectedEntities;
@@ -667,12 +888,14 @@ export class Viewport {
 
   setSnap(g: number): void {
     this.snap = g;
+    this.tc.setRotationSnap(THREE.MathUtils.degToRad(g <= 4 ? 5 : 15));
     this.buildGrids();
     this.onEvent();
   }
 
   setMode(m: Mode): void {
     this.mode = m;
+    if (this.tool !== 'select') this.setTool('select');
     this.refreshGizmo();
     this.onEvent();
   }
@@ -680,9 +903,18 @@ export class Viewport {
   setTool(t: Tool): void {
     this.tool = t;
     this.cancelDraw();
+    this.cancelClip();
     this.clearRuler();
-    this.canvas.style.cursor = t === 'draw' || t === 'measure' ? 'crosshair' : '';
+    this.sculpting = null;
+    this.canvas.style.cursor = t === 'select' ? '' : 'crosshair';
+    this.refreshGizmo();
     this.onEvent();
+  }
+
+  cycleClipMode(): ClipMode {
+    this.clipMode = this.clipMode === 'both' ? 'back' : this.clipMode === 'back' ? 'front' : 'both';
+    this.onEvent();
+    return this.clipMode;
   }
 
   setWire(on: boolean): void {
@@ -728,6 +960,7 @@ export class Viewport {
   setView(v: ViewKind): void {
     if (v === this.view) return;
     this.cancelDraw();
+    this.cancelClip();
     if (v !== 'persp' && v !== 'quad') {
       const b = this.selectionBounds();
       if (b) this.orthoCenters[v].set((b.lo[0] + b.hi[0]) / 2, (b.lo[1] + b.hi[1]) / 2, (b.lo[2] + b.hi[2]) / 2);
@@ -761,10 +994,11 @@ export class Viewport {
     this.undoManager.redo();
   }
 
-  /** Releases pointer lock, camera fly state, and stuck movement keys when opening UI dialogs. */
   releaseInputLock(): void {
     this.keys.clear();
     this.cancelDraw();
+    this.cancelClip();
+    this.sculpting = null;
     if (this.look) {
       this.look = false;
       document.exitPointerLock?.();
@@ -795,9 +1029,8 @@ export class Viewport {
   private isRoofBrush(id: string): boolean {
     if (!this.hideRoofs) return false;
     const b = this.brushes.get(id);
-    if (!b || b.ent) return false;
+    if (!b || b.ent || b.disp) return false;
     if (effectiveMaterial(b) === SKY_MAT && b.pos[1] > 64) return true;
-    // Horizontal slab sitting above player head height (Y >= 96 and thin Y <= 48 while wide in X & Z)
     return b.pos[1] - b.size[1] / 2 >= 80 && b.size[1] <= 48 && b.size[0] >= 96 && b.size[2] >= 96;
   }
 
@@ -822,6 +1055,50 @@ export class Viewport {
     }
     this.refreshGizmo();
     this.paintAll();
+  }
+
+  // ---------- Custom User Prefabs ----------
+
+  getUserPrefabs(): UserPrefab[] {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(USER_PREFABS_KEY) : null;
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch {
+      return [];
+    }
+  }
+
+  saveSelectionAsPrefab(name: string): UserPrefab | null {
+    const clean = name.trim().slice(0, 48);
+    if (!clean) return null;
+    const brushes = this.selectedBrushes;
+    const entities = this.selectedEntities;
+    if (!brushes.length && !entities.length) return null;
+    const list = this.getUserPrefabs();
+    const entry: UserPrefab = {
+      id: `user_${uid()}`,
+      name: clean,
+      brushes: JSON.parse(JSON.stringify(brushes)),
+      entities: JSON.parse(JSON.stringify(entities))
+    };
+    list.unshift(entry);
+    try {
+      localStorage.setItem(USER_PREFABS_KEY, JSON.stringify(list.slice(0, 40)));
+    } catch {
+      /* ignore quota */
+    }
+    return entry;
+  }
+
+  deleteUserPrefab(id: string): void {
+    const list = this.getUserPrefabs().filter((p) => p.id !== id);
+    try {
+      localStorage.setItem(USER_PREFABS_KEY, JSON.stringify(list));
+    } catch {
+      /* ignore */
+    }
   }
 
   // ---------- public API: creation & power modeling ----------
@@ -861,11 +1138,16 @@ export class Viewport {
     return id;
   }
 
-  /** Drops a pre-wired gameplay prefab in front of the camera / 2D view center. */
   insertPrefab(prefabId: string): boolean {
+    let built: { brushes: Brush[]; entities: Entity[] } | null = null;
     const def = PREFABS.find((p) => p.id === prefabId);
-    if (!def) return false;
-    const built = def.build();
+    if (def) {
+      built = def.build();
+    } else {
+      const user = this.getUserPrefabs().find((p) => p.id === prefabId);
+      if (user) built = { brushes: user.brushes, entities: user.entities };
+    }
+    if (!built) return false;
     const all: Part[] = [...built.brushes, ...built.entities];
     const bb = boundsOf(all);
     if (!bb) return false;
@@ -877,15 +1159,27 @@ export class Viewport {
     const dy = snapTo(this.drawLevel - bb.lo[1], g);
     const dz = snapTo(target[2] - cz, g);
     const made: string[] = [];
+    const groupMap = new Map<string, string>();
+    const mapGroup = (grp?: string): string | undefined => {
+      if (!grp) return undefined;
+      let ng = groupMap.get(grp);
+      if (!ng) {
+        ng = uid();
+        groupMap.set(grp, ng);
+      }
+      return ng;
+    };
     this.doc.transact(() => {
-      for (const b of built.brushes) {
+      for (const b of built!.brushes) {
         const id = uid();
-        this.brushes.set(id, { ...b, id, pos: [b.pos[0] + dx, b.pos[1] + dy, b.pos[2] + dz] });
+        const group = mapGroup(b.group);
+        this.brushes.set(id, { ...b, id, pos: [b.pos[0] + dx, b.pos[1] + dy, b.pos[2] + dz], ...(group ? { group } : {}) });
         made.push(id);
       }
-      for (const e of built.entities) {
+      for (const e of built!.entities) {
         const id = uid();
-        this.entities.set(id, { ...e, id, pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz] });
+        const group = mapGroup(e.group);
+        this.entities.set(id, { ...e, id, pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz], ...(group ? { group } : {}) });
         made.push(id);
       }
     });
@@ -893,14 +1187,120 @@ export class Viewport {
     return true;
   }
 
-  /** Turns the selected brushes into brush entities (null = back to plain world geometry). Multi-brush selections share a group so they export as 1 entity! */
+  // ---------- Hammer Clipping Tool (Plane Slicer) ----------
+
+  clipSelectedByPlane(planeNormal: V3, planeDist: number, mode: ClipMode = this.clipMode): number {
+    const targets = this.selectedBrushes.filter((b) => !b.locked);
+    if (!targets.length) return 0;
+    const negN: V3 = [-planeNormal[0], -planeNormal[1], -planeNormal[2]];
+    const replacements: { removeId: string; add: Brush[] }[] = [];
+
+    for (const b of targets) {
+      const ws = worldSolidForBrush(b);
+      const sBack = clipWorldSolid(ws, planeNormal, planeDist);
+      const sFront = clipWorldSolid(ws, negN, -planeDist);
+      // Only slice brushes actually intersected by the cutting plane
+      if (!sBack || !sFront) continue;
+      const keep = mode === 'both' ? [sBack, sFront] : mode === 'back' ? [sBack] : [sFront];
+      const pieces: Brush[] = [];
+      for (const s of keep) {
+        const norm = solidToNormalizedPolys(s);
+        if (!norm) continue;
+        const { rot: _r, disp: _d, faceMats: _fm, ...rest } = b;
+        pieces.push({
+          ...rest,
+          id: uid(),
+          shape: 'box',
+          pos: norm.pos,
+          size: norm.size,
+          polys: norm.polys
+        });
+      }
+      if (pieces.length) replacements.push({ removeId: b.id, add: pieces });
+    }
+
+    if (!replacements.length) return 0;
+    const created: string[] = [];
+    this.doc.transact(() => {
+      for (const r of replacements) {
+        this.brushes.delete(r.removeId);
+        for (const nb of r.add) {
+          this.brushes.set(nb.id, nb);
+          created.push(nb.id);
+        }
+      }
+    });
+    this.select(created, 'set', false);
+    return replacements.length;
+  }
+
+  // ---------- Per-Face Texturing & Displacement Terrain ----------
+
+  nodrawOtherFaces(brushId: string, keepFaceIdx: number): void {
+    const b = this.brushes.get(brushId);
+    if (!b || b.locked) return;
+    const fc = solidForBrush(b).faces.length;
+    const keepMat = b.faceMats?.[keepFaceIdx] ?? effectiveMaterial(b);
+    const faceMats: Record<number, string> = {};
+    for (let i = 0; i < fc; i++) faceMats[i] = i === keepFaceIdx ? keepMat : NODRAW_MAT;
+    this.updateBrush(brushId, { material: NODRAW_MAT, faceMats });
+  }
+
+  clearFaceMaterials(brushIds?: string[]): void {
+    const list = brushIds ? brushIds.map((id) => this.brushes.get(id)).filter((b): b is Brush => !!b) : this.selectedBrushes;
+    if (!list.length) return;
+    this.doc.transact(() => {
+      for (const b of list) {
+        if (b.locked || !b.faceMats) continue;
+        const { faceMats: _fm, ...rest } = b;
+        this.brushes.set(b.id, rest);
+      }
+    });
+  }
+
+  applyDisplacementToSelected(power: 2 | 3, preset: DispPreset = 'flat', amp = 48): number {
+    const list = this.selectedBrushes.filter((b) => !b.locked && b.shape === 'box' && !b.polys && !b.ent);
+    if (!list.length) return 0;
+    this.doc.transact(() => {
+      for (const b of list) {
+        const { rot: _r, ...rest } = b;
+        this.brushes.set(b.id, { ...rest, disp: makeDisplacement(power, preset, amp) });
+      }
+    });
+    return list.length;
+  }
+
+  removeDisplacementFromSelected(): number {
+    const list = this.selectedBrushes.filter((b) => !b.locked && !!b.disp);
+    if (!list.length) return 0;
+    this.doc.transact(() => {
+      for (const b of list) {
+        const { disp: _d, ...rest } = b;
+        this.brushes.set(b.id, rest);
+      }
+    });
+    return list.length;
+  }
+
+  resetRotationSelected(): void {
+    const list = this.selectedBrushes.filter((b) => !b.locked && hasNonZeroRot(b.rot));
+    if (!list.length) return;
+    this.doc.transact(() => {
+      for (const b of list) {
+        const { rot: _r, ...rest } = b;
+        this.brushes.set(b.id, rest);
+      }
+    });
+    this.refreshGizmo();
+  }
+
   setBrushEntity(classname: string | null): void {
     const list = this.selectedBrushes.filter((b) => !b.locked);
     if (!list.length) return;
     const sharedGroup = classname && list.length > 1 ? (list[0].group ?? uid()) : undefined;
     this.doc.transact(() => {
       for (const b of list) {
-        const { ent: _old, ...rest } = b;
+        const { ent: _old, disp: _disp, ...rest } = b;
         const ent: BrushEnt | undefined = classname
           ? {
               classname,
@@ -908,13 +1308,12 @@ export class Viewport {
               outputs: b.ent?.outputs ?? ''
             }
           : undefined;
-        const next: Brush = ent ? { ...rest, ent, ...(sharedGroup ? { group: sharedGroup } : {}) } : rest;
+        const next: Brush = ent ? { ...rest, ent, ...(sharedGroup ? { group: sharedGroup } : {}) } : { ...rest, ...(b.disp ? { disp: b.disp } : {}) };
         this.brushes.set(b.id, next);
       }
     });
   }
 
-  /** Groups selected items together (Ctrl+G). Grouped items select together and merge multi-brush entities in VMF. */
   groupSelected(): string | null {
     if (this.selected.size < 2) return null;
     const gid = uid();
@@ -929,7 +1328,6 @@ export class Viewport {
     return gid;
   }
 
-  /** Ungroups selected items (Ctrl+U). */
   ungroupSelected(): void {
     if (!this.selected.size) return;
     this.doc.transact(() => {
@@ -947,7 +1345,6 @@ export class Viewport {
     });
   }
 
-  /** Locks or unlocks selected items to prevent accidental edits. */
   setLockedSelected(locked: boolean): void {
     if (!this.selected.size) return;
     this.doc.transact(() => {
@@ -967,13 +1364,11 @@ export class Viewport {
     this.paintAll();
   }
 
-  /** Loads any starter scene template ('room', 'intro_level', 'outdoor', 'arena', 'horror_level', 'puzzle_level', 'empty'). */
   loadStarterTemplate(kind: StarterMapKind, title?: string): void {
     const sc = buildStarterScene(kind, title);
     this.loadScene(sc);
   }
 
-  /** Closed 512x512x256 room with floor/ceiling/4 walls, player start and a light. */
   sealedRoom(): void {
     const sc = buildStarterScene('room');
     this.doc.transact(() => {
@@ -983,7 +1378,6 @@ export class Viewport {
     this.select(null);
   }
 
-  /** Wraps the entire map (or selection) in a leak-free 6-wall TOOLS/TOOLSSKYBOX dome + adds light_environment if missing! */
   sealWithSkybox(padding = 256): number {
     const bb = this.selectionBounds() ?? this.allBounds();
     const lo: V3 = bb ? [snapTo(bb.lo[0] - padding, 32), snapTo(bb.lo[1] - 32, 32), snapTo(bb.lo[2] - padding, 32)] : [-512, -32, -512];
@@ -997,7 +1391,6 @@ export class Viewport {
     this.doc.transact(() => {
       parts.forEach((p, idx) => {
         const id = uid();
-        // Bottom slab concrete/nodraw, walls & ceiling TOOLSSKYBOX
         const material = idx === 0 && !bb ? MATERIALS[0] : SKY_MAT;
         this.brushes.set(id, { id, pos: p.pos, size: p.size, material, shape: 'box', group: grp, layer: 'skybox' });
         made.push(id);
@@ -1019,16 +1412,13 @@ export class Viewport {
     return made.length;
   }
 
-  /**
-   * Safe CSG Hole Punch / Doorway Cutter (Ctrl+Shift+X):
-   * Uses selected box brush(es) as cutters to carve clean doorways/windows through overlapping world boxes,
-   * then deletes the cutter brush(es). Produces zero micro-brushes!
-   */
   carveWithSelection(): number {
-    const cutters = this.selectedBrushes.filter((b) => !b.locked);
+    const cutters = this.selectedBrushes.filter((b) => !b.locked && !b.polys && !hasNonZeroRot(b.rot));
     if (!cutters.length) return 0;
     const cutterIds = new Set(cutters.map((b) => b.id));
-    let targets = [...this.brushes.values()].filter((b) => !cutterIds.has(b.id) && b.shape === 'box' && !b.ent && !b.locked);
+    let targets = [...this.brushes.values()].filter(
+      (b) => !cutterIds.has(b.id) && b.shape === 'box' && !b.polys && !hasNonZeroRot(b.rot) && !b.disp && !b.ent && !b.locked
+    );
     let carvedCount = 0;
     const touchedTargets = new Set<string>();
 
@@ -1065,14 +1455,38 @@ export class Viewport {
     return carvedCount;
   }
 
-  /** Splits selected box brushes in half along a Source axis ('x' = Three X, 'y' = Three Z, 'z' = Three Y). */
   splitSelected(sourceAxis: 'x' | 'y' | 'z'): number {
     const axis: 0 | 1 | 2 = sourceAxis === 'x' ? 0 : sourceAxis === 'z' ? 1 : 2;
     let n = 0;
     const made: string[] = [];
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) {
-        if (b.shape !== 'box' || b.locked) continue;
+        if (b.locked) continue;
+        if (b.polys || hasNonZeroRot(b.rot)) {
+          // Exact 3D plane split through brush center for custom/rotated solids
+          const ws = worldSolidForBrush(b);
+          const nrm: V3 = [0, 0, 0];
+          nrm[axis] = 1;
+          const neg: V3 = [0, 0, 0];
+          neg[axis] = -1;
+          const d = snapTo(b.pos[axis], this.snap);
+          const sA = clipWorldSolid(ws, nrm, d);
+          const sB = clipWorldSolid(ws, neg, -d);
+          if (!sA || !sB) continue;
+          const nA = solidToNormalizedPolys(sA);
+          const nB = solidToNormalizedPolys(sB);
+          if (!nA || !nB) continue;
+          this.brushes.delete(b.id);
+          const { rot: _r, disp: _d, faceMats: _fm, ...rest } = b;
+          for (const np of [nA, nB]) {
+            const id = uid();
+            this.brushes.set(id, { ...rest, id, shape: 'box', pos: np.pos, size: np.size, polys: np.polys });
+            made.push(id);
+          }
+          n++;
+          continue;
+        }
+        if (b.shape !== 'box') continue;
         const pair = splitBox(b, axis, this.snap);
         if (!pair) continue;
         this.brushes.delete(b.id);
@@ -1088,13 +1502,12 @@ export class Viewport {
     return n;
   }
 
-  /** Converts selected wall boxes into vaulted Source archways! */
   archSelected(pillarW = 32, bevel = 32): number {
     let n = 0;
     const made: string[] = [];
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) {
-        if (b.shape !== 'box' || b.ent || b.locked) continue;
+        if (b.shape !== 'box' || b.polys || b.ent || b.locked) continue;
         const parts = archParts(b.pos, b.size, pillarW, bevel);
         if (!parts) continue;
         const grp = uid();
@@ -1111,7 +1524,6 @@ export class Viewport {
     return n;
   }
 
-  /** Mirrors selection across Source X, Y, or Z axis around the selection center. */
   flipSelected(sourceAxis: 'x' | 'y' | 'z'): void {
     const bb = this.selectionBounds();
     if (!bb) return;
@@ -1120,6 +1532,20 @@ export class Viewport {
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) {
         if (b.locked) continue;
+        if (b.polys || hasNonZeroRot(b.rot)) {
+          const ws = worldSolidForBrush(b);
+          const mirVerts: V3[] = ws.verts.map((v) => {
+            const c: V3 = [v[0], v[1], v[2]];
+            c[axis] = 2 * center - c[axis];
+            return c;
+          });
+          const norm = solidToNormalizedPolys({ verts: mirVerts, faces: orient(mirVerts, ws.faces) });
+          if (norm) {
+            const { rot: _r, ...rest } = b;
+            this.brushes.set(b.id, { ...rest, pos: norm.pos, size: norm.size, polys: norm.polys });
+          }
+          continue;
+        }
         const pos: V3 = [...b.pos];
         pos[axis] = 2 * center - pos[axis];
         this.brushes.set(b.id, { ...b, pos, shape: flipShape(b.shape, axis) });
@@ -1132,7 +1558,6 @@ export class Viewport {
         if (props.angles && axis !== 1) {
           const a = props.angles.trim().split(/\s+/).map(Number);
           if (a.length === 3 && a.every(Number.isFinite)) {
-            // Source yaw: 0=+X, 90=+Y. Mirror X -> 180 - yaw; Mirror Source Y -> -yaw.
             a[1] = (((sourceAxis === 'x' ? 180 - a[1] : -a[1]) % 360) + 360) % 360;
             props.angles = a.join(' ');
           }
@@ -1142,15 +1567,18 @@ export class Viewport {
     });
   }
 
-  /** Snaps all selected brushes and entities cleanly onto the current grid step (`Ctrl+B`). */
   snapSelectedToGrid(): void {
     if (!this.selected.size) return;
     const g = this.snap;
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) {
         if (b.locked) continue;
-        const s = snapPartToGrid(b, g);
-        this.brushes.set(b.id, { ...b, pos: s.pos, size: s.size });
+        if (hasNonZeroRot(b.rot)) {
+          this.brushes.set(b.id, { ...b, pos: b.pos.map((v) => snapTo(v, g)) as V3 });
+        } else {
+          const s = snapPartToGrid(b, g);
+          this.brushes.set(b.id, { ...b, pos: s.pos, size: s.size });
+        }
       }
       for (const e of this.selectedEntities) {
         if (e.locked) continue;
@@ -1160,11 +1588,9 @@ export class Viewport {
     this.refreshGizmo();
   }
 
-  /** Linear array cloner: duplicates selection `count` times with Source `(dX, dY, dZ)` step offset. */
   arraySelected(count: number, offsetSource: V3): number {
     const n = Math.max(1, Math.min(64, Math.floor(count)));
     if (!this.selected.size) return 0;
-    // Source (dx, dy, dz) -> Three (dx, dz, -dy)
     const step: V3 = [offsetSource[0], offsetSource[2], -offsetSource[1]];
     if (step[0] === 0 && step[1] === 0 && step[2] === 0) return 0;
     const made: string[] = [];
@@ -1212,7 +1638,6 @@ export class Viewport {
     return made.length;
   }
 
-  /** Replaces `fromMat` with `toMat` across selection (if `onlySelected`) or across the entire map. */
   replaceMaterial(fromMat: string, toMat: string, onlySelected = false): number {
     const src = fromMat.trim().toUpperCase();
     const dst = toMat.trim();
@@ -1221,8 +1646,25 @@ export class Viewport {
     let count = 0;
     this.doc.transact(() => {
       for (const b of pool) {
+        let hit = false;
+        let nextMat = b.material;
         if (b.material.toUpperCase() === src) {
-          this.brushes.set(b.id, { ...b, material: dst });
+          nextMat = dst;
+          hit = true;
+        }
+        let nextFaces = b.faceMats;
+        if (b.faceMats) {
+          const fm: Record<number, string> = { ...b.faceMats };
+          for (const [k, v] of Object.entries(fm)) {
+            if (v.toUpperCase() === src) {
+              fm[Number(k)] = dst;
+              hit = true;
+            }
+          }
+          nextFaces = fm;
+        }
+        if (hit) {
+          this.brushes.set(b.id, { ...b, material: nextMat, ...(nextFaces ? { faceMats: nextFaces } : {}) });
           count++;
         }
       }
@@ -1287,7 +1729,6 @@ export class Viewport {
     this.select(null);
   }
 
-  /** Copies the selection as JSON text (also usable to share parts with a friend through chat). */
   copySelected(): string {
     const brushes = this.selectedBrushes;
     const entities = this.selectedEntities;
@@ -1295,7 +1736,6 @@ export class Viewport {
     return this.clip;
   }
 
-  /** Pastes JSON produced by copySelected(); the group lands in front of the camera. Returns false if the text is not a clip. */
   pasteText(text: string): boolean {
     let data: { srcoop?: number; brushes?: unknown[]; entities?: unknown[] };
     try {
@@ -1348,13 +1788,12 @@ export class Viewport {
     return true;
   }
 
-  /** Replaces every selected box with hollow walls of the given thickness & mode. Returns how many were hollowed. */
   hollowSelected(thickness: number, mode: HollowMode = 'closed'): number {
     let n = 0;
     const made: string[] = [];
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) {
-        if (b.shape !== 'box' || b.ent || b.locked) continue;
+        if (b.shape !== 'box' || b.polys || b.ent || b.locked) continue;
         const parts = hollowParts(b.pos, b.size, thickness, mode);
         if (!parts) continue;
         this.brushes.delete(b.id);
@@ -1370,15 +1809,13 @@ export class Viewport {
     return n;
   }
 
-  /** Replaces every selected box with a staircase (+ optional playerclip smooth ramp). dir: 0=+X, 1=+Y(Source), 2=-X, 3=-Y. */
   stairsSelected(dir: number, stepHeight: number, withPlayerClip = false): number {
     let n = 0;
     const made: string[] = [];
-    // Source +Y is Three -Z, so Source dir 1 (+Y) is Three dir 3 and vice versa.
     const three = dir === 1 ? 3 : dir === 3 ? 1 : dir;
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) {
-        if (b.shape !== 'box' || b.ent || b.locked) continue;
+        if (b.shape !== 'box' || b.polys || b.ent || b.locked) continue;
         const grp = uid();
         this.brushes.delete(b.id);
         for (const p of stairsParts(b.pos, b.size, three, stepHeight)) {
@@ -1405,7 +1842,6 @@ export class Viewport {
     return n;
   }
 
-  /** Quarter turns (positive = counter-clockwise seen from above) about the selection's center. */
   rotateSelected(steps: number): void {
     const bb = this.selectionBounds();
     if (!bb) return;
@@ -1416,6 +1852,27 @@ export class Viewport {
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) {
         if (b.locked) continue;
+        if (b.polys || hasNonZeroRot(b.rot)) {
+          const rPos = rotateBox90(b.pos, [0, 0, 0], pivot, steps).pos;
+          const qRot = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), (steps * Math.PI) / 2);
+          const curE = new THREE.Euler(
+            THREE.MathUtils.degToRad(b.rot?.[0] ?? 0),
+            THREE.MathUtils.degToRad(b.rot?.[1] ?? 0),
+            THREE.MathUtils.degToRad(b.rot?.[2] ?? 0),
+            'YXZ'
+          );
+          const curQ = new THREE.Quaternion().setFromEuler(curE);
+          curQ.premultiply(qRot);
+          const outE = new THREE.Euler().setFromQuaternion(curQ, 'YXZ');
+          const rot: V3 = [
+            qDeg(THREE.MathUtils.radToDeg(outE.x)),
+            qDeg(THREE.MathUtils.radToDeg(outE.y)),
+            qDeg(THREE.MathUtils.radToDeg(outE.z))
+          ];
+          const { rot: _old, ...rest } = b;
+          this.brushes.set(b.id, hasNonZeroRot(rot) ? { ...rest, pos: rPos, rot } : { ...rest, pos: rPos });
+          continue;
+        }
         const r = rotateBox90(b.pos, b.size, pivot, steps);
         this.brushes.set(b.id, { ...b, pos: r.pos, size: r.size, shape: rotateShape(b.shape, steps) });
       }
@@ -1435,7 +1892,6 @@ export class Viewport {
     });
   }
 
-  /** Moves the selection by whole grid steps along Three axes. */
   nudge(d: V3): void {
     if (!this.selected.size) return;
     const g = this.snap;
@@ -1461,14 +1917,12 @@ export class Viewport {
     if (e) this.doc.transact(() => this.entities.set(id, { ...e, ...patch, id }));
   }
 
-  /** Applies a patch to every selected brush in one undo step. */
   updateSelectedBrushes(patch: Partial<Brush>): void {
     this.doc.transact(() => {
       for (const b of this.selectedBrushes) this.brushes.set(b.id, { ...b, ...patch, id: b.id });
     });
   }
 
-  /** Applies a patch to every selected entity in one undo step. */
   updateSelectedEntities(patch: Partial<Entity>): void {
     this.doc.transact(() => {
       for (const e of this.selectedEntities) this.entities.set(e.id, { ...e, ...patch, id: e.id });
@@ -1477,9 +1931,14 @@ export class Viewport {
 
   getScene(): SceneData {
     const title = this.mapTitle;
+    const cordon = this.cordon;
     return {
       version: 2,
-      meta: title ? { skyname: this.skyname, title } : { skyname: this.skyname },
+      meta: {
+        skyname: this.skyname,
+        ...(title ? { title } : {}),
+        ...(cordon ? { cordon } : {})
+      },
       brushes: [...this.brushes.values()],
       entities: [...this.entities.values()]
     };
@@ -1493,6 +1952,8 @@ export class Viewport {
       for (const e of d.entities) this.entities.set(e.id, e);
       this.meta.set('skyname', d.meta?.skyname ?? DEFAULT_SKY);
       this.meta.set('title', d.meta?.title ?? '');
+      if (d.meta?.cordon) this.meta.set('cordon', JSON.stringify(d.meta.cordon));
+      else this.meta.delete('cordon');
     });
     this.undoManager.clear();
     this.hidden.clear();
@@ -1506,7 +1967,6 @@ export class Viewport {
     return { pos: [q(p.x), q(p.y), q(p.z)], yaw: this.yaw, pitch: this.pitch };
   }
 
-  /** Teleports the perspective camera (used to jump to a co-op player). */
   jumpTo(pos: V3, yaw: number, pitch: number): void {
     if (this.view !== 'quad') this.setView('persp');
     this.persp.position.set(...pos);
@@ -1527,7 +1987,6 @@ export class Viewport {
     }
   }
 
-  /** Frames the selection, or everything when nothing is selected. */
   frameSelected(): void {
     const bb = this.selectionBounds() ?? this.allBounds();
     if (!bb) return;
@@ -1560,7 +2019,6 @@ export class Viewport {
     this.onEvent();
   }
 
-  /** Isolates selection (hides everything not selected), or shows all if called again (`Shift+I` / button). */
   isolateSelected(): void {
     if (!this.selected.size) {
       this.showAll();
@@ -1584,7 +2042,6 @@ export class Viewport {
     this.onEvent();
   }
 
-  /** Draws a leak path (Three space) as a red line; null clears it. */
   setLeak(points: V3[] | null): void {
     if (this.leakLine) {
       this.scene.remove(this.leakLine);
@@ -1604,7 +2061,6 @@ export class Viewport {
     return this.leakLine !== null;
   }
 
-  /** Expanding ring + beam at a world position (own pings and other players'). */
   ping(pos: V3, color: string): void {
     const group = new THREE.Group();
     const col = new THREE.Color(color);
@@ -1668,18 +2124,15 @@ export class Viewport {
 
   private buildPlayerMannequin(): THREE.Group {
     const g = new THREE.Group();
-    // 32x72x32 bounding box (Source standing hull)
     const hull = new THREE.LineSegments(boxEdges, new THREE.LineBasicMaterial({ color: 0x43d17a, depthTest: false }));
     hull.scale.set(32, 72, 32);
     hull.position.y = 36;
     hull.renderOrder = 18;
-    // Translucent body cylinder + head sphere
     const bodyMat = new THREE.MeshBasicMaterial({ color: 0x43d17a, transparent: true, opacity: 0.25, depthWrite: false });
     const body = new THREE.Mesh(new THREE.CylinderGeometry(11, 12, 54, 12), bodyMat);
     body.position.y = 27;
     const head = new THREE.Mesh(new THREE.SphereGeometry(8, 12, 10), bodyMat);
     head.position.y = 62;
-    // Eye-level cross at 64u & max-step mark at 18u
     const marks = new THREE.BufferGeometry().setFromPoints([
       new THREE.Vector3(-18, 64, 0), new THREE.Vector3(18, 64, 0),
       new THREE.Vector3(0, 64, -18), new THREE.Vector3(0, 64, 18),
@@ -1742,7 +2195,7 @@ export class Viewport {
       const curve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(...a), new THREE.Vector3(...mid), new THREE.Vector3(...b));
       const pts = curve.getPoints(12);
       const geo = new THREE.BufferGeometry().setFromPoints(pts);
-      const col = active ? (this.selected.has(srcId) ? 0xffbe0b : 0x00f5d4) : 0x9b5de5;
+      const col = active ? (this.selected.has(srcId) ? 0xffbe0b : 0x00f5d4) : 0x6b8cae;
       const line = new THREE.Line(
         geo,
         new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: active ? 0.95 : 0.45, depthTest: !active })
@@ -1798,19 +2251,22 @@ export class Viewport {
     kind: Item['kind'],
     geo: THREE.BufferGeometry,
     edgeGeo: THREE.BufferGeometry,
-    mat: THREE.Material,
+    mat: THREE.Material | THREE.Material[],
     point: boolean,
     classname: string,
-    shape: string
+    geoKey: string,
+    ownsGeo: boolean,
+    faceCount: number
   ): Item {
     const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.order = 'YXZ';
     mesh.userData.id = id;
     const edges = new THREE.LineSegments(edgeGeo, new THREE.LineBasicMaterial({ color: EDGE }));
     const fill = new THREE.Mesh(geo, fillMat);
     fill.visible = false;
     fill.raycast = () => {};
     mesh.add(edges, fill);
-    const it: Item = { kind, point, classname, shape, mesh, edges, fill };
+    const it: Item = { kind, point, classname, geoKey, ownsGeo, faceCount, mesh, edges, fill };
     this.items.set(id, it);
     mesh.visible = this.isItemVisible(id);
     this.scene.add(mesh);
@@ -1818,7 +2274,6 @@ export class Viewport {
     return it;
   }
 
-  /** Known materials get their preset look; imported/unknown ones get a stable placeholder colour from their name. */
   private matFor(name: string): THREE.ShaderMaterial {
     let m = this.mats.get(name) ?? this.mats.get(name.toUpperCase());
     if (!m) {
@@ -1831,21 +2286,53 @@ export class Viewport {
     return m;
   }
 
+  private brushMaterials(b: Brush, faceCount: number): THREE.Material | THREE.Material[] {
+    const defMat = effectiveMaterial(b);
+    const hasFaceMats = !!b.faceMats && Object.keys(b.faceMats).length > 0;
+    const hasDisp = !!b.disp && b.shape === 'box' && !b.polys;
+    if (!hasFaceMats && !hasDisp) return this.matFor(defMat);
+    const arr: THREE.Material[] = [];
+    for (let fi = 0; fi < faceCount; fi++) {
+      const mName = b.faceMats?.[fi] ?? (hasDisp && fi !== 3 ? NODRAW_MAT : defMat);
+      arr.push(this.matFor(mName));
+    }
+    return arr;
+  }
+
   private applyBrush(b: Brush): void {
-    const mat = this.matFor(effectiveMaterial(b));
-    const shape = b.shape ?? 'box';
+    const gKey = brushGeoKey(b);
     let it = this.items.get(b.id);
-    if (it && (it.kind !== 'brush' || it.shape !== shape)) {
+    if (it && (it.kind !== 'brush' || it.geoKey !== gKey)) {
       this.removeItem(b.id, true);
       it = undefined;
     }
     if (!it) {
-      const g = shapeGeo(shape);
-      it = this.createItem(b.id, 'brush', g.geo, g.edges, mat, false, 'brush', shape);
-    } else it.mesh.material = mat;
+      let sg: SolidGeoEntry;
+      let ownsGeo = false;
+      if (b.polys && b.polys.length >= 4) {
+        sg = buildGeoFromSolid(solidForBrush(b), 3);
+        ownsGeo = true;
+      } else if (b.disp && (b.shape ?? 'box') === 'box') {
+        sg = buildDispGeo(b);
+        ownsGeo = true;
+      } else {
+        sg = shapeGeo(b.shape ?? 'box');
+      }
+      const mat = this.brushMaterials(b, sg.faceCount);
+      it = this.createItem(b.id, 'brush', sg.geo, sg.edges, mat, false, 'brush', gKey, ownsGeo, sg.faceCount);
+    } else {
+      it.mesh.material = this.brushMaterials(b, it.faceCount);
+    }
     it.classname = b.ent?.classname ?? 'brush';
     it.mesh.position.set(...b.pos);
     it.mesh.scale.set(...b.size);
+    const rot = b.rot ?? [0, 0, 0];
+    it.mesh.rotation.order = 'YXZ';
+    it.mesh.rotation.set(
+      THREE.MathUtils.degToRad(rot[0]),
+      THREE.MathUtils.degToRad(rot[1]),
+      THREE.MathUtils.degToRad(rot[2])
+    );
     it.mesh.visible = this.isItemVisible(b.id);
     this.paintItem(b.id, it);
   }
@@ -1858,8 +2345,19 @@ export class Viewport {
       it = undefined;
     }
     if (!it) {
-      const geo = def.shape === 'sphere' ? sphereGeo : boxGeo;
-      it = this.createItem(e.id, 'entity', geo, boxEdges, new THREE.MeshBasicMaterial({ color: def.color }), true, e.classname, 'point');
+      const geo = def.shape === 'sphere' ? sphereGeo : unitBoxGeo;
+      it = this.createItem(
+        e.id,
+        'entity',
+        geo,
+        boxEdges,
+        new THREE.MeshBasicMaterial({ color: def.color }),
+        true,
+        e.classname,
+        'point',
+        false,
+        1
+      );
       if (def.arrow) {
         const g = new THREE.BufferGeometry();
         g.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 3, 0, 0], 3));
@@ -1869,14 +2367,12 @@ export class Viewport {
       }
     }
     if (it.arrow) {
-      const a = (e.props.angles ?? '0 0 0').trim().split(/\s+/).map(Number);
-      const p = ((Number.isFinite(a[0]) ? a[0] : 0) * Math.PI) / 180;
-      const y = ((Number.isFinite(a[1]) ? a[1] : 0) * Math.PI) / 180;
-      const d: V3 = [Math.cos(p) * Math.cos(y), -Math.sin(p), -Math.cos(p) * Math.sin(y)];
+      const d = sourceAnglesToDir(e.props.angles);
       const attr = it.arrow.geometry.getAttribute('position') as THREE.BufferAttribute;
-      attr.setXYZ(1, d[0] * 3, d[1] * 3, d[2] * 3);
+      attr.setXYZ(1, d.x * 3, d.y * 3, d.z * 3);
       attr.needsUpdate = true;
     }
+    it.mesh.rotation.set(0, 0, 0);
     it.mesh.position.set(...e.pos);
     it.mesh.scale.set(16, 16, 16);
     it.mesh.visible = this.isItemVisible(e.id);
@@ -1890,6 +2386,10 @@ export class Viewport {
       this.gizmoDirty = true;
     }
     this.scene.remove(it.mesh);
+    if (it.ownsGeo) {
+      it.mesh.geometry.dispose();
+      it.edges.geometry.dispose();
+    }
     (it.edges.material as THREE.Material).dispose();
     it.arrow?.geometry.dispose();
     (it.arrow?.material as THREE.Material | undefined)?.dispose();
@@ -1934,6 +2434,10 @@ export class Viewport {
   private refreshGizmo(): void {
     this.tc.detach();
     this.faceGroup.visible = false;
+    if (this.tool !== 'select') {
+      this.group = false;
+      return;
+    }
     const ids = this.visibleSelection();
     if (!ids.length) {
       this.group = false;
@@ -1941,24 +2445,37 @@ export class Viewport {
     }
 
     const hasBrushes = ids.some((id) => this.brushes.has(id));
-    // In Scale mode ('R'), use our 6 Face Push/Pull Handles so faces pull one-sided (even on multi-brush groups!)
     if (this.mode === 'scale' && hasBrushes) {
+      const singleRotated = ids.length === 1 && hasNonZeroRot(this.brushes.get(ids[0])?.rot);
+      if (singleRotated) {
+        this.group = false;
+        const it = this.items.get(ids[0])!;
+        this.tc.setSpace('local');
+        this.tc.attach(it.mesh);
+        this.tc.setMode('scale');
+        return;
+      }
       this.group = false;
       this.updateFaceHandlesFromBounds();
       return;
     }
 
+    this.tc.setSpace('world');
+    this.tc.setRotationSnap(THREE.MathUtils.degToRad(this.snap <= 4 ? 5 : 15));
+    const tcMode: 'translate' | 'rotate' = this.mode === 'rotate' ? 'rotate' : 'translate';
+
     this.group = ids.length > 1;
     if (!this.group) {
       const it = this.items.get(ids[0])!;
       this.tc.attach(it.mesh);
-      this.tc.setMode('translate');
+      this.tc.setMode(tcMode);
       return;
     }
     const bb = this.selectionBounds()!;
+    this.pivot.rotation.set(0, 0, 0);
     this.pivot.position.set((bb.lo[0] + bb.hi[0]) / 2, (bb.lo[1] + bb.hi[1]) / 2, (bb.lo[2] + bb.hi[2]) / 2);
     this.tc.attach(this.pivot);
-    this.tc.setMode('translate');
+    this.tc.setMode(tcMode);
   }
 
   private updateFaceHandlesFromBounds(customBounds?: { lo: V3; hi: V3 }): void {
@@ -1977,7 +2494,9 @@ export class Viewport {
       const p: V3 = [...mid];
       p[fd.axis] = fd.side === 'hi' ? bb.hi[fd.axis] : bb.lo[fd.axis];
       h.position.set(...p);
-      const active = this.faceHover === idx || (this.faceDrag && FACE_DEFS.indexOf(FACE_DEFS.find((x) => x.axis === this.faceDrag!.axis && x.side === this.faceDrag!.side)!) === idx);
+      const active =
+        this.faceHover === idx ||
+        (this.faceDrag && FACE_DEFS.findIndex((x) => x.axis === this.faceDrag!.axis && x.side === this.faceDrag!.side) === idx);
       (h.material as THREE.MeshBasicMaterial).color.setHex(active ? 0xffd166 : fd.color);
     });
     this.scaleFaceHandlesForCamera(this.cam);
@@ -2009,7 +2528,6 @@ export class Viewport {
     const bb = this.boundsOfIds(brushIds);
     if (!bb) return false;
 
-    // Plane containing the drag axis and facing the camera as squarely as possible
     const axisVec = new THREE.Vector3(...fd.dir).normalize();
     const camDir = new THREE.Vector3();
     cam.getWorldDirection(camDir);
@@ -2116,68 +2634,139 @@ export class Viewport {
   private beginGizmoDrag(): void {
     if (!this.group) return;
     this.pivotStart.copy(this.pivot.position);
+    this.pivot.rotation.set(0, 0, 0);
     this.groupStart.clear();
     for (const id of this.visibleSelection()) {
       const m = this.items.get(id)!.mesh;
-      this.groupStart.set(id, [m.position.x, m.position.y, m.position.z]);
+      const e = this.entities.get(id);
+      this.groupStart.set(id, {
+        pos: [m.position.x, m.position.y, m.position.z],
+        quat: m.quaternion.clone(),
+        angles: e?.props.angles
+      });
     }
   }
 
   private onGizmoChange(): void {
     if (this.group) {
+      if (this.mode === 'rotate') {
+        const dq = this.pivot.quaternion;
+        const v = new THREE.Vector3();
+        for (const [id, st] of this.groupStart) {
+          const it = this.items.get(id);
+          if (!it) continue;
+          v.set(st.pos[0] - this.pivotStart.x, st.pos[1] - this.pivotStart.y, st.pos[2] - this.pivotStart.z).applyQuaternion(dq);
+          it.mesh.position.set(this.pivotStart.x + v.x, this.pivotStart.y + v.y, this.pivotStart.z + v.z);
+          it.mesh.quaternion.copy(dq).multiply(st.quat);
+        }
+        return;
+      }
       const g = this.snap;
       const d = AX.map((a, i) => snapTo(this.pivot.position[a] - this.pivotStart.getComponent(i), g));
-      for (const [id, p0] of this.groupStart) this.items.get(id)?.mesh.position.set(p0[0] + d[0], p0[1] + d[1], p0[2] + d[2]);
+      for (const [id, st] of this.groupStart) {
+        this.items.get(id)?.mesh.position.set(st.pos[0] + d[0], st.pos[1] + d[1], st.pos[2] + d[2]);
+      }
       this.pivot.position.set(this.pivotStart.x + d[0], this.pivotStart.y + d[1], this.pivotStart.z + d[2]);
       return;
     }
+    if (this.mode === 'rotate') return;
     const id = this.selectedId;
     const it = id ? this.items.get(id) : undefined;
-    if (it) this.snapMesh(it);
+    if (it) this.snapMesh(it, id ? this.brushes.get(id) : undefined);
   }
 
-  private snapMesh(it: Item): void {
+  private snapMesh(it: Item, b?: Brush): void {
     const m = it.mesh;
     const g = this.snap;
+    const rotated = hasNonZeroRot(b?.rot);
     for (const a of AX) {
       if (it.point) {
         m.position[a] = Math.round(m.position[a] / g) * g;
         m.scale[a] = 16;
         continue;
       }
-      const half = m.scale[a] / 2;
-      const lo = Math.round((m.position[a] - half) / g) * g;
-      m.position[a] = lo + half;
+      m.scale[a] = Math.max(g, Math.round(m.scale[a] / g) * g);
+      if (rotated) {
+        m.position[a] = Math.round(m.position[a] / g) * g;
+      } else {
+        const half = m.scale[a] / 2;
+        const lo = Math.round((m.position[a] - half) / g) * g;
+        m.position[a] = lo + half;
+      }
     }
+  }
+
+  private extractEulerDeg(mesh: THREE.Object3D): V3 {
+    const eu = new THREE.Euler().setFromQuaternion(mesh.quaternion, 'YXZ');
+    return [
+      qDeg(THREE.MathUtils.radToDeg(eu.x)),
+      qDeg(THREE.MathUtils.radToDeg(eu.y)),
+      qDeg(THREE.MathUtils.radToDeg(eu.z))
+    ];
   }
 
   private commit(): void {
     if (this.group) {
-      const upd: [string, V3][] = [];
-      for (const [id, p0] of this.groupStart) {
-        const m = this.items.get(id)?.mesh;
-        if (!m) continue;
-        const pos: V3 = [q(m.position.x), q(m.position.y), q(m.position.z)];
-        if (!same(pos, p0)) upd.push([id, pos]);
-      }
-      this.groupStart.clear();
-      if (!upd.length) return;
+      const dq = this.pivot.quaternion.clone();
+      const isRot = this.mode === 'rotate';
       this.doc.transact(() => {
-        for (const [id, pos] of upd) {
+        for (const [id, st] of this.groupStart) {
+          const m = this.items.get(id)?.mesh;
+          if (!m) continue;
+          const pos: V3 = [q(m.position.x), q(m.position.y), q(m.position.z)];
           const b = this.brushes.get(id);
           const e = this.entities.get(id);
-          if (b) this.brushes.set(id, { ...b, pos });
-          else if (e) this.entities.set(id, { ...e, pos });
+          if (b) {
+            if (isRot) {
+              const rot = this.extractEulerDeg(m);
+              const { rot: _old, disp: _d, ...rest } = b;
+              this.brushes.set(id, hasNonZeroRot(rot) ? { ...rest, pos, rot } : { ...rest, pos, ...(b.disp ? { disp: b.disp } : {}) });
+            } else if (!same(pos, st.pos)) {
+              this.brushes.set(id, { ...b, pos });
+            }
+          } else if (e) {
+            if (isRot) {
+              const dir = sourceAnglesToDir(st.angles).applyQuaternion(dq);
+              m.rotation.set(0, 0, 0);
+              this.entities.set(id, { ...e, pos, props: { ...e.props, angles: dirToSourceAngles(dir) } });
+            } else if (!same(pos, st.pos)) {
+              this.entities.set(id, { ...e, pos });
+            }
+          }
         }
       });
+      this.groupStart.clear();
+      this.pivot.rotation.set(0, 0, 0);
       this.refreshGizmo();
       return;
     }
+
     const id = this.selectedId;
     const it = id ? this.items.get(id) : undefined;
     if (!it || !id) return;
+
+    if (this.mode === 'rotate') {
+      if (it.kind === 'brush') {
+        const b = this.brushes.get(id);
+        if (!b) return;
+        const rot = this.extractEulerDeg(it.mesh);
+        const { rot: _old, disp: _d, ...rest } = b;
+        this.doc.transact(() => {
+          this.brushes.set(id, hasNonZeroRot(rot) ? { ...rest, rot } : { ...rest, ...(b.disp ? { disp: b.disp } : {}) });
+        });
+      } else {
+        const e = this.entities.get(id);
+        if (!e) return;
+        const dir = sourceAnglesToDir(e.props.angles).applyQuaternion(it.mesh.quaternion);
+        it.mesh.rotation.set(0, 0, 0);
+        this.updateEntity(id, { props: { ...e.props, angles: dirToSourceAngles(dir) } });
+      }
+      this.refreshGizmo();
+      return;
+    }
+
     const pos: V3 = [q(it.mesh.position.x), q(it.mesh.position.y), q(it.mesh.position.z)];
-    const size: V3 = [Math.round(it.mesh.scale.x), Math.round(it.mesh.scale.y), Math.round(it.mesh.scale.z)];
+    const size: V3 = [Math.max(1, Math.round(it.mesh.scale.x)), Math.max(1, Math.round(it.mesh.scale.y)), Math.max(1, Math.round(it.mesh.scale.z))];
     const cur = this.brushes.get(id) ?? this.entities.get(id);
     if (!cur || (same(cur.pos, pos) && same(cur.size, size))) return;
     if (it.kind === 'brush') this.updateBrush(id, { pos, size });
@@ -2191,6 +2780,18 @@ export class Viewport {
     const hi: V3 = [-Infinity, -Infinity, -Infinity];
     let any = false;
     for (const id of ids) {
+      const b = this.brushes.get(id);
+      if (b && (hasNonZeroRot(b.rot) || b.polys)) {
+        const ws = worldSolidForBrush(b);
+        any = true;
+        for (const v of ws.verts) {
+          for (let i = 0; i < 3; i++) {
+            lo[i] = Math.min(lo[i], v[i]);
+            hi[i] = Math.max(hi[i], v[i]);
+          }
+        }
+        continue;
+      }
       const m = this.items.get(id)?.mesh;
       if (!m) continue;
       any = true;
@@ -2198,6 +2799,12 @@ export class Viewport {
         const half = m.scale[AX[i]] / 2;
         lo[i] = Math.min(lo[i], m.position[AX[i]] - half);
         hi[i] = Math.max(hi[i], m.position[AX[i]] + half);
+      }
+      if (b?.disp) {
+        for (const dh of b.disp.heights) {
+          hi[1] = Math.max(hi[1], m.position.y + m.scale.y / 2 + dh);
+          lo[1] = Math.min(lo[1], m.position.y + m.scale.y / 2 + dh);
+        }
       }
     }
     return any ? { lo, hi } : null;
@@ -2313,7 +2920,6 @@ export class Viewport {
     return out;
   }
 
-  /** Point under the cursor: first surface hit, else the active plane. */
   private worldPoint(e: { clientX: number; clientY: number }, pane?: PaneRect, snap = false): V3 | null {
     const p = pane ?? this.paneAt(e.clientX, e.clientY);
     const cam = this.cameraForPane(p.kind, p.width / Math.max(1, p.height));
@@ -2330,6 +2936,206 @@ export class Viewport {
     if (!pt) return null;
     const res: V3 = [pt.x, pt.y, pt.z];
     return snap ? (res.map((v) => snapTo(v, this.snap)) as V3) : res;
+  }
+
+  // ---------- Interactive Clipping Tool (`X`) ----------
+
+  private clipPointInPane(e: { clientX: number; clientY: number }, pane: PaneRect): { pt: V3; viewDir: V3 } | null {
+    const cam = this.cameraForPane(pane.kind, pane.width / Math.max(1, pane.height));
+    this.ray.setFromCamera(this.ndcOf(e, pane), cam);
+    const vd = new THREE.Vector3();
+    cam.getWorldDirection(vd);
+    if (pane.kind !== 'persp') {
+      const axis = BASIS[pane.kind].depth;
+      const p = this.planePoint(axis, 0);
+      if (!p) return null;
+      return { pt: [snapTo(p.x, this.snap), snapTo(p.y, this.snap), snapTo(p.z, this.snap)], viewDir: [vd.x, vd.y, vd.z] };
+    }
+    const bb = this.selectionBounds() ?? this.allBounds();
+    const anchor = bb
+      ? new THREE.Vector3((bb.lo[0] + bb.hi[0]) / 2, (bb.lo[1] + bb.hi[1]) / 2, (bb.lo[2] + bb.hi[2]) / 2)
+      : this.persp.position.clone().addScaledVector(vd, 256);
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(vd, anchor);
+    const hit = new THREE.Vector3();
+    if (!this.ray.ray.intersectPlane(plane, hit)) return null;
+    return { pt: [snapTo(hit.x, this.snap), snapTo(hit.y, this.snap), snapTo(hit.z, this.snap)], viewDir: [vd.x, vd.y, vd.z] };
+  }
+
+  private beginClip(e: PointerEvent, pane: PaneRect): void {
+    const r = this.clipPointInPane(e, pane);
+    if (!r) return;
+    this.clipping = { a: r.pt, b: [...r.pt] as V3, viewDir: r.viewDir, pane };
+    this.updateClipVisual();
+  }
+
+  private updateClipVisual(): void {
+    if (!this.clipping) return;
+    const pts = [new THREE.Vector3(...this.clipping.a), new THREE.Vector3(...this.clipping.b)];
+    if (!this.clipLine) {
+      const geo = new THREE.BufferGeometry().setFromPoints(pts);
+      this.clipLine = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xff4d6d, depthTest: false }));
+      this.clipLine.renderOrder = 29;
+      this.scene.add(this.clipLine);
+    } else {
+      this.clipLine.geometry.setFromPoints(pts);
+    }
+  }
+
+  private endClip(): void {
+    const c = this.clipping;
+    this.cancelClip();
+    if (!c) return;
+    const edge: V3 = [c.b[0] - c.a[0], c.b[1] - c.a[1], c.b[2] - c.a[2]];
+    if (Math.hypot(...edge) < 1) return;
+    const vd = c.viewDir;
+    const n: V3 = [
+      edge[1] * vd[2] - edge[2] * vd[1],
+      edge[2] * vd[0] - edge[0] * vd[2],
+      edge[0] * vd[1] - edge[1] * vd[0]
+    ];
+    const nl = Math.hypot(...n);
+    if (nl < 1e-5) return;
+    const unitN: V3 = [n[0] / nl, n[1] / nl, n[2] / nl];
+    const dist = unitN[0] * c.a[0] + unitN[1] * c.a[1] + unitN[2] * c.a[2];
+    this.clipSelectedByPlane(unitN, dist, this.clipMode);
+  }
+
+  private cancelClip(): void {
+    this.clipping = null;
+    if (this.clipLine) {
+      this.scene.remove(this.clipLine);
+      this.clipLine.geometry.dispose();
+      (this.clipLine.material as THREE.Material).dispose();
+      this.clipLine = null;
+    }
+  }
+
+  // ---------- Interactive Face Texture Tool (`Shift+A` / `Face`) ----------
+
+  private handleFaceClick(e: PointerEvent, pane: PaneRect): void {
+    const cam = this.cameraForPane(pane.kind, pane.width / Math.max(1, pane.height));
+    this.ray.setFromCamera(this.ndcOf(e, pane), cam);
+    const hit = this.ray.intersectObjects(this.pickables(), false)[0];
+    if (!hit) return;
+    const id = hit.object.userData.id as string | undefined;
+    const b = id ? this.brushes.get(id) : undefined;
+    if (!b) return;
+    const triToFace = (hit.object as THREE.Mesh).geometry.userData.triToFace as number[] | undefined;
+    const faceIdx = triToFace && hit.faceIndex != null ? (triToFace[hit.faceIndex] ?? 0) : 0;
+
+    if (e.altKey || e.ctrlKey) {
+      const sampled = b.faceMats?.[faceIdx] ?? effectiveMaterial(b);
+      this.drawMaterial = sampled;
+      this.onPickMaterial(sampled);
+      this.lastEditedFace = { brushId: b.id, faceIdx };
+      this.onEvent();
+      return;
+    }
+    if (b.locked) return;
+    this.lastEditedFace = { brushId: b.id, faceIdx };
+    if (e.shiftKey) {
+      const { faceMats: _fm, ...rest } = b;
+      this.doc.transact(() => this.brushes.set(b.id, { ...rest, material: this.drawMaterial }));
+    } else {
+      const faceMats: Record<number, string> = { ...(b.faceMats ?? {}), [faceIdx]: this.drawMaterial };
+      this.updateBrush(b.id, { faceMats });
+    }
+    this.select(b.id, 'set', false);
+  }
+
+  // ---------- Interactive Displacement Sculpt Tool (`G`) ----------
+
+  private applySculptStep(e: PointerEvent, pane: PaneRect): void {
+    const cam = this.cameraForPane(pane.kind, pane.width / Math.max(1, pane.height));
+    this.ray.setFromCamera(this.ndcOf(e, pane), cam);
+    const hit = this.ray.intersectObjects(this.pickables(), false)[0];
+    if (!hit) return;
+    const hitId = hit.object.userData.id as string | undefined;
+    const hitBrush = hitId ? this.brushes.get(hitId) : undefined;
+
+    if (!this.sculpting) this.sculpting = new Map();
+
+    // Auto-upgrade plain world box into power-3 displacement on first stroke
+    if (hitBrush && !hitBrush.locked && !hitBrush.ent && hitBrush.shape === 'box' && !hitBrush.polys && !hitBrush.disp && !this.sculpting.has(hitBrush.id)) {
+      this.sculpting.set(hitBrush.id, makeDisplacement(3, 'flat', 0));
+    }
+
+    const wx = hit.point.x;
+    const wz = hit.point.z;
+    const rad = Math.max(16, this.sculptRadius);
+    const sign = e.shiftKey ? -1 : 1;
+    const smooth = e.ctrlKey || e.metaKey;
+    const deltaBase = this.sculptStrength * 0.35 * sign;
+
+    this.brushes.forEach((b) => {
+      if (b.locked || b.ent || b.shape !== 'box' || b.polys) return;
+      const curDisp = this.sculpting!.get(b.id) ?? b.disp;
+      if (!curDisp) return;
+      const bx0 = b.pos[0] - b.size[0] / 2;
+      const bx1 = b.pos[0] + b.size[0] / 2;
+      const bz0 = b.pos[2] - b.size[2] / 2;
+      const bz1 = b.pos[2] + b.size[2] / 2;
+      if (wx + rad < bx0 || wx - rad > bx1 || wz + rad < bz0 || wz - rad > bz1) return;
+
+      const n = dispSide(curDisp.power);
+      const heights = [...curDisp.heights];
+      let touched = false;
+
+      // Local mean for smooth brush
+      let mean = 0;
+      let meanCnt = 0;
+      if (smooth) {
+        for (let r = 0; r < n; r++) {
+          const vz = bz1 - (r / (n - 1)) * (bz1 - bz0);
+          for (let c = 0; c < n; c++) {
+            const vx = bx0 + (c / (n - 1)) * (bx1 - bx0);
+            if (Math.hypot(vx - wx, vz - wz) <= rad) {
+              mean += heights[r * n + c];
+              meanCnt++;
+            }
+          }
+        }
+        if (meanCnt) mean /= meanCnt;
+      }
+
+      for (let r = 0; r < n; r++) {
+        const vz = bz1 - (r / (n - 1)) * (bz1 - bz0);
+        for (let c = 0; c < n; c++) {
+          const vx = bx0 + (c / (n - 1)) * (bx1 - bx0);
+          const d = Math.hypot(vx - wx, vz - wz);
+          if (d > rad) continue;
+          const falloff = Math.cos((d / rad) * (Math.PI / 2)) ** 2;
+          const idx = r * n + c;
+          if (smooth) {
+            heights[idx] = Math.round((heights[idx] + (mean - heights[idx]) * 0.25 * falloff) * 10) / 10;
+          } else {
+            heights[idx] = Math.round((heights[idx] + deltaBase * falloff) * 10) / 10;
+          }
+          touched = true;
+        }
+      }
+
+      if (touched) {
+        const nextDisp: Displacement = { power: curDisp.power, heights };
+        this.sculpting!.set(b.id, nextDisp);
+        this.applyBrush({ ...b, disp: nextDisp });
+      }
+    });
+  }
+
+  private endSculpt(): void {
+    const draft = this.sculpting;
+    this.sculpting = null;
+    if (!draft || !draft.size) return;
+    this.doc.transact(() => {
+      for (const [id, disp] of draft) {
+        const b = this.brushes.get(id);
+        if (b && !b.locked) {
+          const { rot: _r, ...rest } = b;
+          this.brushes.set(id, { ...rest, disp });
+        }
+      }
+    });
   }
 
   // ---------- draw tool ----------
@@ -2417,13 +3223,16 @@ export class Viewport {
     const id = hit ? (hit.object.userData.id as string) : null;
     const b = id ? this.brushes.get(id) : undefined;
     if (!b) return null;
-    this.drawMaterial = b.material;
+    const triToFace = hit ? ((hit.object as THREE.Mesh).geometry.userData.triToFace as number[] | undefined) : undefined;
+    const faceIdx = triToFace && hit?.faceIndex != null ? (triToFace[hit.faceIndex] ?? 0) : 0;
+    const picked = b.faceMats?.[faceIdx] ?? b.material;
+    this.drawMaterial = picked;
     if (applyToSelection && this.selectedBrushes.length) {
-      this.updateSelectedBrushes({ material: b.material });
+      this.updateSelectedBrushes({ material: picked });
     }
-    this.onPickMaterial(b.material);
+    this.onPickMaterial(picked);
     this.onEvent();
-    return b.material;
+    return picked;
   }
 
   // ---------- grid / camera / input ----------
@@ -2491,6 +3300,20 @@ export class Viewport {
         if (!e.altKey && this.tool === 'select' && this.mode === 'scale' && this.tryBeginFaceDrag(e, pane)) {
           return;
         }
+        if (this.tool === 'face') {
+          this.handleFaceClick(e, pane);
+          return;
+        }
+        if (!e.altKey && this.tool === 'sculpt') {
+          this.down = { x: e.clientX, y: e.clientY, gizmo: false, alt: false, pane };
+          this.applySculptStep(e, pane);
+          return;
+        }
+        if (!e.altKey && this.tool === 'clip') {
+          this.down = { x: e.clientX, y: e.clientY, gizmo: false, alt: false, pane };
+          this.beginClip(e, pane);
+          return;
+        }
         if (!e.altKey && this.tool === 'measure') {
           const pt = this.worldPoint(e, pane, true);
           if (pt) {
@@ -2513,6 +3336,16 @@ export class Viewport {
       } else if (e.button === 0) {
         if (this.faceDrag) {
           this.endFaceDrag();
+          return;
+        }
+        if (this.sculpting) {
+          this.down = null;
+          this.endSculpt();
+          return;
+        }
+        if (this.clipping) {
+          this.down = null;
+          this.endClip();
           return;
         }
         if (this.down) {
@@ -2554,6 +3387,14 @@ export class Viewport {
         const oc = this.orthoCenters[this.panning];
         for (let i = 0; i < 3; i++) oc.setComponent(i, oc.getComponent(i) - b.right[i] * e.movementX * upp + b.up[i] * e.movementY * upp);
         if (this.view !== 'quad') this.configureOrtho(this.panning, this.aspect);
+      } else if (this.down && this.tool === 'sculpt') {
+        this.applySculptStep(e, this.down.pane);
+      } else if (this.clipping) {
+        const r = this.clipPointInPane(e, this.clipping.pane);
+        if (r) {
+          this.clipping.b = r.pt;
+          this.updateClipVisual();
+        }
       } else if (this.down && this.tool === 'measure' && this.measuring) {
         const pt = this.worldPoint(e, this.down.pane, true);
         if (pt) {
@@ -2667,10 +3508,18 @@ export class Viewport {
     }
     if (c === 'Delete' || c === 'Backspace') this.deleteSelected();
     else if (c === 'KeyW') this.setMode('translate');
+    else if (c === 'KeyE') this.setMode('rotate');
     else if (c === 'KeyR') this.setMode('scale');
     else if (c === 'KeyV') this.setTool('select');
     else if (c === 'KeyB') this.setTool('draw');
-    else if (c === 'KeyM') this.setTool(this.tool === 'measure' ? 'select' : 'measure');
+    else if (c === 'KeyX') {
+      if (this.tool !== 'clip') this.setTool('clip');
+      else this.cycleClipMode();
+    } else if ((c === 'KeyA' && e.shiftKey) || c === 'KeyU') {
+      this.consume(e, () => this.setTool(this.tool === 'face' ? 'select' : 'face'));
+    } else if (c === 'KeyG') {
+      this.setTool(this.tool === 'sculpt' ? 'select' : 'sculpt');
+    } else if (c === 'KeyM') this.setTool(this.tool === 'measure' ? 'select' : 'measure');
     else if (c === 'KeyI') {
       if (e.shiftKey) this.isolateSelected();
       else this.pickMaterialAtCursor(false);
@@ -2686,7 +3535,8 @@ export class Viewport {
     else if (c === 'Home') this.resetCamera();
     else if (c === 'Escape') {
       if (this.drawing) this.cancelDraw();
-      else if (this.tool === 'measure') this.setTool('select');
+      else if (this.clipping) this.cancelClip();
+      else if (this.tool !== 'select') this.setTool('select');
       else this.select(null);
     } else if (c === 'BracketLeft' || c === 'BracketRight') {
       const sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256];
@@ -2721,7 +3571,7 @@ export class Viewport {
       if (p) this.onPing(p);
       return;
     }
-    if (this.tool === 'draw' || this.tool === 'measure') return;
+    if (this.tool !== 'select') return;
     const cam = this.cameraForPane(pane.kind, pane.width / Math.max(1, pane.height));
     this.ray.setFromCamera(this.ndcOf(e, pane), cam);
     const hit = this.ray.intersectObjects(this.pickables(), false)[0];
@@ -2731,7 +3581,6 @@ export class Viewport {
     } else this.select(id);
   }
 
-  /** Selects everything whose projected bounding box overlaps the screen rectangle inside `pane`. */
   private selectRect(x0: number, y0: number, x1: number, y1: number, add: boolean, pane: PaneRect): void {
     const cam = this.cameraForPane(pane.kind, pane.width / Math.max(1, pane.height));
     const [ax, bx] = [Math.min(x0, x1) - pane.left, Math.max(x0, x1) - pane.left];
@@ -2748,10 +3597,12 @@ export class Viewport {
       let front = false;
       for (let k = 0; k < 8; k++) {
         v.set(
-          m.position.x + ((k & 1 ? 1 : -1) * m.scale.x) / 2,
-          m.position.y + ((k & 2 ? 1 : -1) * m.scale.y) / 2,
-          m.position.z + ((k & 4 ? 1 : -1) * m.scale.z) / 2
-        );
+          (k & 1 ? 0.5 : -0.5) * m.scale.x,
+          (k & 2 ? 0.5 : -0.5) * m.scale.y,
+          (k & 4 ? 0.5 : -0.5) * m.scale.z
+        )
+          .applyQuaternion(m.quaternion)
+          .add(m.position);
         v.project(cam);
         if (v.z < 1) front = true;
         const sx = ((v.x + 1) / 2) * pane.width;
@@ -2787,7 +3638,11 @@ export class Viewport {
   private updateHud(): void {
     let text = '';
     let at: V3 | null = null;
-    if (this.measuring) {
+    if (this.clipping) {
+      const modeLbl = this.clipMode === 'both' ? 'SPLIT (BOTH)' : this.clipMode === 'back' ? 'KEEP SIDE A' : 'KEEP SIDE B';
+      text = `CLIP [${modeLbl}]  (press X to cycle, release to cut)`;
+      at = [(this.clipping.a[0] + this.clipping.b[0]) / 2, Math.max(this.clipping.a[1], this.clipping.b[1]) + 12, (this.clipping.a[2] + this.clipping.b[2]) / 2];
+    } else if (this.measuring) {
       const [a, b] = [this.measuring.a, this.measuring.b];
       const dx = Math.round(Math.abs(b[0] - a[0]));
       const dy = Math.round(Math.abs(b[2] - a[2]));
@@ -2835,7 +3690,6 @@ export class Viewport {
   private renderQuad(w: number, h: number): void {
     const hw = Math.floor(w / 2);
     const hh = Math.floor(h / 2);
-    // WebGL viewport origin (0,0) is bottom-left!
     const panes: { kind: PaneKind; x: number; y: number; pw: number; ph: number }[] = [
       { kind: 'persp', x: 0, y: h - hh, pw: hw, ph: hh },
       { kind: 'top', x: hw, y: h - hh, pw: w - hw, ph: hh },
@@ -2845,7 +3699,7 @@ export class Viewport {
     this.renderer.setScissorTest(true);
     const tcHelper = this.tc.getHelper();
     const prevTcVis = tcHelper.visible;
-    tcHelper.visible = false; // in Quad view, use Face Handles (R) or nudge/drag; keep quad panes uncluttered
+    tcHelper.visible = false;
     for (const p of panes) {
       if (p.pw < 2 || p.ph < 2) continue;
       this.setGridForPane(p.kind);

@@ -2,8 +2,18 @@
 import * as Y from 'yjs';
 import { win32 } from 'node:path';
 import { checkScene, formatConnections, parseConnections } from '../src/shared/check';
-import { Env, findGames, makeCustomVmt, makeGameInfo, resolveGameFolder } from '../src/shared/gamePaths';
-import { flipShape, rotateShape, solidFor } from '../src/shared/geometry';
+import { parseFgd } from '../src/shared/fgdParser';
+import { Env, findGames, makeCustomVmt, makeGameInfo, parseSteamAppId, resolveGameFolder } from '../src/shared/gamePaths';
+import {
+  clipWorldSolid,
+  flipShape,
+  makeDisplacement,
+  rotateShape,
+  sampleDisplacement,
+  solidFor,
+  solidToNormalizedPolys,
+  worldSolidForBrush
+} from '../src/shared/geometry';
 import { archParts, hollowParts, rotateBox90, splitBox, stairsParts, subtractBox, toRange } from '../src/shared/ops';
 import { parsePointfile } from '../src/shared/pointfile';
 import { buildStarterScene, PREFABS, StarterMapKind } from '../src/shared/prefabs';
@@ -374,13 +384,51 @@ console.log('game paths & Game Studio generators');
   const legacy = makeGameInfo('"GameInfo"\n{\n\tgame\t"Half-Life 2"\n\ttitle\t"HL2"\n}\n', 'My "Cool" Game!');
   ok(/game\s+"My Cool Game"/.test(legacy), 'legacy makeGameInfo preserved');
 
-  // New standalone bootable Game Studio makeGameInfo
+  // New standalone bootable Game Studio makeGameInfo (fallback when base gameinfo is absent)
   const standalone = makeGameInfo('', 'Project Boreal', { author: 'Arctic Team', template: 'story', appId: 243730, baseGameFolder: 'hl2' });
   ok(
     /SteamAppId\s+243730/.test(standalone) &&
+      /gamebin\s+\|gameinfo_path\|bin/.test(standalone) &&
       /gamebin\s+\|all_source_engine_paths\|hl2\/bin/.test(standalone) &&
       /hl2_pak\.vpk/.test(standalone),
-    'standalone gameinfo mounts gamebin client/server DLLs and base VPKs'
+    'standalone gameinfo mounts local mod bin, base gamebin, and base VPKs'
+  );
+
+  // Real HL2 20th-Anniversary / x64 gameinfo.txt adaptation (fixes "Engine Error: Could not load library")
+  const realHl2Gi = `"GameInfo"
+{
+\tgame\t"HALF-LIFE 2"
+\ttitle\t"HALF-LIFE'"
+\ttype\tsingleplayer_only
+\tFileSystem
+\t{
+\t\tSteamAppId\t\t\t\t220
+\t\tSearchPaths
+\t\t{
+\t\t\tgame+mod\t\t\thl2/custom/*
+\t\t\tgamelv\t\t\t\thl2/hl2_lv.vpk
+\t\t\tgame+mod\t\t\tep2/ep2_pak.vpk
+\t\t\tgame+mod\t\t\tepisodic/ep1_pak.vpk
+\t\t\tgame+mod\t\t\thl2/hl2_pak.vpk
+\t\t\tgame\t\t\t\t|all_source_engine_paths|hl2/hl2_textures.vpk
+\t\t\tplatform\t\t\t|all_source_engine_paths|platform/platform_misc.vpk
+\t\t\tmod+mod_write+default_write_path\t|gameinfo_path|.
+\t\t\tgame+game_write\t\thl2
+\t\t\tgamebin\t\t\t\tepisodic/bin
+\t\t\tgame\t\t\t\t|all_source_engine_paths|episodic
+\t\t\tgame\t\t\t\t|all_source_engine_paths|hl2
+\t\t}
+\t}
+}\n`;
+  ok(parseSteamAppId(realHl2Gi) === 220, 'parseSteamAppId reads donor SteamAppId 220');
+  const adaptedGi = makeGameInfo(realHl2Gi, 'Sector Seven', { baseGameFolder: 'hl2' });
+  ok(
+    /SteamAppId\s+220/.test(adaptedGi) &&
+      /gamebin\s+\|gameinfo_path\|bin/.test(adaptedGi) &&
+      /ep2\/ep2_pak\.vpk/.test(adaptedGi) &&
+      /episodic\/bin/.test(adaptedGi) &&
+      /\|all_source_engine_paths\|hl2/.test(adaptedGi),
+    'makeGameInfo adapts real HL2 20th-Anniversary gameinfo.txt preserving SteamAppId 220 & episodic mounts'
   );
 
   const vmtNeon = makeCustomVmt({ name: 'neon_blue', color: '#00aaff', pattern: 'neon', surfaceprop: 'glass' });
@@ -450,7 +498,122 @@ console.log('vmf import & round-trip');
   const hammerVmf = `versioninfo\n{\n}\nworld\n{\n\t"id" "1"\n\t"classname" "worldspawn"\n${pyramid}${rotated}}\n`;
   const hr = importVmf(hammerVmf);
   ok(hr.scene.brushes[0].shape === 'pyramid', 'hammer pyramid imported natively as exact pyramid shape!');
-  ok(hr.flagged.length === 1 && hr.scene.brushes[1].shape === 'box', 'hammer arbitrary rotated brush safely approximated and flagged');
+  ok(
+    hr.flagged.length === 0 && hr.scene.brushes[1].polys?.length === 6,
+    'hammer arbitrary rotated convex brush imported losslessly as exact 6-face polyhedron (0 approximation)'
+  );
+  const reHammerRoot = parseVmf(exportVmf(hr.scene, { grid: 16 }));
+  const reRotVol = solidVolume(allSolids(reHammerRoot)[1].solid);
+  ok(near(reRotVol, 45 * 45 * 40 * 1.25, 1), `lossless rotated Hammer brush re-exports exact volume (${reRotVol.toFixed(1)} ~ 101250)`);
+}
+
+// ---------- 10b. v0.4.0 Hammer Parity: 3D Rotate, Clipping Plane, Per-Face Mats, Displacements, Cordon & FGD ----------
+console.log('3D rotation, plane clipping, displacements, faceMats, cordon & FGD parser');
+{
+  // 1) Arbitrary 3D rotated brush exports exact volume VMF solid
+  const rotBrush = brush('rb', [40, 80, -20], [96, 64, 128], 'box', { rot: [22.5, 37, -15] });
+  const rotRoot = parseVmf(exportVmf(scene([rotBrush]), { grid: 16 }));
+  const rotVol = solidVolume(allSolids(rotRoot)[0].solid);
+  ok(near(rotVol, 96 * 64 * 128, 2), `3D rotated brush preserves exact volume (${rotVol.toFixed(1)} ~ ${96 * 64 * 128})`);
+
+  // 2) Hammer Clipping Tool (`clipWorldSolid`): diagonal plane slices 64^3 cube into 2 valid convex solids summing to 64^3
+  const cube = brush('cb', [0, 32, 0], [64, 64, 64]);
+  const ws = worldSolidForBrush(cube);
+  const nrm: V3 = [1, 0.5, 0.25];
+  const dist = 32 * 0.5 + 4; // cuts off-center through the cube
+  const halfA = clipWorldSolid(ws, nrm, dist)!;
+  const halfB = clipWorldSolid(ws, [-nrm[0], -nrm[1], -nrm[2]], -dist)!;
+  ok(!!halfA && !!halfB, 'clipWorldSolid slices cube into two non-empty convex halves');
+  const normA = solidToNormalizedPolys(halfA)!;
+  const normB = solidToNormalizedPolys(halfB)!;
+  const clippedRoot = parseVmf(
+    exportVmf(
+      scene([
+        brush('ca', normA.pos, normA.size, 'box', { polys: normA.polys }),
+        brush('cb2', normB.pos, normB.size, 'box', { polys: normB.polys })
+      ]),
+      { grid: 1 }
+    )
+  );
+  const clippedSolids = allSolids(clippedRoot);
+  const volSum = solidVolume(clippedSolids[0].solid) + solidVolume(clippedSolids[1].solid);
+  ok(near(volSum, 64 * 64 * 64, 2), `clipped halves are valid vbsp solids summing to 64^3 (${volSum.toFixed(1)})`);
+
+  // 3) Per-face materials, UV shift, and Source dispinfo terrain round-trip
+  const disp = makeDisplacement(3, 'hills', 40);
+  ok(disp.heights.length === 81 && sampleDisplacement(disp, 0.5, 0.5) > 10, 'power-3 displacement generates 9x9=81 heights & samples');
+  const terrainBrush = brush('ter', [0, -16, 0], [256, 32, 256], 'box', {
+    material: 'NATURE/GRASSFLOOR002A',
+    disp,
+    uvShift: [24, -12]
+  });
+  const paintedBox = brush('pbox', [300, 32, 0], [64, 64, 64], 'box', {
+    material: 'TOOLS/TOOLSNODRAW',
+    faceMats: { 0: 'TOOLS/TOOLSNODRAW', 1: 'BRICK/BRICKWALL003A', 2: 'TOOLS/TOOLSNODRAW', 3: 'WOOD/WOODFLOOR001A', 4: 'TOOLS/TOOLSNODRAW', 5: 'TOOLS/TOOLSNODRAW' }
+  });
+  const advVmf = exportVmf(scene([terrainBrush, paintedBox]), { grid: 16 });
+  ok(/dispinfo/.test(advVmf) && /"power" "3"/.test(advVmf), 'dispinfo power 3 block written to VMF');
+  const advBack = importVmf(advVmf);
+  const terBack = advBack.scene.brushes[0];
+  const pboxBack = advBack.scene.brushes[1];
+  ok(terBack.disp?.power === 3 && terBack.disp.heights.length === 81, 'dispinfo terrain round-trips through importVmf');
+  ok(
+    near(terBack.disp!.heights[40], disp.heights[40], 0.2),
+    `dispinfo center height preserved (${terBack.disp!.heights[40]} ~ ${disp.heights[40]})`
+  );
+  ok(terBack.uvShift?.[0] === 24 && terBack.uvShift?.[1] === -12, 'UV shift [24, -12] round-trips');
+  // The most common visible material becomes the brush's primary `material`; the others stay in `faceMats`.
+  const pboxMats = new Set([pboxBack.material, ...Object.values(pboxBack.faceMats ?? {})]);
+  ok(
+    pboxMats.has('BRICK/BRICKWALL003A') && pboxMats.has('WOOD/WOODFLOOR001A') && pboxMats.has('TOOLS/TOOLSNODRAW'),
+    'per-face materials round-trip through VMF'
+  );
+
+  // 4) Cordon compile sealing
+  const cordSc = scene([
+    brush('inside', [0, 32, 0], [64, 64, 64]),
+    brush('outside', [2000, 32, 0], [64, 64, 64])
+  ]);
+  cordSc.meta.cordon = { lo: [-256, -64, -256], hi: [256, 256, 256], active: true };
+  const cordRoot = parseVmf(exportVmf(cordSc, { grid: 16, sealCordon: true }));
+  const cordSolids = allSolids(cordRoot);
+  ok(cordSolids.length === 1 + 6, 'sealCordon excludes outside brush and adds 6 sealing skybox walls');
+
+  // 5) Valve .FGD parser with @BaseClass inheritance, flags, studio model, inputs/outputs
+  const fgdSample = `
+    // Valve FGD test
+    @BaseClass = Targetname [
+      targetname(target_source) : "Name"
+      input Kill(void) : "Removes entity"
+    ]
+    @PointClass base(Targetname) studio("models/combine_turret/floor_turret.mdl") = npc_custom_sentry : "Custom mod sentry" [
+      ammo(integer) : "Ammo" : 150
+      spawnflags(flags) = [
+        32 : "Autostart" : 1
+        64 : "Start Inactive" : 0
+      ]
+      input Toggle(void) : "Toggle sentry"
+      output OnEmpty(void) : "Fired when out of ammo"
+    ]
+    @SolidClass base(Targetname) = func_forcefield : "Energy barrier" [
+      team(integer) : "Team" : 2
+      input Disable(void) : "Turn off"
+    ]
+  `;
+  const fgdDefs = parseFgd(fgdSample);
+  ok(
+    Boolean(
+      fgdDefs.npc_custom_sentry &&
+        !fgdDefs.npc_custom_sentry.brush &&
+        fgdDefs.npc_custom_sentry.props.ammo === '150' &&
+        fgdDefs.npc_custom_sentry.props.model === 'models/combine_turret/floor_turret.mdl' &&
+        fgdDefs.npc_custom_sentry.inputs?.includes('Kill') &&
+        fgdDefs.npc_custom_sentry.outputs?.includes('OnEmpty') &&
+        fgdDefs.npc_custom_sentry.flags?.length === 2
+    ),
+    'parseFgd resolves @BaseClass inheritance, studio() model, keyvalues, flags, inputs & outputs'
+  );
+  ok(!!fgdDefs.func_forcefield && fgdDefs.func_forcefield.brush === true, 'parseFgd parses @SolidClass brush entity');
 }
 
 // ---------- 11. CO-OP RECONNECT REGRESSION TEST (Map must NEVER be deleted on reconnect!) ----------

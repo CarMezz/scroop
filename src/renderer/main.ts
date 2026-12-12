@@ -1,5 +1,7 @@
 import * as Y from 'yjs';
 import { checkScene, ConnectionRow, formatConnections, Issue, parseConnections } from '../shared/check';
+import { registerFgdEntities } from '../shared/fgdParser';
+import { DispPreset } from '../shared/geometry';
 import { getLang, setLang, tr } from '../shared/i18n';
 import { HollowMode } from '../shared/ops';
 import { PREFABS, StarterMapKind } from '../shared/prefabs';
@@ -77,6 +79,7 @@ const collab = new Collab(initialDoc, () => ({ ...vp.getView(), sel: vp.selected
 
 const SCENE_FILTER = [{ name: 'SrcCoop map', extensions: ['json'] }];
 const VMF_FILTER = [{ name: 'Valve Map', extensions: ['vmf'] }];
+const FGD_FILTER = [{ name: 'Forge Game Data', extensions: ['fgd'] }];
 
 let filePath: string | null = null;
 let nameHint = '';
@@ -524,9 +527,13 @@ async function compile(runOnly = false): Promise<void> {
       for (const i of checkScene(scene).filter((x) => x.level !== 'info'))
         log(`${i.level === 'error' ? 'error' : 'warning'}: [pre-check] ${i.text}\n`);
     }
+    const useCordon = !!scene.meta.cordon?.active;
+    if (!runOnly && useCordon) {
+      log('[cordon] Active Cordon bounds enabled — compiling auto-sealed sub-region.\n');
+    }
     const res = await api.compile({
       mapName: mapName(),
-      vmf: runOnly ? '' : exportVmf(scene, { grid: vp.snap }),
+      vmf: runOnly ? '' : exportVmf(scene, { grid: vp.snap, sealCordon: useCordon }),
       run: $<HTMLInputElement>('run-game').checked,
       runOnly
     });
@@ -561,6 +568,12 @@ const actions: Record<string, () => void> = {
   redo: () => vp.redo(),
   'tool-select': () => vp.setTool('select'),
   'tool-draw': () => vp.setTool('draw'),
+  'tool-clip': () => {
+    if (vp.tool === 'clip') vp.cycleClipMode();
+    else vp.setTool('clip');
+  },
+  'tool-face': () => vp.setTool(vp.tool === 'face' ? 'select' : 'face'),
+  'tool-sculpt': () => vp.setTool(vp.tool === 'sculpt' ? 'select' : 'sculpt'),
   'tool-measure': () => vp.setTool(vp.tool === 'measure' ? 'select' : 'measure'),
   brush: () => vp.addBrush(),
   dup: () => vp.duplicateSelected(),
@@ -572,17 +585,21 @@ const actions: Record<string, () => void> = {
     if (!n) {
       void uiAlert(
         getLang() === 'ru'
-          ? 'Выделите браш-резак, пересекающий стену (обычный box), и нажмите «Вырез».'
-          : 'Select a cutter box overlapping a world box brush, then click Carve.'
+          ? 'Выделите неповёрнутый box-браш, пересекающий стену, и нажмите «Вырез». Для косого разреза используйте «Срез» (X).'
+          : 'Select an axis-aligned cutter box overlapping a world box, then click Carve. For angled cuts use Clip (X).'
       );
     }
   },
   translate: () => vp.setMode('translate'),
+  rotate: () => vp.setMode('rotate'),
   scale: () => vp.setMode('scale'),
   wire: () => vp.setWire(!vp.wire),
   links: () => vp.setShowLinks(!vp.showLinks),
   player: () => vp.setShowPlayer(!vp.showPlayer),
   roofs: () => vp.setHideRoofs(!vp.hideRoofs),
+  cordon: () => {
+    vp.toggleCordon();
+  },
   frame: () => vp.frameSelected(),
   check: () => {
     issues = checkScene(vp.getScene());
@@ -691,16 +708,90 @@ function populatePrefabDropdown(): void {
   prefabAdd.textContent = '';
   prefabAdd.add(new Option(tr('tb.prefab'), ''));
   const ru = getLang() === 'ru';
-  for (const p of PREFABS) prefabAdd.add(new Option(ru ? p.labelRu : p.label, p.id));
+  const userPrefabs = vp.getUserPrefabs();
+  if (userPrefabs.length) {
+    const uGrp = document.createElement('optgroup');
+    uGrp.label = ru ? 'Мои префабы' : 'Saved Prefabs';
+    for (const up of userPrefabs) uGrp.appendChild(new Option(up.name, up.id));
+    prefabAdd.appendChild(uGrp);
+  }
+  const bGrp = document.createElement('optgroup');
+  bGrp.label = ru ? 'Стандартные' : 'Built-in';
+  for (const p of PREFABS) bGrp.appendChild(new Option(ru ? p.labelRu : p.label, p.id));
+  prefabAdd.appendChild(bGrp);
+  prefabAdd.add(new Option(ru ? '+ Сохранить выделение как префаб...' : '+ Save selection as prefab...', '__save__'));
 }
 populatePrefabDropdown();
+
+async function promptSavePrefab(): Promise<void> {
+  if (!vp.selected.size) {
+    await uiAlert(getLang() === 'ru' ? 'Сначала выделите браши или энтити.' : 'Select brushes or entities first.');
+    return;
+  }
+  const name = await uiPrompt(getLang() === 'ru' ? 'Название префаба:' : 'Prefab name:', 'My Prefab', tr('in.saveprefab'));
+  if (!name) return;
+  const saved = vp.saveSelectionAsPrefab(name);
+  if (saved) {
+    populatePrefabDropdown();
+    log(`Saved user prefab "${saved.name}" (${saved.brushes.length} solids, ${saved.entities.length} entities).\n`);
+  }
+}
+
 prefabAdd.addEventListener('change', () => {
-  if (prefabAdd.value) vp.insertPrefab(prefabAdd.value);
+  const val = prefabAdd.value;
   prefabAdd.value = '';
+  if (!val) return;
+  if (val === '__save__') {
+    void promptSavePrefab();
+    return;
+  }
+  vp.insertPrefab(val);
 });
 
-for (const c of POINT_CLASSES) $('dl-point').appendChild(new Option(c));
-for (const c of BRUSH_CLASSES) $('dl-brush').appendChild(new Option(c));
+function refreshEntityDatalists(): void {
+  const dlP = $('dl-point');
+  const dlB = $('dl-brush');
+  dlP.textContent = '';
+  dlB.textContent = '';
+  for (const c of POINT_CLASSES) dlP.appendChild(new Option(c));
+  for (const c of BRUSH_CLASSES) dlB.appendChild(new Option(c));
+  populateEntityDropdown();
+}
+refreshEntityDatalists();
+
+let loadedFgdNames: string[] = [];
+async function autoLoadGameFgds(): Promise<void> {
+  if (!api?.loadGameFgds) return;
+  try {
+    const res = await api.loadGameFgds();
+    if (!res.files.length) return;
+    let total = 0;
+    const names: string[] = [];
+    for (let i = 0; i < res.files.length; i++) {
+      total += registerFgdEntities(res.texts[i] ?? '');
+      names.push(res.files[i].split(/[\\/]/).pop() ?? res.files[i]);
+    }
+    loadedFgdNames = names;
+    refreshEntityDatalists();
+    const st = document.getElementById('fgd-status');
+    if (st) st.textContent = `FGD: ${names.join(', ')} (${POINT_CLASSES.length + BRUSH_CLASSES.length} entity classes)`;
+    if (total > 0) log(`Loaded FGD definitions (${names.join(', ')}): ${POINT_CLASSES.length + BRUSH_CLASSES.length} total classes.\n`);
+  } catch {
+    /* ignore optional FGD auto-scan errors */
+  }
+}
+
+async function importFgdFile(): Promise<void> {
+  const f = await readTextFile(FGD_FILTER, '.fgd');
+  if (!f) return;
+  const count = registerFgdEntities(f.text);
+  if (!loadedFgdNames.includes(`${f.name}.fgd`)) loadedFgdNames.push(`${f.name}.fgd`);
+  refreshEntityDatalists();
+  const st = document.getElementById('fgd-status');
+  if (st) st.textContent = `FGD: ${loadedFgdNames.join(', ')} (${POINT_CLASSES.length + BRUSH_CLASSES.length} entity classes)`;
+  log(`Imported ${f.name}.fgd: ${count} entity definitions processed.\n`);
+  refresh(true);
+}
 
 $('preset').addEventListener('change', async () => {
   if (!api) return;
@@ -771,6 +862,13 @@ function buildPaletteCommands(): PaletteCmd[] {
   const ru = getLang() === 'ru';
   const cmds: PaletteCmd[] = [
     { title: ru ? 'Мод / Игра (проект)' : 'Mod / Game Setup', cat: 'Project', run: () => void openStudio() },
+    { title: ru ? 'Загрузить .FGD файл энтити...' : 'Load .FGD Entity Definitions...', cat: 'Project', run: () => void importFgdFile() },
+    { title: ru ? 'Срез плоскостью (Clip Tool X)' : 'Clipping Tool (X)', cat: 'Tool', run: () => vp.setTool('clip') },
+    { title: ru ? 'Покраска отдельных граней (Shift+A)' : 'Face Texture Paint (Shift+A)', cat: 'Tool', run: () => vp.setTool('face') },
+    { title: ru ? 'Скульптинг рельефа (Displacement G)' : 'Terrain Displacement Sculpt (G)', cat: 'Tool', run: () => vp.setTool('sculpt') },
+    { title: ru ? 'Свободное 3D вращение (E)' : '3D Arbitrary Rotate Gizmo (E)', cat: 'Tool', run: () => vp.setMode('rotate') },
+    { title: ru ? 'Вкл/Выкл Кордон (Cordon)' : 'Toggle Cordon Compile Bounds', cat: 'Map', run: () => void vp.toggleCordon() },
+    { title: ru ? 'Сохранить выделение как префаб...' : 'Save Selection as Prefab...', cat: 'Prefab', run: () => void promptSavePrefab() },
     { title: ru ? 'Проверить карту (Check)' : 'Check Map', cat: 'Map', run: actions.check },
     { title: ru ? 'Обернуть в Skybox + Солнце' : 'Skybox Shell + light_environment', cat: 'Build', run: () => void vp.sealWithSkybox(256) },
     { title: ru ? 'Вырезать проём (Carve Ctrl+Shift+X)' : 'Carve Opening (Ctrl+Shift+X)', cat: 'CSG', run: actions.punch },
@@ -785,6 +883,9 @@ function buildPaletteCommands(): PaletteCmd[] {
     { title: ru ? 'Показать все скрытые (Shift+H)' : 'Show All Hidden (Shift+H)', cat: 'View', run: () => vp.showAll() },
     { title: ru ? 'Локальные снимки (История)' : 'Local History Snapshots', cat: 'File', run: actions.snapshots }
   ];
+  for (const up of vp.getUserPrefabs()) {
+    cmds.push({ title: up.name, cat: 'Saved Prefab', run: () => vp.insertPrefab(up.id) });
+  }
   for (const p of PREFABS) {
     cmds.push({ title: `${ru ? p.labelRu : p.label}`, cat: 'Prefab', run: () => vp.insertPrefab(p.id) });
   }
@@ -892,8 +993,13 @@ async function openSettings(): Promise<void> {
   $<HTMLInputElement>('s-vbsp').value = s.vbspArgs;
   $<HTMLInputElement>('s-vvis').value = s.vvisArgs;
   $<HTMLInputElement>('s-vrad').value = s.vradArgs;
+  $('fgd-status').textContent = loadedFgdNames.length
+    ? `FGD: ${loadedFgdNames.join(', ')} (${POINT_CLASSES.length + BRUSH_CLASSES.length} entity classes)`
+    : `${POINT_CLASSES.length + BRUSH_CLASSES.length} built-in entity classes loaded.`;
   openModal('settings-modal', 's-bin');
 }
+
+$('s-load-fgd').addEventListener('click', () => void importFgdFile());
 
 document.querySelectorAll<HTMLButtonElement>('button[data-pick]').forEach((b) =>
   b.addEventListener('click', async () => {
@@ -918,6 +1024,7 @@ $('s-save').addEventListener('click', async () => {
   await api.setSettings(s);
   gameReady = !!(s.binDir && s.gameDir);
   await syncProjectMaterials();
+  await autoLoadGameFgds();
   $('settings-modal').hidden = true;
   refresh();
 });
@@ -936,6 +1043,7 @@ async function applyGame(g: SteamGame): Promise<void> {
   await api.setSettings({ ...s, binDir: g.binDir, gameDir: g.gameDir, gameExe: g.gameExe });
   gameReady = true;
   await syncProjectMaterials();
+  await autoLoadGameFgds();
   refresh();
 }
 
@@ -1503,7 +1611,8 @@ function renderOutliner(): void {
   vp.brushes.forEach((b) => {
     const dims = swapYZ(b.size).join('x');
     const tn = b.ent?.props.targetname ? ` [${b.ent.props.targetname}]` : '';
-    add(b.id, b.ent ? 'bent' : 'brush', `${b.ent ? b.ent.classname + tn : 'world'} ${b.shape === 'box' ? '' : b.shape + ' '}${dims}`, b.group, b.locked);
+    const kindTag = b.disp ? 'disp ' : b.polys ? 'poly ' : b.shape === 'box' ? '' : b.shape + ' ';
+    add(b.id, b.ent ? 'bent' : 'brush', `${b.ent ? b.ent.classname + tn : 'world'} ${kindTag}${dims}`, b.group, b.locked);
   });
   vp.entities.forEach((e) =>
     add(e.id, 'ent', e.props.targetname ? `${e.classname} [${e.props.targetname}]` : e.classname, e.group, e.locked)
@@ -1873,7 +1982,13 @@ function renderMapPanel(box: HTMLElement): void {
   box.appendChild(h('div', 'panel-title', tr('in.map')));
   textRow(box, tr('in.title'), vp.mapTitle, '', 'Chapter 1', (v) => vp.setMapTitle(v));
   textRow(box, tr('in.skybox'), vp.skyname, 'dl-sky', DEFAULT_SKY, (v) => vp.setSky(v || DEFAULT_SKY));
-  box.appendChild(h('div', 'hint', `${vp.brushes.size} solids, ${vp.entities.size} point entities`));
+  box.appendChild(
+    h(
+      'div',
+      'hint',
+      `${vp.brushes.size} solids, ${vp.entities.size} point entities\n${POINT_CLASSES.length + BRUSH_CLASSES.length} entity defs${loadedFgdNames.length ? ` (${loadedFgdNames.join(', ')})` : ''}`
+    )
+  );
 
   const wrap = h('div', 'row-wrap');
   const checkBtn = h('button', '', tr('in.checkmap'));
@@ -1882,8 +1997,34 @@ function renderMapPanel(box: HTMLElement): void {
   skyBtn.addEventListener('click', () => vp.sealWithSkybox(256));
   const repBtn = h('button', '', tr('in.repmat'));
   repBtn.addEventListener('click', () => openReplaceMat());
-  wrap.append(checkBtn, skyBtn, repBtn);
+  const fgdBtn = h('button', '', tr('tb.fgd'));
+  fgdBtn.addEventListener('click', () => void importFgdFile());
+  wrap.append(checkBtn, skyBtn, repBtn, fgdBtn);
   box.appendChild(wrap);
+
+  box.appendChild(h('div', 'sub', tr('in.cordon')));
+  const cord = vp.cordon;
+  const cordRow = h('div', 'row-wrap');
+  const cordToggle = h('button', `small${cord?.active ? ' on' : ''}`, cord?.active ? 'Active' : 'Off');
+  cordToggle.addEventListener('click', () => {
+    vp.toggleCordon();
+    refresh(true);
+  });
+  const cordFit = h('button', 'small', 'Fit Map');
+  cordFit.addEventListener('click', () => {
+    vp.setCordonFromSelection(64);
+    refresh(true);
+  });
+  cordRow.append(cordToggle, cordFit);
+  if (cord) {
+    const cordClr = h('button', 'small', 'Clear');
+    cordClr.addEventListener('click', () => {
+      vp.clearCordon();
+      refresh(true);
+    });
+    cordRow.appendChild(cordClr);
+  }
+  box.appendChild(cordRow);
 
   if (issues.length) {
     box.appendChild(h('div', 'sub', tr('in.problems')));
@@ -1957,7 +2098,15 @@ function renderInspector(): void {
   fyB.addEventListener('click', () => vp.flipSelected('y'));
   const fzB = h('button', 'small', 'Mirror Z');
   fzB.addEventListener('click', () => vp.flipSelected('z'));
-  tfBar.append(simB, snapB, fxB, fyB, fzB);
+  const pfB = h('button', 'small', tr('in.saveprefab'));
+  pfB.addEventListener('click', () => void promptSavePrefab());
+  const cdB = h('button', 'small', tr('tb.cordon'));
+  cdB.title = 'Set Cordon compile bounds around selection';
+  cdB.addEventListener('click', () => {
+    vp.setCordonFromSelection(64);
+    refresh(true);
+  });
+  tfBar.append(simB, snapB, fxB, fyB, fzB, pfB, cdB);
   box.appendChild(tfBar);
 
   const curLayer = brs[0]?.layer ?? ents[0]?.layer ?? '';
@@ -2053,13 +2202,89 @@ function renderInspector(): void {
 
     uvRow.append(h('label', '', 'UV / Deg / LM'), scIn, rotIn, lmIn);
     detUv.appendChild(uvRow);
+
+    const shRow = h('div', 'row3');
+    shRow.style.padding = '2px 0 4px';
+    const shU = h('input');
+    shU.type = 'number';
+    shU.step = '8';
+    shU.title = 'U shift';
+    shU.value = String(b0.uvShift?.[0] ?? 0);
+    const shV = h('input');
+    shV.type = 'number';
+    shV.step = '8';
+    shV.title = 'V shift';
+    shV.value = String(b0.uvShift?.[1] ?? 0);
+    const applyShift = (): void => {
+      const uVal = Number(shU.value) || 0;
+      const vVal = Number(shV.value) || 0;
+      vp.updateSelectedBrushes({ uvShift: uVal || vVal ? [uVal, vVal] : undefined });
+    };
+    shU.addEventListener('change', applyShift);
+    shV.addEventListener('change', applyShift);
+    shRow.append(h('label', '', tr('in.uvshift')), shU, shV);
+    detUv.appendChild(shRow);
     box.appendChild(detUv);
+
+    // Per-face texture tools
+    const faceBar = h('div', 'row-wrap');
+    const paintFaceBtn = h('button', `small${vp.tool === 'face' ? ' on' : ''}`, 'Face Paint (Shift+A)');
+    paintFaceBtn.addEventListener('click', () => {
+      vp.setTool(vp.tool === 'face' ? 'select' : 'face');
+      refresh(true);
+    });
+    faceBar.appendChild(paintFaceBtn);
+    if (vp.lastEditedFace && brs.some((b) => b.id === vp.lastEditedFace!.brushId)) {
+      const lf = vp.lastEditedFace;
+      const ndBtn = h('button', 'small', `Nodraw Other (keep #${lf.faceIdx})`);
+      ndBtn.title = 'Keep edited face texture and set all other sides of that brush to TOOLS/TOOLSNODRAW';
+      ndBtn.addEventListener('click', () => {
+        vp.nodrawOtherFaces(lf.brushId, lf.faceIdx);
+        refresh(true);
+      });
+      faceBar.appendChild(ndBtn);
+    }
+    if (brs.some((b) => b.faceMats && Object.keys(b.faceMats).length > 0)) {
+      const clrFaceBtn = h('button', 'small', 'Reset Faces');
+      clrFaceBtn.addEventListener('click', () => {
+        vp.clearFaceMaterials();
+        refresh(true);
+      });
+      faceBar.appendChild(clrFaceBtn);
+    }
+    box.appendChild(faceBar);
   }
 
   if (n === 1 && brs[0]) {
     const b = brs[0];
     numRow(box, tr('in.origin'), srcPos(b.pos), (v) => vp.updateBrush(b.id, { pos: fromSrcPos(v) }));
     numRow(box, tr('in.size'), swapYZ(b.size), (v) => vp.updateBrush(b.id, { size: swapYZ(v.map((x) => Math.max(1, x)) as V3) }));
+    numRow(box, tr('in.rot3d'), b.rot ?? [0, 0, 0], (v) => {
+      const nonZero = Math.abs(v[0]) > 1e-3 || Math.abs(v[1]) > 1e-3 || Math.abs(v[2]) > 1e-3;
+      vp.updateBrush(b.id, { rot: nonZero ? v : undefined, ...(nonZero ? { disp: undefined } : {}) });
+    });
+    if (b.rot || b.polys) {
+      const polyRow = h('div', 'row-wrap');
+      if (b.rot) {
+        const rstRot = h('button', 'small', 'Reset 0°');
+        rstRot.addEventListener('click', () => {
+          vp.resetRotationSelected();
+          refresh(true);
+        });
+        polyRow.appendChild(rstRot);
+      }
+      if (b.polys) {
+        polyRow.appendChild(h('span', 'tag', `convex: ${b.polys.length} faces`));
+        const rstBox = h('button', 'small', 'Reset to Box');
+        rstBox.addEventListener('click', () => {
+          const { polys: _p, faceMats: _fm, ...rest } = b;
+          vp.doc.transact(() => vp.brushes.set(b.id, { ...rest, shape: 'box' }));
+          refresh(true);
+        });
+        polyRow.appendChild(rstBox);
+      }
+      box.appendChild(polyRow);
+    }
     if (b.ent) {
       const ent = b.ent;
       const def = defOf(ent.classname, true);
@@ -2111,8 +2336,69 @@ function renderInspector(): void {
     spY.addEventListener('click', () => vp.splitSelected('y'));
     const spZ = h('button', 'small', 'Split Z');
     spZ.addEventListener('click', () => vp.splitSelected('z'));
-    csgRow.append(punchBtn, spX, spY, spZ);
+    const clipBtn = h('button', `small${vp.tool === 'clip' ? ' on' : ''}`, 'Clip Plane (X)');
+    clipBtn.addEventListener('click', () => {
+      vp.setTool(vp.tool === 'clip' ? 'select' : 'clip');
+      refresh(true);
+    });
+    csgRow.append(punchBtn, clipBtn, spX, spY, spZ);
     box.appendChild(csgRow);
+
+    if (brs.some((b) => (b.shape === 'box' && !b.polys && !b.ent) || b.disp)) {
+      box.appendChild(h('div', 'sub', tr('in.disp')));
+      const dispRow = h('div', 'row-wrap');
+      const presets: [string, DispPreset][] = [
+        ['Flat', 'flat'],
+        ['Hills', 'hills'],
+        ['Crater', 'crater'],
+        ['Ridge', 'ridge']
+      ];
+      for (const [lbl, pr] of presets) {
+        const pb = h('button', 'small', lbl);
+        pb.addEventListener('click', () => {
+          vp.applyDisplacementToSelected(3, pr, 48);
+          refresh(true);
+        });
+        dispRow.appendChild(pb);
+      }
+      const scBtn = h('button', `small${vp.tool === 'sculpt' ? ' on' : ''}`, 'Sculpt (G)');
+      scBtn.addEventListener('click', () => {
+        vp.setTool(vp.tool === 'sculpt' ? 'select' : 'sculpt');
+        refresh(true);
+      });
+      dispRow.appendChild(scBtn);
+      if (brs.some((b) => b.disp)) {
+        const rmDisp = h('button', 'small danger', 'Remove Disp');
+        rmDisp.addEventListener('click', () => {
+          vp.removeDisplacementFromSelected();
+          refresh(true);
+        });
+        dispRow.appendChild(rmDisp);
+      }
+      box.appendChild(dispRow);
+
+      if (vp.tool === 'sculpt' || brs.some((b) => b.disp)) {
+        const brRow = h('div', 'row3');
+        const radIn = h('input');
+        radIn.type = 'number';
+        radIn.min = '16';
+        radIn.max = '1024';
+        radIn.step = '16';
+        radIn.title = 'Sculpt brush radius (units)';
+        radIn.value = String(vp.sculptRadius);
+        radIn.addEventListener('change', () => (vp.sculptRadius = Math.max(16, Number(radIn.value) || 128)));
+        const strIn = h('input');
+        strIn.type = 'number';
+        strIn.min = '2';
+        strIn.max = '128';
+        strIn.step = '2';
+        strIn.title = 'Sculpt strength';
+        strIn.value = String(vp.sculptStrength);
+        strIn.addEventListener('change', () => (vp.sculptStrength = Math.max(2, Number(strIn.value) || 16)));
+        brRow.append(h('label', '', 'Rad / Amp'), radIn, strIn);
+        box.appendChild(brRow);
+      }
+    }
 
     if (brs.some((b) => b.shape === 'box' && !b.ent)) {
       const hr = h('div', 'row1');
@@ -2238,18 +2524,40 @@ function sync(): void {
   };
   on('tool-select', vp.tool === 'select');
   on('tool-draw', vp.tool === 'draw');
+  on('tool-clip', vp.tool === 'clip');
+  on('tool-face', vp.tool === 'face');
+  on('tool-sculpt', vp.tool === 'sculpt');
   on('tool-measure', vp.tool === 'measure');
-  on('translate', vp.mode === 'translate');
-  on('scale', vp.mode === 'scale');
+  on('translate', vp.tool === 'select' && vp.mode === 'translate');
+  on('rotate', vp.tool === 'select' && vp.mode === 'rotate');
+  on('scale', vp.tool === 'select' && vp.mode === 'scale');
   on('wire', vp.wire);
   on('links', vp.showLinks);
   on('player', vp.showPlayer);
   on('roofs', vp.hideRoofs);
+  on('cordon', !!vp.cordon?.active);
+  const clipBtnEl = document.getElementById('btn-clip');
+  if (clipBtnEl) {
+    const base = tr('tb.clip');
+    clipBtnEl.textContent =
+      vp.tool === 'clip'
+        ? `${base}:${vp.clipMode === 'both' ? 'AB' : vp.clipMode === 'back' ? 'A' : 'B'}`
+        : base;
+  }
   $<HTMLSelectElement>('view-sel').value = vp.view;
   $<HTMLSelectElement>('snap').value = String(vp.snap);
   renderOutliner();
 
-  const key = [...vp.selected].sort().join(',') + '|' + (vp.selected.size ? '' : String(issues.length) + vp.hasLeak);
+  const key =
+    [...vp.selected].sort().join(',') +
+    '|' +
+    vp.tool +
+    '|' +
+    (vp.lastEditedFace ? `${vp.lastEditedFace.brushId}:${vp.lastEditedFace.faceIdx}` : '') +
+    '|' +
+    (vp.cordon?.active ? '1' : '0') +
+    '|' +
+    (vp.selected.size ? '' : String(issues.length) + vp.hasLeak);
   const inInspector =
     document.activeElement instanceof HTMLElement &&
     $('inspector').contains(document.activeElement) &&
@@ -2265,9 +2573,25 @@ function sync(): void {
   $('tip').textContent = tip;
 
   const bad = issues.filter((i) => i.level === 'error').length;
+  const toolLabel =
+    vp.tool === 'draw'
+      ? 'block'
+      : vp.tool === 'clip'
+        ? `clip:${vp.clipMode}`
+        : vp.tool === 'face'
+          ? 'face-paint'
+          : vp.tool === 'sculpt'
+            ? 'terrain'
+            : vp.tool === 'measure'
+              ? 'measure'
+              : vp.mode === 'scale'
+                ? 'resize'
+                : vp.mode === 'rotate'
+                  ? 'rotate3d'
+                  : 'move';
   const bits = [
     `grid:${vp.snap}`,
-    vp.tool === 'draw' ? 'block' : vp.tool === 'measure' ? 'measure' : vp.mode === 'scale' ? 'resize' : 'move',
+    toolLabel,
     `view:${vp.view === 'persp' ? '3d' : vp.view}`,
     vp.view === 'persp' || vp.view === 'quad' ? `spd:${Math.round(vp.speed)}` : '',
     vp.ignoreGroups ? 'ungrouped-pick' : '',
@@ -2277,6 +2601,9 @@ function sync(): void {
   ].filter(Boolean);
   const st = $('status');
   st.textContent = bits.join('   ');
+  if (vp.cordon?.active) {
+    st.appendChild(h('span', 'good', '   [CORDON]'));
+  }
   if (vp.hasLeak) {
     st.appendChild(h('span', 'bad', '   [LEAK]'));
   } else if (bad) {
@@ -2297,6 +2624,7 @@ async function init(): Promise<void> {
     gameReady = !!(s.binDir && s.gameDir);
     $<HTMLSelectElement>('preset').value = s.preset;
     await syncProjectMaterials();
+    await autoLoadGameFgds();
     const saved = await api.autosaveRead();
     if (saved) {
       try {

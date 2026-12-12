@@ -1,12 +1,13 @@
 import * as THREE from 'three';
 import { parseConnections } from '../shared/check';
-import { solidFor } from '../shared/geometry';
+import { dispSide, sampleDisplacement, Solid, solidFor, solidForBrush } from '../shared/geometry';
 import {
   Brush,
   CLIP_MAT,
   effectiveMaterial,
   Entity,
   LADDER_MAT,
+  NODRAW_MAT,
   NON_SEALING,
   SceneData,
   Shape,
@@ -30,15 +31,13 @@ interface SimBrush {
   isLadder: boolean;
   enabled: boolean;
   killed: boolean;
-  // Door / movelinear runtime state
   locked: boolean;
   moveOffset: V3;
-  moveProgress: number; // 0 = closed, 1 = open
+  moveProgress: number;
   moveDir: -1 | 0 | 1;
   moveSpeed: number;
   waitTime: number;
   waitTimer: number;
-  // Trigger / breakable runtime state
   inside: boolean;
   cooldown: number;
   health: number;
@@ -56,7 +55,7 @@ interface SimEntity {
   light?: THREE.Light;
   enabled: boolean;
   killed: boolean;
-  value: number; // math_counter / logic_branch
+  value: number;
   minVal: number;
   maxVal: number;
   timerAcc: number;
@@ -108,7 +107,7 @@ const INVISIBLE_PLAY_MATS = new Set<string>([
   'TOOLS/TOOLSINVISIBLE',
   'TOOLS/TOOLSSKIP',
   'TOOLS/TOOLSHINT',
-  'TOOLS/TOOLSNODRAW',
+  NODRAW_MAT,
   SKY_MAT
 ]);
 
@@ -123,7 +122,6 @@ function parseRgb(str: string | undefined, fallback = [255, 255, 255, 250]): [nu
   ];
 }
 
-/** Source pitch/yaw angles ("pitch yaw roll") -> Three.js unit direction vector. */
 function sourceAnglesToThreeDir(str: string | undefined): V3 {
   const a = (str ?? '0 0 0').trim().split(/\s+/).map(Number);
   const p = ((Number.isFinite(a[0]) ? a[0] : 0) * Math.PI) / 180;
@@ -131,14 +129,54 @@ function sourceAnglesToThreeDir(str: string | undefined): V3 {
   return [Math.cos(p) * Math.cos(y), -Math.sin(p), -Math.cos(p) * Math.sin(y)];
 }
 
-function buildShapeGeo(shape: Shape): THREE.BufferGeometry {
-  if (shape === 'box') return new THREE.BoxGeometry(1, 1, 1);
-  const s = solidFor(shape);
+function buildSolidGeo(s: Solid): THREE.BufferGeometry {
   const pos: number[] = [];
-  for (const f of s.faces)
-    for (let i = 1; i < f.length - 1; i++) for (const k of [0, i, i + 1]) pos.push(...s.verts[f[k]]);
+  const geo = new THREE.BufferGeometry();
+  let cursor = 0;
+  s.faces.forEach((f, fi) => {
+    const start = cursor;
+    for (let i = 1; i < f.length - 1; i++) {
+      for (const k of [0, i, i + 1]) {
+        pos.push(...s.verts[f[k]]);
+        cursor++;
+      }
+    }
+    geo.addGroup(start, cursor - start, fi);
+  });
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildDispPlayGeo(b: Brush): THREE.BufferGeometry {
+  const disp = b.disp!;
+  const n = dispSide(disp.power);
+  const sy = Math.max(1, b.size[1]);
+  const pos: number[] = [];
+  const uvs: number[] = [];
+  const pt = (r: number, c: number): V3 => {
+    const u = c / (n - 1);
+    const v = r / (n - 1);
+    const h = disp.heights[r * n + c] ?? 0;
+    return [-0.5 + u, 0.5 + h / sy, 0.5 - v];
+  };
+  for (let r = 0; r < n - 1; r++) {
+    for (let c = 0; c < n - 1; c++) {
+      const p00 = pt(r, c);
+      const p10 = pt(r, c + 1);
+      const p11 = pt(r + 1, c + 1);
+      const p01 = pt(r + 1, c);
+      pos.push(...p00, ...p10, ...p11, ...p00, ...p11, ...p01);
+      const u0 = (c / (n - 1)) * (b.size[0] / 128);
+      const u1 = ((c + 1) / (n - 1)) * (b.size[0] / 128);
+      const v0 = (r / (n - 1)) * (b.size[2] / 128);
+      const v1 = ((r + 1) / (n - 1)) * (b.size[2] / 128);
+      uvs.push(u0, v0, u1, v0, u1, v1, u0, v0, u1, v1, u0, v1);
+    }
+  }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.computeVertexNormals();
   return geo;
 }
@@ -187,11 +225,6 @@ export interface PlaytestDom {
   exitBtn: HTMLElement;
 }
 
-/**
- * Self-contained First-Person Source-Physics Micro-Game for instant map testing without Steam or vbsp.
- * Supports Source 32x32x72 player hull, 18u auto-step, ramps, crouch, ladders, flashlight, noclip,
- * hitscan weapon vs func_breakable & NPCs, pickups, real lights/fog, and full Source I/O routing.
- */
 export class PlaytestSession {
   onExit: () => void = () => {};
   onChangeLevel: (nextMap: string) => void = () => {};
@@ -213,7 +246,6 @@ export class PlaytestSession {
   private mats: THREE.Material[] = [];
   private textures: THREE.Texture[] = [];
 
-  // Player state (feet position in Three Y-up space, Source scale)
   private spawnPos: V3 = [0, 8, 0];
   private spawnYaw = 0;
   private pos = new THREE.Vector3(0, 8, 0);
@@ -275,7 +307,6 @@ export class PlaytestSession {
     this.bannerTimer = 0;
     this.hurtFlash = 0;
 
-    // Check lighting
     const hasLights = data.entities.some((e) => e.classname.startsWith('light'));
     this.fullbright = !hasLights;
     if (this.fullbright) {
@@ -284,23 +315,22 @@ export class PlaytestSession {
       dir.position.set(1, 2, 1);
       this.scene.add(dir);
     } else {
-      // Soft bounce ambient so unlit corners stay legible without radiosity bake
       this.scene.add(new THREE.HemisphereLight(0x8899aa, 0x33353a, 0.35));
     }
 
-    // Flashlight attached to camera
     this.flashlight.visible = false;
     this.scene.add(this.flashlight);
     this.scene.add(this.flashTarget);
     this.flashlight.target = this.flashTarget;
 
-    // Build brushes
     const matCache = new Map<string, THREE.Material>();
+    const invisibleMat = new THREE.MeshBasicMaterial({ visible: false });
+    this.mats.push(invisibleMat);
     const geoCache = new Map<Shape, THREE.BufferGeometry>();
     const getGeo = (sh: Shape): THREE.BufferGeometry => {
       let g = geoCache.get(sh);
       if (!g) {
-        g = buildShapeGeo(sh);
+        g = buildSolidGeo(solidFor(sh));
         geoCache.set(sh, g);
         this.geos.push(g);
       }
@@ -308,6 +338,7 @@ export class PlaytestSession {
     };
     const getMat = (name: string): THREE.Material => {
       const key = name.toUpperCase();
+      if (INVISIBLE_PLAY_MATS.has(key)) return invisibleMat;
       let m = matCache.get(key);
       if (m) return m;
       const customHex = customMatColors?.get(key);
@@ -342,12 +373,44 @@ export class PlaytestSession {
       const cls = b.ent?.classname ?? '';
       const isTrigger = cls.startsWith('trigger_');
       const isLadder = cls === 'func_ladder';
-      const isHiddenTool = INVISIBLE_PLAY_MATS.has(matName);
-      const solid = !isTrigger && !isLadder && cls !== 'func_illusionary' && !NON_SEALING.has(matName)
-        ? true
-        : matName === CLIP_MAT || matName === 'TOOLS/TOOLSCLIP' || matName === 'GLASS/GLASSWINDOW001A';
+      const hasVisibleFaceMat = !!b.faceMats && Object.values(b.faceMats).some((fm) => !INVISIBLE_PLAY_MATS.has(fm.toUpperCase()));
+      const isHiddenTool = INVISIBLE_PLAY_MATS.has(matName) && !hasVisibleFaceMat && !b.disp;
+      const solid =
+        !isTrigger && !isLadder && cls !== 'func_illusionary' && (!NON_SEALING.has(matName) || hasVisibleFaceMat)
+          ? true
+          : matName === CLIP_MAT || matName === 'TOOLS/TOOLSCLIP' || matName === 'GLASS/GLASSWINDOW001A';
 
-      const mesh = new THREE.Mesh(getGeo(b.shape), getMat(matName));
+      let geo: THREE.BufferGeometry;
+      let meshMat: THREE.Material | THREE.Material[];
+      if (b.disp && b.shape === 'box' && !b.polys) {
+        geo = buildDispPlayGeo(b);
+        this.geos.push(geo);
+        const topMat = (b.faceMats?.[3] ?? effectiveMaterial(b)).toUpperCase();
+        meshMat = getMat(INVISIBLE_PLAY_MATS.has(topMat) ? 'NATURE/GRASSFLOOR002A' : topMat);
+      } else if (b.polys && b.polys.length >= 4) {
+        const s = solidForBrush(b);
+        geo = buildSolidGeo(s);
+        this.geos.push(geo);
+        meshMat = b.faceMats
+          ? s.faces.map((_, fi) => getMat(b.faceMats?.[fi] ?? matName))
+          : getMat(matName);
+      } else {
+        const s = solidFor(b.shape);
+        geo = getGeo(b.shape);
+        meshMat = b.faceMats
+          ? s.faces.map((_, fi) => getMat(b.faceMats?.[fi] ?? matName))
+          : getMat(matName);
+      }
+
+      const mesh = new THREE.Mesh(geo, meshMat);
+      mesh.rotation.order = 'YXZ';
+      if (b.rot) {
+        mesh.rotation.set(
+          THREE.MathUtils.degToRad(b.rot[0]),
+          THREE.MathUtils.degToRad(b.rot[1]),
+          THREE.MathUtils.degToRad(b.rot[2])
+        );
+      }
       mesh.position.set(...b.pos);
       mesh.scale.set(...b.size);
       mesh.visible = !isHiddenTool;
@@ -400,7 +463,6 @@ export class PlaytestSession {
       this.brushes.push(sb);
     }
 
-    // Build entities, lights, fog, pickups, NPCs, spawn
     let foundSpawn = false;
     for (const e of data.entities) {
       const cls = e.classname;
@@ -428,7 +490,6 @@ export class PlaytestSession {
         this.spawnPos = [e.pos[0], e.pos[1] + 2, e.pos[2]];
         const ang = (e.props.angles ?? '0 0 0').trim().split(/\s+/).map(Number);
         const yawDeg = Number.isFinite(ang[1]) ? ang[1] : 0;
-        // Source yaw 0 = +X, 90 = +Y (-Z in Three). Three camera yaw 0 looks down -Z, +pi/2 looks -X.
         this.spawnYaw = ((yawDeg - 90) * Math.PI) / 180;
       }
 
@@ -509,7 +570,6 @@ export class PlaytestSession {
     this.respawn();
     if (data.meta?.title) this.showBanner(data.meta.title, 2.5);
 
-    // Fire logic_auto OnMapSpawn
     for (const se of this.entities) {
       if (se.classname === 'logic_auto') this.fireOutput(se.outputs, 'OnMapSpawn');
     }
@@ -619,7 +679,7 @@ export class PlaytestSession {
         this.respawn();
         this.showBanner('RESPAWNED', 1);
       } else if (e.code === 'Space' && this.grounded && !this.noclip) {
-        this.vel.y = 242; // Source jump velocity (~49u standing, ~56u crouch-jump)
+        this.vel.y = 242;
         this.grounded = false;
       }
     }) as EventListener);
@@ -760,8 +820,6 @@ export class PlaytestSession {
     this.fireOutput(maker.outputs, 'OnSpawnNPC');
   }
 
-  // ---------- Interaction (+USE & Hitscan Weapon) ----------
-
   private findLookTarget(maxDist: number): { brush?: SimBrush; ent?: SimEntity; point?: THREE.Vector3 } {
     this.ray.setFromCamera(new THREE.Vector2(0, 0), this.cam);
     this.ray.far = maxDist;
@@ -828,7 +886,7 @@ export class PlaytestSession {
     }
   }
 
-  // ---------- Source Player Physics (32x32x72 Hull + 18u Step + Ramps + Ladders) ----------
+  // ---------- Source Player Physics (32x32x72 Hull + 18u Step + Ramps + Displacements + Ladders) ----------
 
   private playerHeight(): number {
     return this.crouched ? 48 : 72;
@@ -836,6 +894,24 @@ export class PlaytestSession {
 
   private eyeHeight(): number {
     return this.crouched ? 36 : 64;
+  }
+
+  private brushSurfaceY(px: number, pz: number, b: SimBrush): number {
+    const bx0 = b.curPos[0] - b.size[0] / 2;
+    const bx1 = b.curPos[0] + b.size[0] / 2;
+    const by0 = b.curPos[1] - b.size[1] / 2;
+    const by1 = b.curPos[1] + b.size[1] / 2;
+    const bz0 = b.curPos[2] - b.size[2] / 2;
+    const bz1 = b.curPos[2] + b.size[2] / 2;
+    if (b.data.disp && b.shape === 'box' && !b.data.polys) {
+      const u = (px - bx0) / Math.max(1, bx1 - bx0);
+      const v = (bz1 - pz) / Math.max(1, bz1 - bz0);
+      return by1 + sampleDisplacement(b.data.disp, u, v);
+    }
+    if (b.shape.startsWith('wedge') && !b.shape.startsWith('wedge_top')) {
+      return this.wedgeSurfaceY(px, pz, bx0, bx1, by0, by1, bz0, bz1, b.shape);
+    }
+    return by1;
   }
 
   private overlapsBrush(px: number, py: number, pz: number, h: number, b: SimBrush): boolean {
@@ -846,8 +922,12 @@ export class PlaytestSession {
     const by1 = b.curPos[1] + b.size[1] / 2;
     const bz0 = b.curPos[2] - b.size[2] / 2;
     const bz1 = b.curPos[2] + b.size[2] / 2;
-    if (px + r <= bx0 || px - r >= bx1 || py + h <= by0 || py >= by1 || pz + r <= bz0 || pz - r >= bz1) return false;
-    // Exact slope check for floor wedges so players walk smoothly up ramps!
+    if (px + r <= bx0 || px - r >= bx1 || pz + r <= bz0 || pz - r >= bz1) return false;
+    if (b.data.disp && b.shape === 'box' && !b.data.polys) {
+      const surfY = this.brushSurfaceY(px, pz, b);
+      return py + h > by0 && py < surfY - 0.1;
+    }
+    if (py + h <= by0 || py >= by1) return false;
     if (b.shape.startsWith('wedge') && !b.shape.startsWith('wedge_top')) {
       const rampY = this.wedgeSurfaceY(px, pz, bx0, bx1, by0, by1, bz0, bz1, b.shape);
       return py < rampY - 0.1;
@@ -867,10 +947,10 @@ export class PlaytestSession {
     shape: Shape
   ): number {
     let t = 0;
-    if (shape === 'wedge0') t = (px + 16 - bx0) / Math.max(1, bx1 - bx0); // rises +X
-    else if (shape === 'wedge2') t = (bx1 - (px - 16)) / Math.max(1, bx1 - bx0); // rises -X
-    else if (shape === 'wedge1') t = (bz1 - (pz - 16)) / Math.max(1, bz1 - bz0); // rises -Z (Source +Y)
-    else t = (pz + 16 - bz0) / Math.max(1, bz1 - bz0); // wedge3: rises +Z (Source -Y)
+    if (shape === 'wedge0') t = (px + 16 - bx0) / Math.max(1, bx1 - bx0);
+    else if (shape === 'wedge2') t = (bx1 - (px - 16)) / Math.max(1, bx1 - bx0);
+    else if (shape === 'wedge1') t = (bz1 - (pz - 16)) / Math.max(1, bz1 - bz0);
+    else t = (pz + 16 - bz0) / Math.max(1, bz1 - bz0);
     t = Math.max(0, Math.min(1, t));
     return by0 + t * (by1 - by0);
   }
@@ -887,7 +967,6 @@ export class PlaytestSession {
     this.simTime += dt;
     this.processIO();
 
-    // Update doors & elevators (carry player if standing on top!)
     const h = this.playerHeight();
     for (const b of this.brushes) {
       if (b.killed) continue;
@@ -903,7 +982,6 @@ export class PlaytestSession {
             b.basePos[2] + b.moveOffset[2] * b.moveProgress
           ];
           b.mesh.position.set(...b.curPos);
-          // Carry player riding on elevator/door top
           const dy = b.curPos[1] - prev[1];
           const topPrev = prev[1] + b.size[1] / 2;
           if (
@@ -931,12 +1009,10 @@ export class PlaytestSession {
       }
     }
 
-    // Crouch toggle
     const wantCrouch = this.keys.has('ControlLeft') || this.keys.has('KeyC');
     if (wantCrouch) this.crouched = true;
     else if (this.crouched && !this.collidesAt(this.pos.x, this.pos.y, this.pos.z, 72)) this.crouched = false;
 
-    // Input direction
     const fwd = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
     const wish = new THREE.Vector3();
@@ -957,7 +1033,6 @@ export class PlaytestSession {
       if (this.keys.has('ControlLeft')) fly.y -= 1;
       if (fly.lengthSq() > 0) this.pos.addScaledVector(fly.normalize(), (this.keys.has('ShiftLeft') ? 750 : 380) * dt);
     } else {
-      // Check ladder
       const onLadder = this.brushes.some((b) => !b.killed && b.isLadder && this.overlapsBrush(this.pos.x, this.pos.y, this.pos.z, h, b));
       const maxSpeed = this.crouched ? 72 : this.keys.has('ShiftLeft') ? 320 : 190;
 
@@ -973,7 +1048,6 @@ export class PlaytestSession {
         this.vel.y -= 600 * this.gravityScale * dt;
       }
 
-      // Horizontal move X + Z with 18u auto-step (stairs & ramps!)
       const moveAxis = (axis: 'x' | 'z', delta: number): void => {
         if (!delta) return;
         const nx = axis === 'x' ? this.pos.x + delta : this.pos.x;
@@ -983,7 +1057,6 @@ export class PlaytestSession {
           this.pos.z = nz;
           return;
         }
-        // Try stepping up up to 18 units (Source sv_stepsize 18!)
         for (let step = 4; step <= 18; step += 2) {
           if (!this.collidesAt(nx, this.pos.y + step, nz, h)) {
             this.pos.x = nx;
@@ -997,30 +1070,13 @@ export class PlaytestSession {
       moveAxis('x', this.vel.x * dt);
       moveAxis('z', this.vel.z * dt);
 
-      // Vertical move Y
       const ny = this.pos.y + this.vel.y * dt;
       const hitY = this.collidesAt(this.pos.x, ny, this.pos.z, h);
       if (!hitY) {
         this.pos.y = ny;
         this.grounded = false;
       } else if (this.vel.y <= 0) {
-        // Snap feet cleanly onto top face (or ramp slope)
-        const by0 = hitY.curPos[1] - hitY.size[1] / 2;
-        const by1 = hitY.curPos[1] + hitY.size[1] / 2;
-        const surfY =
-          hitY.shape.startsWith('wedge') && !hitY.shape.startsWith('wedge_top')
-            ? this.wedgeSurfaceY(
-                this.pos.x,
-                this.pos.z,
-                hitY.curPos[0] - hitY.size[0] / 2,
-                hitY.curPos[0] + hitY.size[0] / 2,
-                by0,
-                by1,
-                hitY.curPos[2] - hitY.size[2] / 2,
-                hitY.curPos[2] + hitY.size[2] / 2,
-                hitY.shape
-              )
-            : by1;
+        const surfY = this.brushSurfaceY(this.pos.x, this.pos.z, hitY);
         this.pos.y = surfY + 0.05;
         this.vel.y = 0;
         this.grounded = true;
@@ -1028,11 +1084,9 @@ export class PlaytestSession {
         this.vel.y = 0;
       }
 
-      // Fell into void -> respawn
       if (this.pos.y < -4096) this.respawn();
     }
 
-    // Evaluate triggers, pickups, NPCs, logic_timer
     this.gravityScale = 1;
     for (const b of this.brushes) {
       if (b.killed || !b.isTrigger || !b.enabled) continue;
@@ -1082,7 +1136,6 @@ export class PlaytestSession {
       }
     }
 
-    // Pickups & simple NPC chase/timer logic
     for (const se of this.entities) {
       if (se.killed || !se.enabled) continue;
       if (se.classname === 'logic_timer') {
@@ -1123,7 +1176,6 @@ export class PlaytestSession {
       }
     }
 
-    // Update camera & flashlight
     this.cam.position.set(this.pos.x, this.pos.y + this.eyeHeight(), this.pos.z);
     this.cam.rotation.set(this.pitch, this.yaw, 0);
     if (this.flashOn) {
@@ -1132,14 +1184,12 @@ export class PlaytestSession {
       this.flashTarget.position.copy(this.cam.position).addScaledVector(look, 200);
     }
 
-    // Interaction prompt
     const lookHit = this.findLookTarget(108);
     if (lookHit.brush?.classname === 'func_button') this.dom.hudPrompt.textContent = '[E] Press button';
     else if (lookHit.brush?.classname.startsWith('func_door'))
       this.dom.hudPrompt.textContent = lookHit.brush.locked ? 'Locked' : '[E] Use door';
     else this.dom.hudPrompt.textContent = '';
 
-    // HUD timers
     if (this.bannerTimer > 0) {
       this.bannerTimer -= dt;
       if (this.bannerTimer <= 0) this.dom.hudBanner.textContent = '';

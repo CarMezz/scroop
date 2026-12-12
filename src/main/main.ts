@@ -3,11 +3,20 @@ import { ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir, networkInterfaces } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import * as nodePath from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import * as Y from 'yjs';
-import { Env, findGames, gameSlug, makeCustomVmt, makeGameInfo, resolveGameFolder, safeGameName } from '../shared/gamePaths';
+import {
+  Env,
+  findGames,
+  gameSlug,
+  makeCustomVmt,
+  makeGameInfo,
+  parseSteamAppId,
+  resolveGameFolder,
+  safeGameName
+} from '../shared/gamePaths';
 import { parsePointfile } from '../shared/pointfile';
 import { buildStarterScene, templateStarterKind } from '../shared/prefabs';
 import type {
@@ -34,10 +43,10 @@ import type {
 
 function createWindow(): void {
   const iconCandidates = [
-    join(__dirname, '../../build/icon.ico'),
-    join(__dirname, '../../build/icon.png'),
-    join(app.getAppPath(), 'build/icon.ico'),
-    join(app.getAppPath(), 'build/icon.png')
+    join(__dirname, '../../assets/icon.ico'),
+    join(__dirname, '../../assets/icon.png'),
+    join(app.getAppPath(), 'assets/icon.ico'),
+    join(app.getAppPath(), 'assets/icon.png')
   ];
   const icon = iconCandidates.find((p) => existsSync(p));
   const win = new BrowserWindow({
@@ -86,7 +95,7 @@ function loadSettings(): CompilerSettings {
   }
 }
 
-// ---------- game detection & Game Studio ----------
+// ---------- game detection & standalone mod binaries ----------
 
 const realEnv = (): Env => ({
   ext: process.platform === 'win32' ? '.exe' : '',
@@ -181,12 +190,91 @@ function writeChapterConfigs(gameDir: string, startMap: string, menuBgMap?: stri
   }
 }
 
+function hasClientDll(binDir: string): boolean {
+  return (
+    existsSync(join(binDir, 'client.dll')) ||
+    existsSync(join(binDir, 'x64', 'client.dll')) ||
+    existsSync(join(binDir, 'client.so')) ||
+    existsSync(join(binDir, 'linux64', 'client.so'))
+  );
+}
+
+function copyDllsFlat(srcDir: string, dstDir: string): number {
+  if (!existsSync(srcDir)) return 0;
+  let copied = 0;
+  mkdirSync(dstDir, { recursive: true });
+  for (const ent of readdirSync(srcDir, { withFileTypes: true })) {
+    if (!ent.isFile()) continue;
+    if (!/\.(dll|so|dylib)$/i.test(ent.name)) continue;
+    const dst = join(dstDir, ent.name);
+    if (!existsSync(dst)) {
+      copyFileSync(join(srcDir, ent.name), dst);
+      copied++;
+    }
+  }
+  return copied;
+}
+
 /**
- * Full Game Studio Mod Scaffolder:
- * Creates a standalone, bootable Source Engine game in `steamapps/sourcemods/<slug>` (or `req.parentDir`),
- * complete with working `gameinfo.txt` (`gamebin` + VPK mounts), `cfg/chapter1.cfg`, `scripts/chapterbackgrounds.txt`,
- * `materials/srcoop/`, `maps/`, `maps_src/`, and a genre-tailored playable starter map (`ch1_start.srcoop.json`)!
+ * Finds the base game folder that actually holds `client.dll` / `server.dll` (32-bit `bin/` and/or 64-bit `bin/x64/`)
+ * and copies those game binaries directly into `<modDir>/bin/` and `<modDir>/bin/x64/`.
+ * This prevents Source Engine's `"Engine Error: Could not load library client"` across 32-bit & 64-bit builds!
  */
+function provisionModBinaries(modDir: string, base: SteamGame): { copied: number; sourceGameDir: string } {
+  const engineRoot = dirname(base.gameDir);
+  const candidates = [
+    base.gameDir,
+    join(engineRoot, 'episodic'),
+    join(engineRoot, 'sourcetest'),
+    join(engineRoot, 'hl2'),
+    join(engineRoot, 'hl2mp')
+  ];
+  const donorGameDir = candidates.find((d) => hasClientDll(join(d, 'bin'))) ?? base.gameDir;
+  const srcBin = join(donorGameDir, 'bin');
+  const dstBin = join(modDir, 'bin');
+  let copied = copyDllsFlat(srcBin, dstBin);
+  copied += copyDllsFlat(join(srcBin, 'x64'), join(dstBin, 'x64'));
+  copied += copyDllsFlat(join(srcBin, 'linux64'), join(dstBin, 'linux64'));
+  return { copied, sourceGameDir: donorGameDir };
+}
+
+/**
+ * Auto-repairs previously created sourcemods that lack `bin/client.dll` (or `bin/x64/client.dll`)
+ * or have mismatched `SteamAppId` / synthetic `gameinfo.txt` paths.
+ */
+function repairModIfNeeded(gameDir: string, log?: (t: string) => void): void {
+  if (!gameDir || !existsSync(join(gameDir, 'gameinfo.txt'))) return;
+  const isCustomMod = /sourcemods/i.test(gameDir) || existsSync(join(gameDir, 'srcoop.project.json'));
+  if (!isCustomMod) return;
+  if (hasClientDll(join(gameDir, 'bin'))) return;
+
+  const known = detectSteam().filter((g) => !g.label.startsWith('Mod:'));
+  if (!known.length) return;
+  const giText = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
+  const isMp = /multiplayer_only/i.test(giText);
+  const base = (isMp ? known.find((g) => /MP|Deathmatch/i.test(g.label)) : known.find((g) => /2013 SP|Half-Life 2$/i.test(g.label))) ?? known[0];
+
+  try {
+    const { copied, sourceGameDir } = provisionModBinaries(gameDir, base);
+    const titleMatch = giText.match(/^\s*game\s+"([^"]+)"/im);
+    const title = titleMatch?.[1] ?? basename(gameDir);
+    const donorInfoPath = join(sourceGameDir, 'gameinfo.txt');
+    if (existsSync(donorInfoPath)) {
+      const baseInfo = readFileSync(donorInfoPath, 'utf8');
+      const fixedInfo = makeGameInfo(baseInfo, title, {
+        baseGameFolder: basename(sourceGameDir).toLowerCase(),
+        appId: base.appId
+      });
+      writeFileSync(join(gameDir, 'gameinfo.txt'), fixedInfo, 'utf8');
+    }
+    if (copied > 0) {
+      log?.(`Auto-provisioned ${copied} game binary DLL(s) (client/server) into ${join(gameDir, 'bin')}\n`);
+    }
+  } catch (e) {
+    log?.(`Mod binary repair warning: ${(e as Error).message}\n`);
+  }
+}
+
 function createGame(reqIn: string | CreateGameRequest): CreateGameResult {
   const req: CreateGameRequest = typeof reqIn === 'string' ? { name: reqIn, template: 'story' } : reqIn;
   const known = detectSteam();
@@ -216,6 +304,7 @@ function createGame(reqIn: string | CreateGameRequest): CreateGameResult {
   const starterPath = join(dir, 'maps_src', `${startMap}.srcoop.json`);
 
   if (existsSync(join(dir, 'gameinfo.txt'))) {
+    repairModIfNeeded(dir);
     const existing = resolveGameFolder(dir, realEnv(), known);
     let starterMap: string | undefined;
     try {
@@ -223,32 +312,29 @@ function createGame(reqIn: string | CreateGameRequest): CreateGameResult {
     } catch {
       /* ignore */
     }
-    existing.notes.unshift(`Opened existing game folder: ${dir}`);
+    existing.notes.unshift(`Opened & verified existing mod folder: ${dir}`);
     return { ...existing, starterMap, starterMapPath: existsSync(starterPath) ? starterPath : undefined };
   }
 
+  let copiedDlls = 0;
   try {
-    for (const sub of ['maps', 'maps_src', 'cfg', 'scripts', 'resource', 'materials/srcoop', 'sound', 'models']) {
+    for (const sub of ['bin', 'maps', 'maps_src', 'cfg', 'scripts', 'resource', 'materials/srcoop', 'sound', 'models']) {
       mkdirSync(join(dir, sub), { recursive: true });
     }
-    const baseFolder = basename(base.gameDir).toLowerCase();
-    const gameInfo = makeGameInfo('', title, {
+    const { copied, sourceGameDir } = provisionModBinaries(dir, base);
+    copiedDlls = copied;
+    const baseFolder = basename(sourceGameDir).toLowerCase();
+    const donorInfoPath = join(sourceGameDir, 'gameinfo.txt');
+    const rawBaseInfo = existsSync(donorInfoPath) ? readFileSync(donorInfoPath, 'utf8') : '';
+    const gameInfo = makeGameInfo(rawBaseInfo, title, {
       author,
       template,
       appId: base.appId,
       baseGameFolder: baseFolder
     });
     writeFileSync(join(dir, 'gameinfo.txt'), gameInfo, 'utf8');
-    writeFileSync(
-      join(dir, 'cfg', 'game.cfg'),
-      `// ${title} — Game Configuration\nhostname "${title}"\nsv_lan 0\n`,
-      'utf8'
-    );
-    writeFileSync(
-      join(dir, 'cfg', 'autoexec.cfg'),
-      `// ${title} — Autoexec\ncon_enable 1\n`,
-      'utf8'
-    );
+    writeFileSync(join(dir, 'cfg', 'game.cfg'), `// ${title}\nhostname "${title}"\nsv_lan 0\n`, 'utf8');
+    writeFileSync(join(dir, 'cfg', 'autoexec.cfg'), `con_enable 1\n`, 'utf8');
     writeChapterConfigs(dir, startMap, startMap);
 
     const starterScene = buildStarterScene(templateStarterKind(template), `${title}: Chapter 1`);
@@ -266,8 +352,8 @@ function createGame(reqIn: string | CreateGameRequest): CreateGameResult {
 
   const r = resolveGameFolder(dir, realEnv(), known);
   r.notes.unshift(
-    `Created standalone Source game "${title}" in: ${dir}`,
-    `Starter map created: ${starterPath} (press F5 / Compile & Run to play right away! Restart Steam later for the game to appear in your Steam Library).`
+    `Created Source mod "${title}" in: ${dir} (copied ${copiedDlls} client/server DLLs from ${base.label})`,
+    `Starter map saved to: ${starterPath}. Press F5 to compile and launch right away.`
   );
   return { ...r, starterMap: readFileSync(starterPath, 'utf8'), starterMapPath: starterPath };
 }
@@ -380,6 +466,33 @@ function createCustomMaterial(req: CustomMatRequest): CustomMatInfo {
   return entry;
 }
 
+function loadGameFgds(): { files: string[]; texts: string[] } {
+  const s = loadSettings();
+  const dirs = new Set<string>();
+  if (s.binDir) {
+    dirs.add(s.binDir);
+    dirs.add(dirname(s.binDir));
+    dirs.add(join(dirname(s.binDir), 'bin'));
+  }
+  if (s.gameDir) dirs.add(s.gameDir);
+  const files: string[] = [];
+  const texts: string[] = [];
+  for (const d of dirs) {
+    try {
+      for (const f of readdirSync(d)) {
+        if (!/\.fgd$/i.test(f)) continue;
+        const full = join(d, f);
+        const content = readFileSync(full, 'utf8');
+        files.push(f);
+        texts.push(content);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return { files, texts };
+}
+
 // ---------- compile & run ----------
 
 let current: ChildProcess | null = null;
@@ -444,15 +557,48 @@ function launchGame(s: CompilerSettings, name: string | null, log: (t: string) =
     log('Game exe is not set, skipping launch.\n');
     return false;
   }
+  repairModIfNeeded(s.gameDir, log);
+
+  // Determine engine root & SteamAppId so 32-bit/64-bit tier0/steam_api/client.dll load cleanly
+  let exeDir = dirname(s.gameExe);
+  let engineRoot = exeDir;
+  if (basename(exeDir).toLowerCase() === 'win64' && basename(dirname(exeDir)).toLowerCase() === 'bin') {
+    engineRoot = dirname(dirname(exeDir));
+  }
+  let appId: number | null = null;
+  try {
+    appId = parseSteamAppId(readFileSync(join(s.gameDir, 'gameinfo.txt'), 'utf8'));
+  } catch {
+    /* ignore */
+  }
+
+  const extraPaths = [
+    join(engineRoot, 'bin', 'x64'),
+    join(engineRoot, 'bin', 'win64'),
+    join(engineRoot, 'bin'),
+    join(s.gameDir, 'bin', 'x64'),
+    join(s.gameDir, 'bin'),
+    s.binDir
+  ].filter(Boolean);
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: [...extraPaths, process.env.PATH ?? ''].join(delimiter),
+    ...(appId ? { SteamAppId: String(appId), SteamGameId: String(appId) } : {})
+  };
+
+  const userArgs = splitArgs(s.launchArgs);
+  const steamFlag = userArgs.includes('-steam') ? [] : ['-steam'];
   const mapArgs = name ? ['+map', name] : [];
-  const g = spawn(s.gameExe, ['-game', s.gameDir, ...splitArgs(s.launchArgs), ...mapArgs], {
-    cwd: dirname(s.gameExe),
+  const g = spawn(s.gameExe, [...steamFlag, '-game', s.gameDir, ...userArgs, ...mapArgs], {
+    cwd: engineRoot,
+    env,
     detached: true,
     stdio: 'ignore'
   });
   g.on('error', (err) => log(`Launch failed: ${err.message}\n`));
   g.unref();
-  log(name ? `Launching game: +map ${name}\n` : `Launching game main menu: -game "${s.gameDir}"\n`);
+  log(name ? `Launching game (AppId ${appId ?? 'auto'}): +map ${name}\n` : `Launching mod main menu (AppId ${appId ?? 'auto'}): -game "${s.gameDir}"\n`);
   return true;
 }
 
@@ -472,13 +618,15 @@ async function compile(req: CompileRequest, log: (t: string) => void): Promise<C
   const ext = process.platform === 'win32' ? '.exe' : '';
   const tools = ['vbsp', 'vvis', 'vrad'].map((n) => join(s.binDir, n + ext));
   if (!s.binDir || !s.gameDir || tools.some((t) => !existsSync(t))) {
-    log('The game is not set up yet (or its folders moved). Open Settings -> Change game... and pick one.\n');
+    log('The game is not set up yet (or its folders moved). Open Paths -> Select Game... and pick one.\n');
     return fail;
   }
   if (!existsSync(join(s.gameDir, 'gameinfo.txt'))) {
     log('gameinfo.txt not found in Game dir.\n');
     return fail;
   }
+  repairModIfNeeded(s.gameDir, log);
+
   const dir = join(app.getPath('userData'), 'build');
   mkdirSync(dir, { recursive: true });
   const base = join(dir, name);
@@ -530,7 +678,6 @@ async function compile(req: CompileRequest, log: (t: string) => void): Promise<C
 }
 
 // ---------- embedded co-op server ----------
-// Binary frames: 0 = Yjs update, 1 = awareness JSON, 2 = chat JSON, 3 = ping JSON, 4 = hello JSON (client only), 5 = initial welcome sync.
 
 let wss: WebSocketServer | null = null;
 
@@ -579,7 +726,6 @@ function hostStart(port: number, password: string, initialUpdate?: Uint8Array): 
       ws.on('error', () => ws.terminate());
       const admit = (): void => {
         authed.add(ws);
-        // Frame 5 = authoritative room snapshot (guest swaps to a fresh Y.Doc before applying!)
         ws.send(frame(5, Y.encodeStateAsUpdate(doc)), { binary: true });
       };
       const timer = setTimeout(() => {
@@ -623,7 +769,6 @@ const autosavePath = (): string => join(app.getPath('userData'), 'autosave.srcoo
 
 function registerIpc(): void {
   const winOf = (sender: Electron.WebContents): BrowserWindow | null => BrowserWindow.fromWebContents(sender);
-
   const restoreFocus = (w: BrowserWindow | null): void => {
     if (w && !w.isDestroyed()) {
       w.focus();
@@ -634,6 +779,8 @@ function registerIpc(): void {
   ipcMain.handle('win:focus', (e) => {
     restoreFocus(winOf(e.sender));
   });
+
+  ipcMain.handle('fgd:load', () => loadGameFgds());
 
   ipcMain.handle('file:save', async (e, o: { defaultName: string; filters: FileFilter[]; content: string; path?: string }) => {
     if (o.path) {

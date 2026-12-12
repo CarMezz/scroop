@@ -46,15 +46,19 @@
     <div id="toolstrip">
       <button data-act="tool-select" data-i18n="tb.select" title="Select (V)">Select</button>
       <button data-act="tool-draw" data-i18n="tb.draw" title="Block tool (B)">Block</button>
-      <button data-act="translate" data-i18n="tb.move" title="Move (W)">Move</button>
-      <button data-act="scale" data-i18n="tb.scale" title="Face resize (R)">Resize</button>
+      <button data-act="translate" data-i18n="tb.move" title="Move gizmo (W)">Move</button>
+      <button data-act="rotate" data-i18n="tb.rotate" title="3D arbitrary rotation gizmo (E)">Rotate</button>
+      <button data-act="scale" data-i18n="tb.scale" title="Face push/pull resize (R)">Resize</button>
+      <button data-act="tool-clip" id="btn-clip" data-i18n="tb.clip" title="Clipping plane slicer (X — press again to cycle Split / Side A / Side B)">Clip</button>
+      <button data-act="tool-face" data-i18n="tb.face" title="Per-face texture paint (Shift+A or U — Alt+click to sample)">Face</button>
+      <button data-act="tool-sculpt" data-i18n="tb.sculpt" title="Displacement terrain sculptor (G — LMB raise, Shift lower, Ctrl smooth)">Terrain</button>
       <button data-act="tool-measure" data-i18n="tb.measure" title="Measure (M)">Measure</button>
       <span class="sep"></span>
       <select id="shape-sel" title="Brush primitive"></select>
       <select id="mat-sel" title="Active texture (press I on brush to sample)"></select>
       <button data-act="brush" data-i18n="tb.brush">+ Block</button>
       <select id="ent-add" title="Create point entity"></select>
-      <select id="prefab-add" title="Insert prefab"></select>
+      <select id="prefab-add" title="Insert or save prefab"></select>
       <span class="sep"></span>
       <button data-act="dup" data-i18n="tb.dup" title="Ctrl+D">Clone</button>
       <button data-act="del" data-i18n="tb.del" title="Del">Delete</button>
@@ -74,6 +78,7 @@
       <button data-act="links" data-i18n="tb.links" title="Entity I/O lines (L)">I/O</button>
       <button data-act="player" data-i18n="tb.player" title="32x32x72 player hull (P)">Hull</button>
       <button data-act="roofs" data-i18n="tb.roofs" title="Hide ceiling slabs (Alt+C)">No Roof</button>
+      <button data-act="cordon" data-i18n="tb.cordon" title="Toggle Hammer Cordon bounds (auto-seals sub-region on compile)">Cordon</button>
       <button data-act="frame" data-i18n="tb.frame" title="Center on selection (F)">Center</button>
       <button data-act="check" data-i18n="tb.check" title="Map problems & leak check">Check</button>
     </div>
@@ -345,7 +350,12 @@
     <div class="box">
       <h3 data-i18n="set.title">Compiler &amp; Game Paths</h3>
       <label>Active configuration</label>
-      <div class="path"><input id="s-current" type="text" readonly /><button id="s-change" class="accent">Select Game...</button></div>
+      <div class="path">
+        <input id="s-current" type="text" readonly />
+        <button id="s-change" class="accent">Select Game...</button>
+        <button id="s-load-fgd" type="button" title="Import custom Valve .fgd entity definitions">Load .FGD...</button>
+      </div>
+      <div id="fgd-status" class="hint tight"></div>
       <details open>
         <summary>Paths &amp; compiler flags</summary>
         <label>Bin directory (vbsp / vvis / vrad)</label>
@@ -429,7 +439,10 @@ Camera (2D):  RMB drag = pan, Wheel = zoom
 Views:        1 = 3D   2 = Top   3 = Front   4 = Side   5 / F2 = 4-View split
 
 Tools:        V = Select          B = Block (drag on grid or top face)
-              W = Move gizmo      R = Face Resize (pull single face or group bounds)
+              W = Move gizmo      E = 3D Rotate gizmo (15 deg / 5 deg snap)
+              R = Face Resize     X = Clipping plane slicer (press X to cycle Split / Keep A / Keep B)
+              Shift+A / U = Face Texture Paint (LMB paint face, Alt+LMB sample, Shift+LMB all faces)
+              G = Terrain Displacement Sculpt (LMB raise, Shift+LMB lower, Ctrl+LMB smooth)
               M = Measure distance / travel time
               I = Sample texture under cursor (Shift+I = Isolate selected)
 
@@ -456,23 +469,22 @@ File / Build: Ctrl+N New   Ctrl+O Open   Ctrl+S Save   Ctrl+E Export VMF
       <div id="m-ru" class="manual" hidden>
         <h4>Краткая справка</h4>
         <ul>
-          <li><b>Геометрия:</b> <kbd>B</kbd> — создание браша протягиванием по сетке (в 3D можно рисовать прямо на верхней грани другого браша). <kbd>R</kbd> — одностороннее перемещение отдельных граней браша или выделенной группы без смещения противоположной стены.</li>
-          <li><b>Проёмы и операции:</b> пересеките стену брашем-резаком и нажмите <b>Вырез</b> (<kbd>Ctrl+Shift+X</kbd>) для разбиения стены вокруг проёма без микро-брашей. В инспекторе доступны <b>Полость (Hollow)</b> (закрытая комната, двор без крыши, проходной коридор), <b>Ступени</b> (с опцией клип-рампы), <b>Арка</b>, разрез по осям и массив копий.</li>
-          <li><b>Группы и энтити:</b> <kbd>Ctrl+G</kbd> объединяет браши. Несколько сгруппированных брашей с одним классом (например <code>func_door</code> или <code>trigger_multiple</code>) записываются в <code>.vmf</code> как единая multi-solid энтити.</li>
-          <li><b>Встроенный тест (F6):</b> мгновенный запуск карты внутри редактора без Steam и компиляции — габариты игрока Source (<code>32×32×72</code>, шаг <code>18u</code>, приседание, рампы, лестницы), свет/туман, кнопки/двери на <kbd>E</kbd>, стрельба по <code>func_breakable</code> и NPC на ЛКМ, фонарик <kbd>F</kbd>, <code>Noclip</code> на <kbd>N</kbd>, респавн <kbd>R</kbd>.</li>
-          <li><b>Мод / Игра:</b> создаёт отдельную директорию в <code>steamapps/sourcemods</code> с настроенным <code>gameinfo.txt</code> (подключение <code>bin</code> и VPK базовой игры), <code>cfg/chapter1.cfg</code>, списком карт проекта и генератором простых <code>.vmt</code> материалов.</li>
+          <li><b>Геометрия и срез плоскостью:</b> <kbd>B</kbd> — протяжка блока по сетке; <kbd>W</kbd> / <kbd>E</kbd> / <kbd>R</kbd> — перемещение, свободное 3D-вращение под любым углом и одностороннее вытягивание граней. <kbd>X</kbd> — инструмент <b>Срез (Clip)</b>: проведите линию разреза в 2D или 3D окне (повторное нажатие <kbd>X</kbd> переключает разрез на 2 части / оставление стороны А или Б). Импорт <code>.vmf</code> из Hammer сохраняет наклонные и срезанные выпуклые браши без искажений.</li>
+          <li><b>Текстурирование отдельных граней и UV:</b> <kbd>Shift+A</kbd> (или <kbd>U</kbd>) включает режим <b>Грань (Face)</b>: ЛКМ красит конкретную грань браша выбранной текстурой, <kbd>Alt+ЛКМ</kbd> берёт пипеткой текстуру грани, кнопка <i>Nodraw Other Sides</i> в инспекторе закрашивает остальные стороны в <code>TOOLS/TOOLSNODRAW</code>.</li>
+          <li><b>Ландшафт Source (Displacements):</b> <kbd>G</kbd> включает кисть скульптинга рельефа (<code>dispinfo</code> Power 2/3, соседние тайлы сшиваются автоматически; <kbd>Shift</kbd> — углубление, <kbd>Ctrl</kbd> — сглаживание). Рельеф экспортируется в стандартный <code>dispinfo</code> для <code>vbsp</code> и работает во встроенном тесте <kbd>F6</kbd>.</li>
+          <li><b>FGD, Кордон и свои префабы:</b> редактор автоматически подгружает <code>.fgd</code> файлы выбранной игры (и поддерживает ручную загрузку в «Пути»). Кнопка <b>Кордон</b> ограничивает и герметизирует область быстрой тестовой компиляции. Любое выделение можно сохранить в меню <b>+ Префаб</b>.</li>
+          <li><b>Мод / Игра на Source:</b> создаёт мод в <code>steamapps/sourcemods</code>, адаптирует реальный <code>gameinfo.txt</code> базовой игры (включая 64-битный HL2 / SDK 2013 и SteamAppId) и копирует <code>client.dll</code> / <code>server.dll</code> в <code>bin</code> и <code>bin/x64</code> мода.</li>
           <li><b>Сеть (Co-op):</b> при подключении и переподключении клиента используется изолированный экземпляр <code>Y.Doc</code>, исключающий удаление объектов комнаты; предыдущая локальная сцена сохраняется в «Историю».</li>
         </ul>
       </div>
       <div id="m-en" class="manual" hidden>
         <h4>Quick Reference</h4>
         <ul>
-          <li><b>Geometry:</b> <kbd>B</kbd> drags new blocks on the active grid plane (or top faces in 3D). <kbd>R</kbd> enables 6 per-face handles to pull one side of a brush or multi-brush selection while keeping the opposite side anchored.</li>
-          <li><b>CSG &amp; Generators:</b> overlap a wall with a box and press <b>Carve</b> (<kbd>Ctrl+Shift+X</kbd>) for axis-aligned box subtraction. Inspector includes Hollow (closed, courtyard, corridor), Stairs (+ playerclip wedge), Arch, Split X/Y/Z, and linear Array.</li>
-          <li><b>Groups &amp; Brush Entities:</b> <kbd>Ctrl+G</kbd> binds brushes into a group. Grouped brushes sharing a brush entity class export into a single multi-solid VMF entity.</li>
-          <li><b>Built-in Playtest (F6):</b> instant FPS test without Steam or vbsp — Source player hull (<code>32×32×72</code>, <code>18u</code> step, crouch, ramps, ladders), lights/fog, <kbd>E</kbd> buttons/doors, LMB hitscan vs <code>func_breakable</code>/NPCs, <kbd>F</kbd> flashlight, <kbd>N</kbd> noclip, <kbd>R</kbd> respawn.</li>
-          <li><b>Mod / Game:</b> scaffolds a sourcemod directory with <code>gameinfo.txt</code> (mounting base game <code>gamebin</code> and VPKs), chapter configs, map list, and basic <code>.vmt</code> generator.</li>
-          <li><b>Network:</b> joining and reconnecting swaps to a fresh <code>Y.Doc</code> instance before applying the host snapshot, preventing CRDT tombstone wipes.</li>
+          <li><b>Geometry, 3D Rotation &amp; Clipping:</b> <kbd>B</kbd> drags blocks on the grid; <kbd>W</kbd> / <kbd>E</kbd> / <kbd>R</kbd> switch Move, arbitrary 3D Rotate gizmo, and 6-handle Face Resize. <kbd>X</kbd> activates the <b>Clipping Tool</b> (drag a cut plane in any 2D/3D view; press <kbd>X</kbd> again to cycle Split / Keep A / Keep B). Hammer <code>.vmf</code> import preserves arbitrary convex clipped/rotated solids losslessly.</li>
+          <li><b>Per-Face Texturing &amp; UV:</b> <kbd>Shift+A</kbd> (or <kbd>U</kbd>) enters <b>Face</b> mode: LMB paints individual faces, <kbd>Alt+LMB</kbd> samples a face material, and Inspector provides UV scale/shift/rotation plus one-click <i>Nodraw Other Sides</i>.</li>
+          <li><b>Displacement Terrain:</b> <kbd>G</kbd> sculpts Source <code>dispinfo</code> heightmaps directly in 3D (auto-stitching adjacent displacement blocks; <kbd>Shift</kbd> lowers, <kbd>Ctrl</kbd> smooths), supported by both <code>vbsp</code> and built-in <kbd>F6</kbd> Playtest.</li>
+          <li><b>FGD, Cordon &amp; Custom Prefabs:</b> game <code>.fgd</code> files load automatically (plus manual <i>Load .FGD</i> in Paths). <b>Cordon</b> seals and compiles a sub-box of your map. Any selection can be saved as a reusable prefab.</li>
+          <li><b>Mod / Game Setup:</b> scaffolds a sourcemod adapting the donor game's real <code>gameinfo.txt</code> mounts/SteamAppId and provisioning 32-bit &amp; 64-bit <code>client.dll</code> / <code>server.dll</code> binaries.</li>
         </ul>
       </div>
       <div class="btns"><button data-close class="accent" data-i18n="m.close">Close</button></div>

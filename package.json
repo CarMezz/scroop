@@ -1,6 +1,6 @@
 {
   "name": "srcoop-blockout",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Co-op Source Engine level editor & standalone game studio",
   "author": "srcoop",
   "private": true,
@@ -35,19 +35,20 @@
     "appId": "dev.srcoop.blockout",
     "productName": "SrcCoop Blockout",
     "copyright": "Copyright (c) 2026 SrcCoop",
+    "icon": "assets/icon.ico",
     "npmRebuild": false,
     "directories": {
       "output": "release",
-      "buildResources": "build"
+      "buildResources": "assets"
     },
     "files": [
       "dist/**",
-      "build/icon.png",
-      "build/icon.ico",
+      "assets/icon.png",
+      "assets/icon.ico",
       "package.json"
     ],
     "win": {
-      "icon": "build/icon.ico",
+      "icon": "assets/icon.ico",
       "signAndEditExecutable": true,
       "requestedExecutionLevel": "asInvoker",
       "target": [
@@ -59,6 +60,11 @@
         }
       ],
       "artifactName": "SrcCoop-Blockout-${version}.${ext}"
+    },
+    "nsis": {
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico"
     },
     "portable": {
       "artifactName": "SrcCoop-Blockout-${version}.${ext}"

@@ -1,5 +1,17 @@
-import { solidFor } from './geometry';
-import { Brush, DEFAULT_SKY, defOf, effectiveMaterial, Entity, SceneData, toSource, V3 } from './types';
+import { dispSide, solidFor, worldSolidForBrush } from './geometry';
+import {
+  Brush,
+  DEFAULT_SKY,
+  defOf,
+  Displacement,
+  effectiveMaterial,
+  Entity,
+  NODRAW_MAT,
+  SceneData,
+  SKY_MAT,
+  toSource,
+  V3
+} from './types';
 
 const esc = (s: string): string => s.replace(/["\r\n]/g, '');
 const num = (n: number): string => String(Math.round(n * 1000) / 1000);
@@ -47,32 +59,124 @@ type P = [number, number, number];
 const sub = (a: P, b: P): P => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const cross = (a: P, b: P): P => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
-/** Writes one convex solid. Plane points are clockwise seen from outside, as Hammer does. */
-function solid(w: Writer, b: Pick<Brush, 'pos' | 'size' | 'shape' | 'uvScale' | 'uvRot' | 'lightmap'>, material: string): void {
-  const [x0, x1, y0, y1, z0, z1] = bounds(b.pos, b.size);
-  const geo = solidFor(b.shape);
-  // unit Three -> unit Source is (x, -z, y): a pure rotation, so face winding is preserved.
-  const v: P[] = geo.verts.map(([ux, uy, uz]) => [
-    Math.round((x0 + (ux + 0.5) * (x1 - x0)) * 1000) / 1000,
-    Math.round((y0 + (-uz + 0.5) * (y1 - y0)) * 1000) / 1000,
-    Math.round((z0 + (uy + 0.5) * (z1 - z0)) * 1000) / 1000
-  ]);
+function num3(v: number): number {
+  const r = Math.round(v * 10000) / 10000;
+  return Object.is(r, -0) ? 0 : r;
+}
+
+/** Writes a Valve Source `dispinfo` terrain block for a horizontal top brush face. */
+function writeDispInfo(w: Writer, disp: Displacement, startPos: P): void {
+  const n = dispSide(disp.power);
+  w.open('dispinfo');
+  w.kv('power', disp.power);
+  w.kv('startposition', `[${num(startPos[0])} ${num(startPos[1])} ${num(startPos[2])}]`);
+  w.kv('flags', 0);
+  w.kv('elevation', 0);
+  w.kv('subdiv', 0);
+
+  w.open('normals');
+  for (let r = 0; r < n; r++) {
+    const row: string[] = [];
+    for (let c = 0; c < n; c++) {
+      const h = disp.heights[r * n + c] ?? 0;
+      row.push(h < 0 ? '0 0 -1' : '0 0 1');
+    }
+    w.kv(`row${r}`, row.join(' '));
+  }
+  w.close();
+
+  w.open('distances');
+  for (let r = 0; r < n; r++) {
+    const row: string[] = [];
+    for (let c = 0; c < n; c++) {
+      const h = disp.heights[r * n + c] ?? 0;
+      row.push(String(Math.round(Math.abs(h) * 100) / 100));
+    }
+    w.kv(`row${r}`, row.join(' '));
+  }
+  w.close();
+
+  w.open('offsets');
+  for (let r = 0; r < n; r++) w.kv(`row${r}`, Array(n).fill('0 0 0').join(' '));
+  w.close();
+
+  w.open('offset_normals');
+  for (let r = 0; r < n; r++) w.kv(`row${r}`, Array(n).fill('0 0 1').join(' '));
+  w.close();
+
+  w.open('alphas');
+  for (let r = 0; r < n; r++) w.kv(`row${r}`, Array(n).fill('0').join(' '));
+  w.close();
+
+  const quads = n - 1;
+  w.open('triangle_tags');
+  for (let r = 0; r < quads; r++) w.kv(`row${r}`, Array(quads * 2).fill('9').join(' '));
+  w.close();
+
+  w.open('allowed_verts');
+  w.kv('10', Array(10).fill('-1').join(' '));
+  w.close();
+
+  w.close();
+}
+
+/** Writes one convex solid. Supports standard primitives, arbitrary 3D rotation, custom clipped polys, per-face materials, and displacements. */
+function solid(w: Writer, b: Brush, defaultMaterial: string): void {
+  const hasRot = !!b.rot && b.rot.some((x) => Math.abs(x) > 1e-4);
+  const hasPolys = !!b.polys && b.polys.length >= 4;
+
+  let v: P[];
+  let faces: number[][];
+  let x0 = 0;
+  let y0 = 0;
+  let z1 = 0;
+
+  if (!hasRot && !hasPolys) {
+    const [bx0, bx1, by0, by1, bz0, bz1] = bounds(b.pos, b.size);
+    x0 = bx0;
+    y0 = by0;
+    z1 = bz1;
+    const geo = solidFor(b.shape);
+    faces = geo.faces;
+    v = geo.verts.map(([ux, uy, uz]) => [
+      Math.round((bx0 + (ux + 0.5) * (bx1 - bx0)) * 1000) / 1000,
+      Math.round((by0 + (-uz + 0.5) * (by1 - by0)) * 1000) / 1000,
+      Math.round((bz0 + (uy + 0.5) * (bz1 - bz0)) * 1000) / 1000
+    ]);
+  } else {
+    const ws = worldSolidForBrush(b);
+    faces = ws.faces;
+    // Three world (tx, ty, tz) -> Source (tx, -tz, ty) (det = +1 proper rotation!)
+    v = ws.verts.map(([tx, ty, tz]) => [
+      Math.round(tx * 1000) / 1000,
+      Math.round(-tz * 1000) / 1000,
+      Math.round(ty * 1000) / 1000
+    ]);
+    x0 = Math.min(...v.map((p) => p[0]));
+    y0 = Math.min(...v.map((p) => p[1]));
+    z1 = Math.max(...v.map((p) => p[2]));
+  }
 
   const sc = b.uvScale && b.uvScale > 0 ? num(b.uvScale) : '0.25';
+  const shiftU = b.uvShift ? num(b.uvShift[0]) : '0';
+  const shiftV = b.uvShift ? num(b.uvShift[1]) : '0';
   const rotDeg = b.uvRot ? ((b.uvRot % 360) + 360) % 360 : 0;
   const rad = (rotDeg * Math.PI) / 180;
   const cs = Math.cos(rad);
   const sn = Math.sin(rad);
   const lm = b.lightmap && b.lightmap >= 2 ? String(Math.round(b.lightmap)) : '16';
+  const hasDisp = !!b.disp && b.shape === 'box' && !hasPolys && !b.ent;
+  let wroteDisp = false;
 
   w.open('solid');
   w.kv('id', w.nextId());
-  for (const f of geo.faces) {
+  for (let fi = 0; fi < faces.length; fi++) {
+    const f = faces[fi];
     const n = f.length;
     const [a, m, c] = [0, Math.floor(n / 3), Math.floor((2 * n) / 3)].map((i) => v[f[i]]);
     const cw: [P, P, P] = [c, m, a];
-    // Valve normal = (p0 - p1) x (p2 - p1); pick world-aligned texture axes from it.
     const nrm = cross(sub(cw[0], cw[1]), sub(cw[2], cw[1]));
+    const nl = Math.hypot(...nrm) || 1;
     const ax = Math.abs(nrm[0]);
     const ay = Math.abs(nrm[1]);
     const az = Math.abs(nrm[2]);
@@ -87,28 +191,30 @@ function solid(w: Writer, b: Pick<Brush, 'pos' | 'size' | 'shape' | 'uvScale' | 
     }
     const ru: P = rotDeg ? [num3(bu[0] * cs - bv[0] * sn), num3(bu[1] * cs - bv[1] * sn), num3(bu[2] * cs - bv[2] * sn)] : bu;
     const rv: P = rotDeg ? [num3(bu[0] * sn + bv[0] * cs), num3(bu[1] * sn + bv[1] * cs), num3(bu[2] * sn + bv[2] * cs)] : bv;
-    const u = `[${ru[0]} ${ru[1]} ${ru[2]} 0] ${sc}`;
-    const vv = `[${rv[0]} ${rv[1]} ${rv[2]} 0] ${sc}`;
+    const u = `[${ru[0]} ${ru[1]} ${ru[2]} ${shiftU}] ${sc}`;
+    const vv = `[${rv[0]} ${rv[1]} ${rv[2]} ${shiftV}] ${sc}`;
+
+    const isTopDispFace = hasDisp && !wroteDisp && nrm[2] / nl > 0.85;
+    const faceMat = b.faceMats?.[fi] ?? (hasDisp && !isTopDispFace ? NODRAW_MAT : defaultMaterial);
+
     w.open('side');
     w.kv('id', w.nextId());
     w.kv('plane', cw.map((p) => `(${num(p[0])} ${num(p[1])} ${num(p[2])})`).join(' '));
-    w.kv('material', material);
+    w.kv('material', faceMat);
     w.kv('uaxis', u);
     w.kv('vaxis', vv);
     w.kv('rotation', String(num3(rotDeg)));
     w.kv('lightmapscale', lm);
     w.kv('smoothing_groups', '0');
+    if (isTopDispFace && b.disp) {
+      wroteDisp = true;
+      writeDispInfo(w, b.disp, [x0, y0, z1]);
+    }
     w.close();
   }
   w.close();
 }
 
-function num3(v: number): number {
-  const r = Math.round(v * 10000) / 10000;
-  return Object.is(r, -0) ? 0 : r;
-}
-
-/** `Output,target,Input,param,delay,refires` per line -> VMF connections block. */
 function connections(w: Writer, outputs: string): void {
   const rows: [string, string][] = [];
   for (const raw of outputs.split(/\r?\n/)) {
@@ -130,8 +236,18 @@ function props(w: Writer, p: Record<string, string>): void {
   }
 }
 
-export function exportVmf(scene: SceneData, opts: { grid: number }): string {
+export function exportVmf(scene: SceneData, opts: { grid: number; sealCordon?: boolean }): string {
   const w = new Writer();
+  const cord = scene.meta?.cordon;
+  const activeCordon = cord?.active ? cord : null;
+
+  const inCordon = (pos: V3, size: V3): boolean => {
+    if (!activeCordon || !opts.sealCordon) return true;
+    for (let i = 0; i < 3; i++) {
+      if (pos[i] + size[i] / 2 < activeCordon.lo[i] || pos[i] - size[i] / 2 > activeCordon.hi[i]) return false;
+    }
+    return true;
+  };
 
   w.open('versioninfo');
   w.kv('editorversion', 400);
@@ -161,14 +277,38 @@ export function exportVmf(scene: SceneData, opts: { grid: number }): string {
   w.kv('maxpropscreenwidth', -1);
   w.kv('detailvbsp', 'detail.vbsp');
   w.kv('detailmaterial', 'detail/detailsprites');
-  for (const b of scene.brushes) if (!b.ent) solid(w, b, effectiveMaterial(b));
+  for (const b of scene.brushes) {
+    if (!b.ent && inCordon(b.pos, b.size)) solid(w, b, effectiveMaterial(b));
+  }
+  // When compiling with Cordon active, seal the cordon perimeter automatically just like Hammer!
+  if (activeCordon && opts.sealCordon) {
+    const [lx, ly, lz] = activeCordon.lo;
+    const [hx, hy, hz] = activeCordon.hi;
+    const t = 32;
+    const cx = (lx + hx) / 2;
+    const cy = (ly + hy) / 2;
+    const cz = (lz + hz) / 2;
+    const sx = Math.max(64, hx - lx);
+    const sy = Math.max(64, hy - ly);
+    const sz = Math.max(64, hz - lz);
+    const walls: [V3, V3][] = [
+      [[cx, ly - t / 2, cz], [sx + 2 * t, t, sz + 2 * t]],
+      [[cx, hy + t / 2, cz], [sx + 2 * t, t, sz + 2 * t]],
+      [[lx - t / 2, cy, cz], [t, sy, sz + 2 * t]],
+      [[hx + t / 2, cy, cz], [t, sy, sz + 2 * t]],
+      [[cx, cy, lz - t / 2], [sx, sy, t]],
+      [[cx, cy, hz + t / 2], [sx, sy, t]]
+    ];
+    for (const [pos, size] of walls) {
+      solid(w, { id: 'cord', pos, size, material: SKY_MAT, shape: 'box' }, SKY_MAT);
+    }
+  }
   w.close();
 
-  // Merge grouped brush entities sharing `group` + `ent.classname` into ONE multi-solid VMF entity!
   const exportedGroups = new Set<string>();
   const groupedBrushes = new Map<string, Brush[]>();
   for (const b of scene.brushes) {
-    if (!b.ent || !b.group) continue;
+    if (!b.ent || !b.group || !inCordon(b.pos, b.size)) continue;
     const key = `${b.group}::${b.ent.classname}`;
     const arr = groupedBrushes.get(key) ?? [];
     arr.push(b);
@@ -176,7 +316,7 @@ export function exportVmf(scene: SceneData, opts: { grid: number }): string {
   }
 
   for (const b of scene.brushes) {
-    if (!b.ent) continue;
+    if (!b.ent || !inCordon(b.pos, b.size)) continue;
     if (b.group) {
       const key = `${b.group}::${b.ent.classname}`;
       if (exportedGroups.has(key)) continue;
@@ -201,6 +341,7 @@ export function exportVmf(scene: SceneData, opts: { grid: number }): string {
   }
 
   for (const e of scene.entities as Entity[]) {
+    if (!inCordon(e.pos, e.size)) continue;
     const def = defOf(e.classname);
     w.open('entity');
     w.kv('id', w.nextId());
@@ -217,9 +358,19 @@ export function exportVmf(scene: SceneData, opts: { grid: number }): string {
   w.close();
 
   w.open('cordon');
-  w.kv('mins', '(-1024 -1024 -1024)');
-  w.kv('maxs', '(1024 1024 1024)');
-  w.kv('active', 0);
+  if (cord) {
+    const a = toSource(cord.lo);
+    const b = toSource(cord.hi);
+    const mins = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2])];
+    const maxs = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2])];
+    w.kv('mins', `(${mins.join(' ')})`);
+    w.kv('maxs', `(${maxs.join(' ')})`);
+    w.kv('active', cord.active ? 1 : 0);
+  } else {
+    w.kv('mins', '(-1024 -1024 -1024)');
+    w.kv('maxs', '(1024 1024 1024)');
+    w.kv('active', 0);
+  }
   w.close();
 
   return w.toString();

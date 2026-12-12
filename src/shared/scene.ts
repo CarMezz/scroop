@@ -1,4 +1,19 @@
-import { Brush, BrushEnt, DEFAULT_SKY, defOf, ENTITY_DEFS, Entity, isShape, MATERIALS, SceneData, SceneMeta, TRIGGER_MAT, V3 } from './types';
+import {
+  Brush,
+  BrushEnt,
+  CordonBox,
+  DEFAULT_SKY,
+  defOf,
+  Displacement,
+  ENTITY_DEFS,
+  Entity,
+  isShape,
+  MATERIALS,
+  SceneData,
+  SceneMeta,
+  TRIGGER_MAT,
+  V3
+} from './types';
 
 const isV3 = (v: unknown): v is V3 => Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n));
 
@@ -18,6 +33,45 @@ const cleanTag = (v: unknown): string | undefined => {
   const s = v.trim().replace(/[^\w\- ]/g, '').slice(0, 48);
   return s || undefined;
 };
+
+function cleanPolys(raw: unknown): V3[][] | undefined {
+  if (!Array.isArray(raw) || raw.length < 4 || raw.length > 64) return undefined;
+  const out: V3[][] = [];
+  for (const face of raw) {
+    if (!Array.isArray(face) || face.length < 3 || face.length > 32) return undefined;
+    const pts: V3[] = [];
+    for (const p of face) {
+      if (!isV3(p)) return undefined;
+      pts.push([Math.max(-0.55, Math.min(0.55, p[0])), Math.max(-0.55, Math.min(0.55, p[1])), Math.max(-0.55, Math.min(0.55, p[2]))]);
+    }
+    out.push(pts);
+  }
+  return out;
+}
+
+function cleanFaceMats(raw: unknown): Record<number, string> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<number, string> = {};
+  let any = false;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const idx = Number(k);
+    if (!Number.isInteger(idx) || idx < 0 || idx > 64 || typeof v !== 'string' || !v.trim()) continue;
+    out[idx] = v.trim().slice(0, 128);
+    any = true;
+  }
+  return any ? out : undefined;
+}
+
+function cleanDisp(raw: unknown): Displacement | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const d = raw as Record<string, unknown>;
+  const power = d.power === 3 ? 3 : d.power === 2 ? 2 : null;
+  if (!power || !Array.isArray(d.heights)) return undefined;
+  const side = (1 << power) + 1;
+  const want = side * side;
+  if (d.heights.length !== want || !d.heights.every((n) => typeof n === 'number' && Number.isFinite(n))) return undefined;
+  return { power, heights: (d.heights as number[]).map((n) => Math.round(n * 100) / 100) };
+}
 
 /** Validates and upgrades a scene (v1 or v2) loaded from disk or the network. Throws on garbage. */
 export function normalizeScene(raw: unknown): SceneData {
@@ -39,6 +93,14 @@ export function normalizeScene(raw: unknown): SceneData {
       ent = { classname: e.classname.slice(0, 64), props: cleanProps(e.props), outputs: cleanText(e.outputs) };
     const group = cleanTag(b.group);
     const layer = cleanTag(b.layer);
+    const rot = isV3(b.rot) && b.rot.some((x) => Math.abs(x) > 1e-4) ? (b.rot.map((x) => Math.round(x * 100) / 100) as V3) : undefined;
+    const polys = cleanPolys(b.polys);
+    const faceMats = cleanFaceMats(b.faceMats);
+    const disp = cleanDisp(b.disp);
+    const uvShift =
+      Array.isArray(b.uvShift) && b.uvShift.length === 2 && b.uvShift.every((n) => typeof n === 'number' && Number.isFinite(n))
+        ? ([b.uvShift[0], b.uvShift[1]] as [number, number])
+        : undefined;
     const uvScale = typeof b.uvScale === 'number' && Number.isFinite(b.uvScale) && b.uvScale >= 0.01 && b.uvScale <= 64 ? b.uvScale : undefined;
     const uvRot = typeof b.uvRot === 'number' && Number.isFinite(b.uvRot) ? ((b.uvRot % 360) + 360) % 360 : undefined;
     const lightmap = typeof b.lightmap === 'number' && Number.isFinite(b.lightmap) && b.lightmap >= 2 && b.lightmap <= 256 ? Math.round(b.lightmap) : undefined;
@@ -50,6 +112,11 @@ export function normalizeScene(raw: unknown): SceneData {
       material: typeof b.material === 'string' && b.material.trim() ? b.material.trim().slice(0, 128) : MATERIALS[0],
       shape: isShape(b.shape) ? b.shape : 'box',
       ...(ent ? { ent } : {}),
+      ...(rot ? { rot } : {}),
+      ...(polys ? { polys } : {}),
+      ...(faceMats ? { faceMats } : {}),
+      ...(disp ? { disp } : {}),
+      ...(uvShift ? { uvShift } : {}),
       ...(group ? { group } : {}),
       ...(layer ? { layer } : {}),
       ...(uvScale !== undefined ? { uvScale } : {}),
@@ -65,7 +132,6 @@ export function normalizeScene(raw: unknown): SceneData {
     const group = cleanTag(e.group);
     const layer = cleanTag(e.layer);
     const locked = e.locked === true ? true : undefined;
-    // v1 stored brush entities (trigger_once) as sized entities; they are brushes now.
     if (ENTITY_DEFS[classname]?.brush) {
       brushes.push({
         id: e.id as string,
@@ -96,6 +162,15 @@ export function normalizeScene(raw: unknown): SceneData {
   const rawMeta = (d.meta ?? {}) as Record<string, unknown>;
   const sky = typeof rawMeta.skyname === 'string' && /^[\w-]{1,64}$/.test(rawMeta.skyname) ? rawMeta.skyname : DEFAULT_SKY;
   const title = typeof rawMeta.title === 'string' ? rawMeta.title.replace(/["\r\n]/g, '').trim().slice(0, 128) : '';
-  const meta: SceneMeta = title ? { skyname: sky, title } : { skyname: sky };
+  let cordon: CordonBox | undefined;
+  const rc = rawMeta.cordon as Record<string, unknown> | undefined;
+  if (rc && isV3(rc.lo) && isV3(rc.hi)) {
+    cordon = { lo: rc.lo, hi: rc.hi, active: rc.active === true };
+  }
+  const meta: SceneMeta = {
+    skyname: sky,
+    ...(title ? { title } : {}),
+    ...(cordon ? { cordon } : {})
+  };
   return { version: 2, meta, brushes, entities };
 }
