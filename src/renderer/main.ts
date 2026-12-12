@@ -33,6 +33,7 @@ import {
 import { exportVmf } from '../shared/vmfExporter';
 import { importVmf } from '../shared/vmfImporter';
 import { Collab } from './collab';
+import { PlaytestSession } from './playtest';
 import { Viewport, ViewKind, VIS_CATEGORIES } from './viewport';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -49,6 +50,29 @@ const vp = new Viewport(
   { canvas: $<HTMLCanvasElement>('viewport'), hud: $('hud'), marquee: $('marquee'), quadOverlay: $('quad-overlay') },
   initialDoc
 );
+const playtest = new PlaytestSession({
+  overlay: $('playtest-overlay'),
+  canvas: $<HTMLCanvasElement>('playtest-canvas'),
+  hudStats: $('pt-stats'),
+  hudPrompt: $('pt-prompt'),
+  hudBanner: $('pt-banner'),
+  fadeEl: $('pt-fade'),
+  dmgEl: $('pt-dmg'),
+  exitBtn: $('pt-exit')
+});
+playtest.onChangeLevel = async (nextMap) => {
+  if (!api) return;
+  const f = await api.openProjectMap(nextMap);
+  if (f) {
+    try {
+      const sc = normalizeScene(JSON.parse(f.content));
+      const cmap = new Map(customMats.map((m) => [m.material.toUpperCase(), m.color]));
+      playtest.start(sc, cmap);
+    } catch {
+      /* ignore invalid next map */
+    }
+  }
+};
 const collab = new Collab(initialDoc, () => ({ ...vp.getView(), sel: vp.selectedId }));
 
 const SCENE_FILTER = [{ name: 'SrcCoop map', extensions: ['json'] }];
@@ -567,6 +591,11 @@ const actions: Record<string, () => void> = {
     refresh();
   },
   compile: () => void compile(false),
+  playtest: () => {
+    vp.releaseInputLock();
+    const cmap = new Map(customMats.map((m) => [m.material.toUpperCase(), m.color]));
+    playtest.start(vp.getScene(), cmap);
+  },
   cancelcompile: () => void api?.cancelCompile(),
   runonly: () => void compile(true),
   palette: () => openPalette(),
@@ -718,6 +747,10 @@ window.addEventListener('keydown', (e) => {
   } else if (e.code === 'F5') {
     e.preventDefault();
     void compile(false);
+  } else if (e.code === 'F6') {
+    e.preventDefault();
+    if (playtest.active) playtest.stop();
+    else actions.playtest();
   } else if (e.code === 'F1' || (!typing && e.key === '?')) {
     e.preventDefault();
     openModal('help-modal');

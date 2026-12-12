@@ -166,7 +166,9 @@ const fillMat = new THREE.MeshBasicMaterial({
 const uid = (): string => crypto.randomUUID().slice(0, 8);
 const typing = (t: EventTarget | null): boolean =>
   t instanceof HTMLElement && (/^(INPUT|SELECT|TEXTAREA)$/.test(t.tagName) || t.isContentEditable);
-const anyModalOpen = (): boolean => typeof document !== 'undefined' && document.querySelector('.modal:not([hidden])') !== null;
+const anyModalOpen = (): boolean =>
+  typeof document !== 'undefined' &&
+  (document.querySelector('.modal:not([hidden])') !== null || !document.getElementById('playtest-overlay')?.hidden);
 const q = (n: number): number => Math.round(n * 1000) / 1000;
 const same = (a: V3, b: V3): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 const dimText = (size: V3): string => swapYZ(size).map((n) => Math.round(n)).join(' x ');

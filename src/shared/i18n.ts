@@ -32,6 +32,7 @@ const DICT: Record<string, [string, string]> = {
   'tb.frame': ['Center', 'Центр'],
   'tb.check': ['Check', 'Проверка'],
   'tb.compile': ['Run Map (F5)', 'Компиляция (F5)'],
+  'tb.playtest': ['Playtest (F6)', 'Тест (F6)'],
   'tb.compiling': ['Building...', 'Сборка...'],
   'tb.cancel': ['Abort', 'Отмена'],
   'tb.run': ['Launch', 'Игра'],

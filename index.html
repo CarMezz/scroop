@@ -29,6 +29,7 @@
         <option value="normal">Normal</option>
         <option value="final">Final</option>
       </select>
+      <button data-act="playtest" id="btn-playtest" data-i18n="tb.playtest" title="Instant built-in FPS playtest (no Steam needed) [F6]">Playtest (F6)</button>
       <button data-act="compile" id="btn-compile" class="accent" data-i18n="tb.compile" title="F5">Run Map (F5)</button>
       <button data-act="cancelcompile" id="btn-cancel-compile" class="danger" data-i18n="tb.cancel" hidden>Abort</button>
       <button data-act="runonly" data-i18n="tb.run">Launch</button>
@@ -106,6 +107,20 @@
       <div id="chat" hidden>
         <div id="chat-log"></div>
         <input id="chat-in" type="text" placeholder="Chat (Enter)" maxlength="300" />
+      </div>
+      <!-- Built-in FPS Source-Physics Micro-Game Playtester (no Steam required) -->
+      <div id="playtest-overlay" hidden>
+        <canvas id="playtest-canvas"></canvas>
+        <div id="pt-fade"></div>
+        <div id="pt-dmg"></div>
+        <div id="pt-cross"></div>
+        <div id="pt-banner"></div>
+        <div id="pt-prompt"></div>
+        <div id="pt-bar">
+          <span>WASD Move | Shift Sprint | Ctrl Crouch | Space Jump | E Use | LMB Shoot | F Light | N Noclip | R Respawn | ESC Exit</span>
+          <button id="pt-exit" class="small">Exit (ESC)</button>
+        </div>
+        <div id="pt-stats"></div>
       </div>
     </main>
 
@@ -191,6 +206,7 @@
         </div>
         <div class="btns" style="justify-content:space-between;align-items:center">
           <div id="studio-msg" class="hint tight" style="flex:1"></div>
+          <a href="steam://install/243730" class="hint tight" style="color:#78aedb;margin-right:8px;text-decoration:none" title="Free Valve Source Engine base for standalone mods (no paid Steam games required)">Install Free Source SDK 2013 (Steam)</a>
           <button id="st-create-btn" class="accent" data-i18n="st.create">Create Mod</button>
         </div>
       </div>
@@ -435,13 +451,15 @@ Display:      Z = Wireframe       L = Entity I/O lines       P = 32x32x72 player
               F = Center view     Alt+LMB = Co-op ping
 
 File / Build: Ctrl+N New   Ctrl+O Open   Ctrl+S Save   Ctrl+E Export VMF
-              Ctrl+K Command list        F5 Compile &amp; Run      F1 Help</pre>
+              Ctrl+K Command list        F6 Built-in Playtest (no Steam)
+              F5 Compile &amp; Run (Source)  F1 Help</pre>
       <div id="m-ru" class="manual" hidden>
         <h4>Краткая справка</h4>
         <ul>
           <li><b>Геометрия:</b> <kbd>B</kbd> — создание браша протягиванием по сетке (в 3D можно рисовать прямо на верхней грани другого браша). <kbd>R</kbd> — одностороннее перемещение отдельных граней браша или выделенной группы без смещения противоположной стены.</li>
           <li><b>Проёмы и операции:</b> пересеките стену брашем-резаком и нажмите <b>Вырез</b> (<kbd>Ctrl+Shift+X</kbd>) для разбиения стены вокруг проёма без микро-брашей. В инспекторе доступны <b>Полость (Hollow)</b> (закрытая комната, двор без крыши, проходной коридор), <b>Ступени</b> (с опцией клип-рампы), <b>Арка</b>, разрез по осям и массив копий.</li>
           <li><b>Группы и энтити:</b> <kbd>Ctrl+G</kbd> объединяет браши. Несколько сгруппированных брашей с одним классом (например <code>func_door</code> или <code>trigger_multiple</code>) записываются в <code>.vmf</code> как единая multi-solid энтити.</li>
+          <li><b>Встроенный тест (F6):</b> мгновенный запуск карты внутри редактора без Steam и компиляции — габариты игрока Source (<code>32×32×72</code>, шаг <code>18u</code>, приседание, рампы, лестницы), свет/туман, кнопки/двери на <kbd>E</kbd>, стрельба по <code>func_breakable</code> и NPC на ЛКМ, фонарик <kbd>F</kbd>, <code>Noclip</code> на <kbd>N</kbd>, респавн <kbd>R</kbd>.</li>
           <li><b>Мод / Игра:</b> создаёт отдельную директорию в <code>steamapps/sourcemods</code> с настроенным <code>gameinfo.txt</code> (подключение <code>bin</code> и VPK базовой игры), <code>cfg/chapter1.cfg</code>, списком карт проекта и генератором простых <code>.vmt</code> материалов.</li>
           <li><b>Сеть (Co-op):</b> при подключении и переподключении клиента используется изолированный экземпляр <code>Y.Doc</code>, исключающий удаление объектов комнаты; предыдущая локальная сцена сохраняется в «Историю».</li>
         </ul>
@@ -452,6 +470,7 @@ File / Build: Ctrl+N New   Ctrl+O Open   Ctrl+S Save   Ctrl+E Export VMF
           <li><b>Geometry:</b> <kbd>B</kbd> drags new blocks on the active grid plane (or top faces in 3D). <kbd>R</kbd> enables 6 per-face handles to pull one side of a brush or multi-brush selection while keeping the opposite side anchored.</li>
           <li><b>CSG &amp; Generators:</b> overlap a wall with a box and press <b>Carve</b> (<kbd>Ctrl+Shift+X</kbd>) for axis-aligned box subtraction. Inspector includes Hollow (closed, courtyard, corridor), Stairs (+ playerclip wedge), Arch, Split X/Y/Z, and linear Array.</li>
           <li><b>Groups &amp; Brush Entities:</b> <kbd>Ctrl+G</kbd> binds brushes into a group. Grouped brushes sharing a brush entity class export into a single multi-solid VMF entity.</li>
+          <li><b>Built-in Playtest (F6):</b> instant FPS test without Steam or vbsp — Source player hull (<code>32×32×72</code>, <code>18u</code> step, crouch, ramps, ladders), lights/fog, <kbd>E</kbd> buttons/doors, LMB hitscan vs <code>func_breakable</code>/NPCs, <kbd>F</kbd> flashlight, <kbd>N</kbd> noclip, <kbd>R</kbd> respawn.</li>
           <li><b>Mod / Game:</b> scaffolds a sourcemod directory with <code>gameinfo.txt</code> (mounting base game <code>gamebin</code> and VPKs), chapter configs, map list, and basic <code>.vmt</code> generator.</li>
           <li><b>Network:</b> joining and reconnecting swaps to a fresh <code>Y.Doc</code> instance before applying the host snapshot, preventing CRDT tombstone wipes.</li>
         </ul>

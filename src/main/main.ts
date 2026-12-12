@@ -33,11 +33,19 @@ import type {
 // ---------- window ----------
 
 function createWindow(): void {
+  const iconCandidates = [
+    join(__dirname, '../../build/icon.ico'),
+    join(__dirname, '../../build/icon.png'),
+    join(app.getAppPath(), 'build/icon.ico'),
+    join(app.getAppPath(), 'build/icon.png')
+  ];
+  const icon = iconCandidates.find((p) => existsSync(p));
   const win = new BrowserWindow({
     width: 1560,
     height: 940,
-    backgroundColor: '#1d1d1d',
-    title: 'SrcCoop Blockout Studio',
+    backgroundColor: '#1a1a1a',
+    title: 'SrcCoop Blockout',
+    ...(icon ? { icon } : {}),
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
       contextIsolation: true,

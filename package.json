@@ -13,6 +13,7 @@
     "build": "npm run build:main && npm run build:renderer",
     "start": "npm run build && electron .",
     "dist": "npm run build && electron-builder --win portable --x64 --publish never",
+    "dist:zip": "npm run build && electron-builder --win zip --x64 --publish never",
     "test": "tsx scripts/test.ts"
   },
   "dependencies": {
@@ -33,15 +34,22 @@
   "build": {
     "appId": "dev.srcoop.blockout",
     "productName": "SrcCoop Blockout",
+    "copyright": "Copyright (c) 2026 SrcCoop",
     "npmRebuild": false,
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "dist/**",
+      "build/icon.png",
+      "build/icon.ico",
       "package.json"
     ],
     "win": {
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": true,
+      "requestedExecutionLevel": "asInvoker",
       "target": [
         {
           "target": "portable",
@@ -50,6 +58,9 @@
           ]
         }
       ],
+      "artifactName": "SrcCoop-Blockout-${version}.${ext}"
+    },
+    "portable": {
       "artifactName": "SrcCoop-Blockout-${version}.${ext}"
     }
   }
