@@ -21,14 +21,12 @@ jobs:
             os: windows-latest
             script: dist
             artifact: srcoop-blockout-windows
-            path: release/*.exe
+            path: 'release/*.exe'
           - name: linux
             os: ubuntu-latest
             script: dist:linux
             artifact: srcoop-blockout-linux
-            path: |
-              release/*.AppImage
-              release/*.tar.gz
+            path: 'release/*-linux-*'
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
@@ -53,11 +51,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: srcoop-blockout-*
+          pattern: 'srcoop-blockout-*'
           path: release
           merge-multiple: true
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
-          files: relea
-          se/*
+          files: 'release/*'
