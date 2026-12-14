@@ -84,10 +84,11 @@ npm run start
 
 - `npm run start` — сборка и запуск Electron.
 - `npm run dist` — portable `.exe` для Windows x64 в папке `release/`.
-- `npm run dist:zip` — чистый `.zip` архив в `release/`.
+- `npm run dist:zip` — чистый `.zip` архив для Windows в `release/`.
+- `npm run dist:linux` — сборка для Linux x64: `.AppImage` и `.tar.gz` в `release/` (собирать на Linux; в GitHub Actions это делается автоматически).
 - `npm test` — прогон встроенных тестов (геометрия, срез плоскостью, поворот, рельеф, FGD, VMF туда-обратно, переподключение в коопе).
 
-Сборка настроена под Windows. Поиск Steam в коде знает и пути Linux (`~/.steam`), но готовая упаковка рассчитана на Windows x64.
+Упаковка настроена под Windows x64 (portable `.exe`) и Linux x64 (`.AppImage`, `.tar.gz`). Поиск Steam в коде знает пути обоих систем, включая `~/.steam` на Linux. Если AppImage не запускается из-за `libfuse2`, установите его (`sudo apt install libfuse2`) или распакуйте `.tar.gz`; на Ubuntu 24.04+ при ошибке песочницы Chromium запускайте с флагом `--no-sandbox`.
 
 ### 1.5. Первый запуск и выбор игры
 

@@ -11,8 +11,9 @@ npm install
 npm run typecheck
 npm test             # геометрия, срез плоскостью, 3D-поворот, dispinfo, FGD, VMF round-trip, Co-op реконнект
 npm run start        # сборка + запуск Electron
-npm run dist         # portable .exe в release/ (с валидной Win32-иконкой assets/icon.ico)
-npm run dist:zip     # чистый .zip архив в release/
+npm run dist         # Windows: portable .exe в release/ (с валидной Win32-иконкой assets/icon.ico)
+npm run dist:zip     # Windows: чистый .zip архив в release/
+npm run dist:linux   # Linux x64: .AppImage и .tar.gz в release/
 ```
 
 ## Что нового в v0.5.0
