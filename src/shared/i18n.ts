@@ -3,6 +3,8 @@ export type Lang = 'ru' | 'en';
 const DICT: Record<string, [string, string]> = {
   // Top bar & Tool strip [en, ru]
   'tb.studio': ['Mod / Game', 'Мод / Игра'],
+  'tb.graph': ['Graph', 'Граф'],
+  'tb.lib': ['Library', 'Библиотека'],
   'tb.new': ['New', 'Новая'],
   'tb.open': ['Open', 'Открыть'],
   'tb.import': ['Import VMF', 'Импорт VMF'],

@@ -1,0 +1,415 @@
+/* Run with: npx tsx scripts/test-tools.ts  — text map format, logic graph, VPK/VTF/asset tools. No Electron, no Three, no Yjs. */
+import { looksLikeTextMap, parseTextMap, serializeTextMap } from '../src/shared/textmap';
+import { checkScene } from '../src/shared/check';
+import {
+  appendRow,
+  buildGraph,
+  editRow,
+  layoutGraph,
+  renameTargetInText,
+  splitLines,
+  traceCascade,
+  uniqueName
+} from '../src/shared/logicgraph';
+import { PREFABS } from '../src/shared/prefabs';
+import { normalizeScene } from '../src/shared/scene';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AssetStore, resolveSearchPaths } from '../src/main/assets';
+import { VpkArchive } from '../src/main/vpk';
+import { parseKv, parseVmt } from '../src/shared/kv';
+import { Brush, ENTITY_DEFS, Entity, fromSource, MATERIALS, V3 } from '../src/shared/types';
+import { decodeVtf, imageSize } from '../src/shared/vtf';
+
+let failed = 0;
+let passed = 0;
+function ok(cond: boolean, msg: string): void {
+  if (cond) passed++;
+  else {
+    failed++;
+    console.error('  FAIL:', msg);
+  }
+}
+const near = (a: number, b: number, tol = 1e-6): boolean => Math.abs(a - b) <= tol;
+
+/** True when a Source-space point lies inside any brush (box shapes only). */
+function covers(brushes: Brush[], p: [number, number, number]): boolean {
+  const t = fromSource(p as V3);
+  return brushes.some((b) => b.shape === 'box' && [0, 1, 2].every((i) => t[i] > b.pos[i] - b.size[i] / 2 + 1e-6 && t[i] < b.pos[i] + b.size[i] / 2 - 1e-6));
+}
+
+// ============================================================ Text map format
+console.log('Text map format + instruction file');
+{
+  const doc = readFileSync(join(process.cwd(), 'AI_INSTRUCTIONS.md'), 'utf8');
+  const blocks = [...doc.slice(doc.indexOf('## Example')).matchAll(/```srcoop\n([\s\S]*?)```/g)].map((x) => x[1]);
+  ok(blocks.length === 2, `instruction file carries two examples (${blocks.length})`);
+  const r = parseTextMap(blocks[0]);
+  ok(r.errors.length === 0, `first example parses without errors (${r.errors.join('; ')})`);
+  ok(r.warnings.length === 0, `example has no warnings (${r.warnings.join('; ')})`);
+  ok(r.brushes.length === 8 + 8 + 2, `example makes 18 brushes (got ${r.brushes.length})`);
+  ok(r.entities.length === 3, `example makes 3 point entities (got ${r.entities.length})`);
+  const btn = r.brushes.find((b) => b.ent?.classname === 'func_button');
+  ok(btn?.ent?.outputs === 'OnPressed,door_a,Open,,0,-1', `button got its output (${btn?.ent?.outputs})`);
+  ok(r.brushes.find((b) => b.ent?.classname === 'func_door')?.ent?.props.movedir === '-90 0 0', 'door keyvalues are kept (movedir)');
+  ok(r.brushes.find((b) => b.ent?.classname === 'func_door')?.ent?.props.targetname === 'door_a', 'name= became targetname');
+
+  // geometry: doorway is open, wall beside it and lintel above it are solid
+  const walls = r.brushes.filter((b) => !b.ent);
+  ok(!covers(walls, [0, 248, 50]), 'doorway in A north wall is open at (0,248,50)');
+  ok(covers(walls, [100, 248, 50]), 'wall beside the doorway is solid');
+  ok(covers(walls, [0, 248, 150]), 'lintel above the doorway is solid');
+  ok(covers(walls, [0, 0, -8]), 'floor slab is solid (z -16..0)');
+  ok(!covers(walls, [0, 0, 8]), 'room interior is empty');
+  ok(!covers(walls, [0, 264, 50]), 'matching hole in room B south wall is open');
+
+  // sealed: the editor's own leak check finds no leak for the example
+  const issues = checkScene(normalizeScene({ brushes: r.brushes, entities: r.entities }));
+  ok(!issues.some((i) => /leak/i.test(i.text) && i.level === 'error'), `example is sealed (${issues.filter((i) => i.level === 'error').map((i) => i.text).join('; ')})`);
+
+  // second example: logic puzzle
+  const r2x = parseTextMap(blocks[1]);
+  ok(r2x.errors.length === 0 && r2x.warnings.length === 0, `logic example parses cleanly (${[...r2x.errors, ...r2x.warnings].join('; ')})`);
+  ok(r2x.brushes.length === 8 + 8 + 3 && r2x.entities.length === 4, `logic example makes 19 brushes and 4 entities (${r2x.brushes.length}/${r2x.entities.length})`);
+  const sc2 = normalizeScene({ brushes: r2x.brushes, entities: r2x.entities });
+  ok(!checkScene(sc2).some((i) => i.level === 'error'), `logic example passes the map check (${checkScene(sc2).filter((i) => i.level === 'error').map((i) => i.text).join('; ')})`);
+  const g2 = buildGraph(sc2);
+  ok(g2.issues.length === 0 && g2.edges.length === 3, `logic example graph: 3 links, no issues (${g2.edges.length}, ${g2.issues.map((i) => i.text).join('; ')})`);
+  ok(g2.edges.filter((e) => e.conn.input === 'Add' && e.once).length === 2, 'both buttons add to the counter once');
+
+  // coordinate conversion
+  const one = parseTextMap('brush 0 0 0 64 32 16 DEV/GRAYGRID');
+  const b = one.brushes[0];
+  ok(b && near(b.pos[0], 32) && near(b.pos[1], 8) && near(b.pos[2], -16), `brush centre converted to Three space (${b?.pos})`);
+  ok(b && near(b.size[0], 64) && near(b.size[1], 16) && near(b.size[2], 32), `brush size converted (${b?.size})`);
+  ok(b?.material === 'DEV/GRAYGRID', 'bare material token accepted');
+
+  // robustness
+  const dirty = parseTextMap('Here you go:\n```srcoop\nbrush 0 0 0 64 64 16\nfoo bar\nbrush 1 2\nent light 0 0 64\nOnTrigger,x,Open\n```\nEnjoy!');
+  ok(dirty.brushes.length === 1 && dirty.entities.length === 1, 'fenced answer with chatter is parsed');
+  ok(dirty.errors.length === 1 && dirty.warnings.length >= 1, 'bad lines are reported, not fatal');
+  ok(looksLikeTextMap('```\nroom 0 0 0 256 256 128\n```') && !looksLikeTextMap('hello world') && !looksLikeTextMap('{"srcoop":2}'), 'looksLikeTextMap detects the format');
+  ok(parseTextMap('room 0 0 0 20 20 20').errors.length === 1, 'room that is too small for its walls is an error');
+
+  // brush entity groups share one entity
+  const g = parseTextMap('bent func_door 0 0 0 32 8 64 group=d name=dd speed=200\nbent func_door 32 0 0 64 8 64 group=d\nout OnOpen,x,Kill,,0,1');
+  ok(g.brushes.length === 2 && g.brushes[0].group === g.brushes[1].group, 'grouped bent lines share a group');
+  ok(g.brushes[1].ent?.props.targetname === 'dd' && g.brushes.every((x) => x.ent?.outputs === 'OnOpen,x,Kill,,0,1'), 'group members share keyvalues and outputs');
+
+  // stairs / ramp / prefab
+  const st = parseTextMap('stairs 0 0 0 128 64 64 dir=+x step=16 clip=1');
+  ok(st.brushes.length === 4 + 1 && st.brushes.at(-1)?.material === 'TOOLS/TOOLSPLAYERCLIP', `stairs with clip: 4 steps + ramp (${st.brushes.length})`);
+  const rp = parseTextMap('ramp 0 0 0 64 64 32 dir=-y');
+  ok(rp.brushes[0].shape === 'wedge3', 'ramp dir=-y → wedge3');
+  const pid = PREFABS[0].id;
+  const pf = parseTextMap(`prefab ${pid} 512 0 0`);
+  ok(pf.errors.length === 0 && pf.brushes.length + pf.entities.length > 0, 'prefab command inserts a built-in prefab');
+  ok(parseTextMap('prefab nope 0 0 0').errors.length === 1, 'unknown prefab is an error');
+
+  // roundtrip through the serializer
+  const text = serializeTextMap(r.brushes, r.entities);
+  const r2 = parseTextMap(text);
+  ok(r2.errors.length === 0, `serialized text parses (${r2.errors.join('; ')})`);
+  ok(r2.brushes.length === r.brushes.length && r2.entities.length === r.entities.length, `roundtrip keeps counts (${r2.brushes.length}/${r2.entities.length})`);
+  const sameGeom = r.brushes.every((a) => r2.brushes.some((c) => [0, 1, 2].every((i) => near(a.pos[i], c.pos[i], 0.01) && near(a.size[i], c.size[i], 0.01))));
+  ok(sameGeom, 'roundtrip keeps every brush position and size');
+  const btn2 = r2.brushes.find((x) => x.ent?.classname === 'func_button');
+  ok(btn2?.ent?.outputs === 'OnPressed,door_a,Open,,0,-1', 'roundtrip keeps outputs');
+
+  // the single instruction file must describe everything the parser and the editor really have
+  const line = (re: string): boolean => new RegExp(`^- ${re}( \\[brush\\])?( \\||$)`, 'm').test(doc);
+  const missingClasses = Object.keys(ENTITY_DEFS).filter((c) => !line(c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  ok(missingClasses.length === 0, `AI_INSTRUCTIONS.md lists every entity class (missing: ${missingClasses.join(', ')})`);
+  const stale = [...doc.matchAll(/^- ([a-z_0-9]+)( \[brush\])? \|/gm)].map((x) => x[1]).filter((c) => !ENTITY_DEFS[c]);
+  ok(stale.length === 0, `AI_INSTRUCTIONS.md lists no class the editor does not have (stale: ${stale.join(', ')})`);
+  ok(PREFABS.every((p) => doc.includes(`- ${p.id}:`)), 'AI_INSTRUCTIONS.md lists every prefab id');
+  ok(MATERIALS.every((m) => doc.includes(m)), 'AI_INSTRUCTIONS.md lists every built-in material');
+  ok(['brush ', 'room ', 'wall ', 'stairs ', 'ramp ', 'ent ', 'bent ', 'out ', 'prefab '].every((c) => new RegExp(`^${c}`, 'm').test(doc)), 'AI_INSTRUCTIONS.md documents every command');
+  ok(doc.includes('## How to work') && !doc.includes('## Current map') && !doc.includes('## Your task'), 'the file is self-contained (no map-specific sections)');
+}
+
+// ============================================================ Logic graph
+console.log('Logic graph');
+{
+  const ent = (id: string, classname: string, props: Record<string, string>, outputs = ''): Entity => ({ id, classname, pos: [0, 0, 0], size: [16, 16, 16], props, outputs });
+  const scene = {
+    brushes: [] as Brush[],
+    entities: [
+      ent('t', 'logic_auto', {}, 'OnMapSpawn,relay,Trigger,,1.5,1'),
+      ent('r', 'logic_relay', { targetname: 'relay' }, 'OnTrigger,door*,Open,,0.5,-1\nOnTrigger,ghost,Kill,,0,1\nOnTrigger,!activator,Kill'),
+      ent('d1', 'func_door', { targetname: 'door_a' }, 'OnOpen,lamp,TurnOn,,0,1'),
+      ent('d2', 'func_door', { targetname: 'door_b' }),
+      ent('l', 'light', { targetname: 'lamp' }),
+      ent('x', 'logic_relay', { targetname: 'loop_a' }, 'OnTrigger,loop_b,Trigger,,0,-1'),
+      ent('y', 'logic_relay', { targetname: 'loop_b' }, 'OnTrigger,loop_a,Trigger,,0,-1'),
+      ent('p', 'logic_relay', { targetname: 'tick_a' }, 'OnTrigger,tick_b,Trigger,,1,-1'),
+      ent('q', 'logic_relay', { targetname: 'tick_b' }, 'OnTrigger,tick_a,Trigger,,1,-1'),
+      ent('lonely', 'info_target', { targetname: 'nothing' })
+    ]
+  };
+  const g = buildGraph(scene);
+  const ids = [...g.nodes.keys()];
+  ok(!g.nodes.has('lonely'), 'isolated entities are hidden by default');
+  ok(buildGraph(scene, { includeIsolated: true }).nodes.has('lonely'), 'includeIsolated shows named isolated entities');
+  ok(buildGraph(scene, { alwaysIds: ['lonely'] }).nodes.has('lonely'), 'alwaysIds keeps the selected node');
+  const wild = g.edges.filter((e) => e.from === 'r' && e.conn.target === 'door*');
+  ok(wild.length === 2 && wild.every((e) => e.wildcard), 'wildcard target fans out to both doors');
+  ok(g.edges.some((e) => e.to === 'missing:ghost' && e.level === 'error'), 'unknown target is an error edge');
+  ok(g.nodes.get('missing:ghost')?.kind === 'missing', 'missing target gets a ghost node');
+  ok(ids.includes('special:!activator'), 'special targets get a node');
+  ok(g.issues.some((i) => i.level === 'error' && i.text.includes('ghost')), 'missing target is listed in issues');
+  const instant = g.edges.filter((e) => e.from === 'x' || e.from === 'y');
+  ok(instant.every((e) => e.inCycle && e.level === 'warn'), 'zero-delay unlimited loop is flagged as warning');
+  ok(g.issues.some((i) => i.level === 'warn' && /Instant loop/.test(i.text)), 'instant loop appears in issues');
+  const tick = g.edges.filter((e) => e.from === 'p' || e.from === 'q');
+  ok(tick.every((e) => e.inCycle && e.level !== 'warn'), 'delayed loop is only informational');
+  ok(!g.edges.filter((e) => e.from === 't').some((e) => e.inCycle), 'non-loop edges are not marked');
+  ok(g.edges.find((e) => e.from === 't')?.once === true && near(g.edges.find((e) => e.from === 't')!.delay, 1.5), 'delay and refires are parsed');
+  ok(g.edges.find((e) => e.conn.input === 'Open')?.level === 'ok', 'known input on known class is ok');
+
+  const hint = buildGraph({ brushes: [], entities: [ent('a', 'func_door', { targetname: 'dd' }, 'OnOpen,zz,Explode'), ent('b', 'npc_zombie', { targetname: 'zz' })] });
+  ok(hint.edges[0].level === 'hint', 'unknown input on a class with a known list is only a hint');
+
+  // layout
+  const lay = layoutGraph(g);
+  const boxes = [...lay.entries()];
+  let overlap = false;
+  for (let i = 0; i < boxes.length; i++)
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i][1];
+      const b = boxes[j][1];
+      if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) overlap = true;
+    }
+  ok(!overlap, 'layout has no overlapping nodes');
+  ok(lay.get('t')!.x < lay.get('r')!.x && lay.get('r')!.x < lay.get('d1')!.x && lay.get('d1')!.x < lay.get('l')!.x, 'layers run left to right along the flow');
+  ok([...g.nodes.keys()].every((id) => lay.has(id)), 'every node gets a position');
+
+  // trace
+  const tr = traceCascade(g, 't');
+  const names = tr.map((s) => `${s.to}:${s.input}@${s.t}`);
+  ok(names[0] === 'r:Trigger@1.5', `trace starts with relay trigger at 1.5s (${names[0]})`);
+  ok(tr.some((s) => s.to === 'd1' && s.input === 'Open' && near(s.t, 2)), 'relay → door Open after 0.5s more');
+  ok(tr.some((s) => s.to === 'l' && s.input === 'TurnOn'), 'door Open → OnOpen → lamp TurnOn is followed');
+  ok(traceCascade(g, 'x').length < 200, 'instant loops do not blow the trace up');
+
+  // line-safe editing
+  const text = '// comment\nOnTrigger,a,Open,,0,-1\nbroken line\nOnTrigger,b,Close,,2,1\n';
+  ok(splitLines(text).filter((l) => l.rowIdx >= 0).length === 2, 'splitLines indexes only valid rows');
+  const edited = editRow(text, 1, { output: 'OnTrigger', target: 'c', input: 'Close', param: '', delay: '2', refires: '1' });
+  ok(edited.includes('// comment') && edited.includes('broken line') && edited.includes('OnTrigger,c,Close,,2,1'), 'editRow keeps comments and broken lines');
+  ok(!editRow(text, 0, null).includes('OnTrigger,a,Open') && editRow(text, 0, null).includes('OnTrigger,b,Close'), 'editRow(null) deletes only that row');
+  ok(appendRow('', { output: 'O', target: 't', input: 'I', param: '', delay: '0', refires: '-1' }) === 'O,t,I,,0,-1', 'appendRow on empty text');
+  ok(renameTargetInText('OnTrigger,Door,Open\nOnTrigger,other,Open', 'door', 'new').startsWith('OnTrigger,new,Open'), 'rename retargets case-insensitively');
+  ok(uniqueName('relay', ['relay', 'relay_2']) === 'relay_3' && uniqueName('x', []) === 'x', 'uniqueName');
+
+  // real prefab graph builds without errors
+  const doorBtn = PREFABS.find((p) => p.id === 'door_button')!.build();
+  const pg = buildGraph({ brushes: doorBtn.brushes, entities: doorBtn.entities });
+  ok(pg.edges.length >= 1 && !pg.issues.some((i) => i.level === 'error'), 'door+button prefab: connected graph, no errors');
+  ok(pg.nodes.size === 2, `door+button prefab has 2 nodes (${pg.nodes.size})`);
+}
+
+
+// ============================================================ KeyValues / VMT
+console.log('KeyValues');
+{
+  const kv = parseKv('"GameInfo"\n{\n  game "My Mod" // comment\n  FileSystem { SearchPaths { Game |gameinfo_path|. \n game+mod "hl2/hl2_misc.vpk" [$WIN32] } }\n}');
+  ok(kv.length === 1 && kv[0][0] === 'GameInfo', 'root key');
+  const body = kv[0][1] as [string, any][];
+  ok(body.find((p) => p[0] === 'game')?.[1] === 'My Mod', 'quoted value with trailing comment');
+  const sp = (((body.find((p) => p[0] === 'FileSystem')![1] as any[]).find((p) => p[0] === 'SearchPaths')![1]) as [string, string][]);
+  ok(sp.length === 2 && sp[0][1] === '|gameinfo_path|.' && sp[1][1] === 'hl2/hl2_misc.vpk', 'duplicate keys and conditionals survive');
+  const v = parseVmt('"LightmappedGeneric" { "$basetexture" "Concrete\\ConcreteFloor001a" "$surfaceprop" "concrete" }');
+  ok(v?.shader === 'lightmappedgeneric' && v.params['$basetexture'] === 'Concrete\\ConcreteFloor001a', 'vmt params are lower-cased keys');
+  const patch = parseVmt('"patch" { "include" "materials/a/b.vmt" "replace" { "$color" "[1 0 0]" } }');
+  ok(patch?.include === 'materials/a/b.vmt' && patch.params['$color'] === '[1 0 0]', 'patch include and replace block');
+}
+
+// ============================================================ VTF
+console.log('VTF');
+function vtfBuf(w: number, h: number, fmt: number, mips: Buffer[]): Uint8Array {
+  const head = Buffer.alloc(80);
+  head.write('VTF\0', 0, 'latin1');
+  head.writeUInt32LE(7, 4);
+  head.writeUInt32LE(2, 8);
+  head.writeUInt32LE(80, 12);
+  head.writeUInt16LE(w, 16);
+  head.writeUInt16LE(h, 18);
+  head.writeUInt16LE(1, 24);
+  head.writeInt32LE(fmt, 52);
+  head[56] = mips.length;
+  head.writeInt32LE(-1, 57);
+  head.writeUInt16LE(1, 63);
+  return new Uint8Array(Buffer.concat([head, ...mips.slice().reverse()])); // smallest mip first
+}
+const dxt1Solid = (w: number, h: number, c565: number): Buffer => {
+  const n = Math.max(1, w >> 2) * Math.max(1, h >> 2);
+  const b = Buffer.alloc(n * 8);
+  for (let i = 0; i < n; i++) b.writeUInt16LE(c565, i * 8);
+  return b;
+};
+{
+  // 256x128 DXT1, mips: red, green, blue, ... only the first three matter
+  const mips = [dxt1Solid(256, 128, 0xf800), dxt1Solid(128, 64, 0x07e0), dxt1Solid(64, 32, 0x001f), dxt1Solid(32, 16, 0xffff), dxt1Solid(16, 8, 0), dxt1Solid(8, 4, 0), dxt1Solid(4, 2, 0), dxt1Solid(2, 1, 0), dxt1Solid(1, 1, 0)];
+  const t = decodeVtf(vtfBuf(256, 128, 13, mips), 128)!;
+  ok(t && t.w === 128 && t.h === 64, `DXT1 picks the 128-wide mip (${t?.w}x${t?.h})`);
+  ok(t && t.data[0] === 0 && t.data[1] >= 250 && t.data[2] === 0 && t.data[3] === 255, 'DXT1 colour of that mip is green');
+  const small = decodeVtf(vtfBuf(256, 128, 13, mips), 64)!;
+  ok(small.w === 64 && small.data[2] >= 250 && small.data[0] === 0, 'smaller request picks the blue mip');
+
+  // 512x512 BGR888: full size larger than maxDim gets downscaled
+  const bgr = (w: number, h: number, r: number, g: number, b: number): Buffer => {
+    const x = Buffer.alloc(w * h * 3);
+    for (let i = 0; i < w * h; i++) x.set([b, g, r], i * 3);
+    return x;
+  };
+  const big = decodeVtf(vtfBuf(512, 512, 3, [bgr(512, 512, 10, 20, 30)]), 128)!;
+  ok(big.w === 128 && big.h === 128 && big.data[0] === 10 && big.data[1] === 20 && big.data[2] === 30, 'BGR888 is decoded and downscaled to 128');
+
+  // DXT5 with alpha 100 everywhere (a0=200, a1=100, index 1)
+  const blk = Buffer.alloc(16);
+  blk[0] = 200;
+  blk[1] = 100;
+  let bits = 0n;
+  for (let i = 0; i < 16; i++) bits |= 1n << BigInt(3 * i);
+  for (let k = 0; k < 6; k++) blk[2 + k] = Number((bits >> BigInt(8 * k)) & 0xffn);
+  blk.writeUInt16LE(0xf800, 8);
+  const d5 = decodeVtf(vtfBuf(4, 4, 15, [blk]), 128)!;
+  ok(d5.data[3] === 100 && d5.data[0] >= 250, `DXT5 alpha block (${d5?.data[3]})`);
+
+  // RGBA8888 4x4 and BGRA8888
+  const rgba = Buffer.alloc(64);
+  for (let i = 0; i < 16; i++) rgba.set([1, 2, 3, 4], i * 4);
+  const r0 = decodeVtf(vtfBuf(4, 4, 0, [rgba]))!;
+  ok(r0.data[0] === 1 && r0.data[1] === 2 && r0.data[2] === 3 && r0.data[3] === 4, 'RGBA8888 order');
+  const b0 = decodeVtf(vtfBuf(4, 4, 12, [rgba]))!;
+  ok(b0.data[0] === 3 && b0.data[2] === 1 && b0.data[3] === 4, 'BGRA8888 order');
+
+  ok(decodeVtf(new Uint8Array([1, 2, 3])) === null, 'garbage is rejected');
+  ok(decodeVtf(vtfBuf(4, 4, 24, [Buffer.alloc(128)])) === null, 'HDR formats are reported as unsupported');
+  ok(imageSize(13, 1, 1) === 8 && imageSize(15, 8, 8) === 64 && imageSize(3, 2, 2) === 12, 'imageSize');
+}
+
+// ============================================================ VPK + search paths + asset store
+console.log('VPK & assets');
+function buildVpk(dir: string, name: string, files: { path: string; data: Buffer; preload?: number; embedded?: boolean }[]): void {
+  const byExt = new Map<string, Map<string, { name: string; f: (typeof files)[0] }[]>>();
+  for (const f of files) {
+    const slash = f.path.lastIndexOf('/');
+    const d = slash < 0 ? ' ' : f.path.slice(0, slash);
+    const file = f.path.slice(slash + 1);
+    const dot = file.lastIndexOf('.');
+    const ext = dot < 0 ? ' ' : file.slice(dot + 1);
+    const nm = dot < 0 ? file : file.slice(0, dot);
+    if (!byExt.has(ext)) byExt.set(ext, new Map());
+    const dm = byExt.get(ext)!;
+    if (!dm.has(d)) dm.set(d, []);
+    dm.get(d)!.push({ name: nm, f });
+  }
+  const tree: Buffer[] = [];
+  const z = Buffer.from([0]);
+  const archive: Buffer[] = [];
+  const embedded: Buffer[] = [];
+  let archOff = 0;
+  let embOff = 0;
+  for (const [ext, dm] of byExt) {
+    tree.push(Buffer.from(ext), z);
+    for (const [d, list] of dm) {
+      tree.push(Buffer.from(d), z);
+      for (const { name: nm, f } of list) {
+        const pre = Math.min(f.preload ?? 0, f.data.length);
+        const rest = f.data.subarray(pre);
+        const e = Buffer.alloc(18);
+        e.writeUInt32LE(0, 0);
+        e.writeUInt16LE(pre, 4);
+        e.writeUInt16LE(f.embedded ? 0x7fff : 0, 6);
+        e.writeUInt32LE(f.embedded ? embOff : archOff, 8);
+        e.writeUInt32LE(rest.length, 12);
+        e.writeUInt16LE(0xffff, 16);
+        tree.push(Buffer.from(nm), z, e, f.data.subarray(0, pre));
+        if (f.embedded) (embedded.push(rest), (embOff += rest.length));
+        else (archive.push(rest), (archOff += rest.length));
+      }
+      tree.push(z);
+    }
+    tree.push(z);
+  }
+  tree.push(z);
+  const t = Buffer.concat(tree);
+  const head = Buffer.alloc(28);
+  head.writeUInt32LE(0x55aa1234, 0);
+  head.writeUInt32LE(2, 4);
+  head.writeUInt32LE(t.length, 8);
+  writeFileSync(join(dir, `${name}_dir.vpk`), Buffer.concat([head, t, ...embedded]));
+  if (archive.length) writeFileSync(join(dir, `${name}_000.vpk`), Buffer.concat(archive));
+}
+
+const tmp = mkdtempSync(join(tmpdir(), 'srcoop-assets-'));
+try {
+  const root = join(tmp, 'SDK Base');
+  const hl2 = join(root, 'hl2');
+  const mod = join(tmp, 'sourcemods', 'mygame');
+  mkdirSync(hl2, { recursive: true });
+  mkdirSync(join(mod, 'materials', 'srcoop'), { recursive: true });
+  mkdirSync(join(mod, 'models'), { recursive: true });
+
+  const mdl = Buffer.alloc(200);
+  mdl.write('IDST', 0, 'latin1');
+  [-16, -16, 0, 16, 16, 72].forEach((v, i) => mdl.writeFloatLE(v, 104 + i * 4));
+  const tex = vtfBuf(256, 256, 13, [dxt1Solid(256, 256, 0xf800), dxt1Solid(128, 128, 0x07e0), dxt1Solid(64, 64, 0x001f), dxt1Solid(32, 32, 0), dxt1Solid(16, 16, 0), dxt1Solid(8, 8, 0), dxt1Solid(4, 4, 0), dxt1Solid(2, 2, 0), dxt1Solid(1, 1, 0)]);
+  const wav = Buffer.from('RIFF....WAVEfmt demo-sound-bytes');
+  buildVpk(hl2, 'test', [
+    { path: 'materials/concrete/wall1.vmt', data: Buffer.from('"LightmappedGeneric"\n{\n"$basetexture" "Concrete/Wall1"\n}'), preload: 10 },
+    { path: 'materials/concrete/wall1.vtf', data: Buffer.from(tex) },
+    { path: 'materials/glass/pane.vmt', data: Buffer.from('"patch" { "include" "materials/concrete/wall1.vmt" "replace" { "$color" "[1 1 1]" } }') },
+    { path: 'models/props/barrel.mdl', data: mdl },
+    { path: 'models/props/barrel.dx90.vtx', data: Buffer.from('x') },
+    { path: 'sound/ambient/hum.wav', data: wav, embedded: true },
+    { path: 'scripts/ignored.txt', data: Buffer.from('x') }
+  ]);
+  writeFileSync(join(mod, 'gameinfo.txt'), '"GameInfo"\n{\n game "t"\n FileSystem\n {\n  SearchPaths\n  {\n   Game |gameinfo_path|.\n   Game |all_source_engine_paths|hl2/test.vpk\n   Game |all_source_engine_paths|hl2/missing.vpk\n   platform |all_source_engine_paths|platform/platform_misc.vpk\n   Game |gameinfo_path|addons/*\n  }\n }\n}');
+  writeFileSync(join(mod, 'materials', 'srcoop', 'blue.vmt'), '"VertexLitGeneric" { "$basetexture" "concrete/wall1" "$color" "[0 0 1]" }');
+  writeFileSync(join(mod, 'models', 'mine.mdl'), mdl);
+
+  // raw reader
+  const v = new VpkArchive(join(hl2, 'test_dir.vpk'));
+  ok(v.has('materials/concrete/wall1.vmt') && v.entries.size === 7, `vpk lists every file (${v.entries.size})`);
+  ok(v.read('materials/concrete/wall1.vmt')!.toString().startsWith('"LightmappedGeneric"'), 'vpk read with preload bytes + archive data');
+  ok(v.read('sound/ambient/hum.wav')!.equals(wav), 'vpk read of data embedded in the _dir file');
+  ok(v.read('MATERIALS/Concrete/WALL1.vmt', 4)!.length === 4, 'maxBytes limit and case-insensitive lookup');
+  ok(v.read('nope.txt') === null, 'missing file is null');
+  ok(new VpkArchive(join(hl2, 'test_dir.vpk'), (p) => p.endsWith('.wav')).entries.size === 1, 'keep() filters while parsing');
+
+  // search paths
+  const sp = resolveSearchPaths(readFileSync(join(mod, 'gameinfo.txt'), 'utf8'), mod, [root]);
+  ok(sp[0].kind === 'dir' && sp[0].path === mod, 'mod folder is searched first');
+  ok(sp.some((p) => p.kind === 'vpk' && p.path.endsWith('test_dir.vpk')), '|all_source_engine_paths| vpk resolves to the _dir file');
+  ok(!sp.some((p) => p.path.includes('missing')) && !sp.some((p) => p.path.includes('*')), 'missing archives and wildcards are skipped');
+  const fb = resolveSearchPaths(null, mod, [root]);
+  ok(fb.some((p) => p.kind === 'vpk' && p.path.endsWith('test_dir.vpk')) && fb.some((p) => p.path === hl2), 'without gameinfo the base game folders are used');
+
+  // asset store
+  const store = new AssetStore();
+  const idx = store.build(mod, [root]);
+  ok(idx.sources[0].kind === 'mod' && idx.sources.length === 2, `sources: mod + 1 vpk (${idx.sources.length})`);
+  ok(idx.materials.map((m) => m.p).join() === 'concrete/wall1,glass/pane,srcoop/blue', `materials listed and sorted (${idx.materials.map((m) => m.p)})`);
+  ok(idx.materials.find((m) => m.p === 'srcoop/blue')?.s === 0 && idx.materials.find((m) => m.p === 'concrete/wall1')?.s === 1, 'each asset knows its source');
+  ok(idx.models.map((m) => m.p).join() === 'models/mine.mdl,models/props/barrel.mdl', 'models: only .mdl files');
+  ok(idx.sounds.length === 1 && idx.sounds[0].p === 'ambient/hum.wav', 'sounds are listed relative to sound/');
+  const th = store.thumb('concrete/wall1')!;
+  ok(th && th.w === 128 && th.h === 128 && th.data[1] >= 250 && th.data[0] === 0, 'thumbnail decoded from VPK (green mip)');
+  ok(store.thumb('srcoop/blue')?.w === 128, 'loose vmt in the mod resolves its $basetexture from the VPK');
+  ok(store.thumb('glass/pane')?.w === 128, 'patch material follows include');
+  ok(store.thumb('does/not/exist') === null, 'unknown material has no thumbnail');
+  const bb = store.modelBounds('models/props/barrel.mdl')!;
+  ok(bb && bb.min[0] === -16 && bb.max[2] === 72, 'model bounds from the mdl header');
+  ok(store.modelBounds('models/mine.mdl')?.max[0] === 16, 'loose model in the mod works too');
+  ok(store.sound('ambient/hum.wav')!.equals(wav), 'sound bytes');
+  ok(store.has('materials/concrete/wall1.vtf') && !store.has('materials/zzz.vtf'), 'has()');
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

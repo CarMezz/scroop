@@ -5,6 +5,7 @@ import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir, networkInterfaces } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import * as nodePath from 'node:path';
+import { AssetStore } from './assets';
 import { WebSocket, WebSocketServer } from 'ws';
 import * as Y from 'yjs';
 import {
@@ -767,6 +768,8 @@ function hostStart(port: number, password: string, initialUpdate?: Uint8Array): 
 
 const autosavePath = (): string => join(app.getPath('userData'), 'autosave.srcoop.json');
 
+const assetStore = new AssetStore();
+
 function registerIpc(): void {
   const winOf = (sender: Electron.WebContents): BrowserWindow | null => BrowserWindow.fromWebContents(sender);
   const restoreFocus = (w: BrowserWindow | null): void => {
@@ -781,6 +784,20 @@ function registerIpc(): void {
   });
 
   ipcMain.handle('fgd:load', () => loadGameFgds());
+
+  // asset library (materials / models / sounds from the mod and the base game's VPKs)
+  ipcMain.handle('assets:index', () => {
+    const s = loadSettings();
+    if (!s.gameDir) return null;
+    const roots = [...new Set(detectSteam().map((g) => dirname(g.gameDir)))];
+    return assetStore.build(s.gameDir, roots);
+  });
+  ipcMain.handle('assets:thumb', (_e, p: string) => assetStore.thumb(String(p)));
+  ipcMain.handle('assets:model', (_e, p: string) => assetStore.modelBounds(String(p)));
+  ipcMain.handle('assets:sound', (_e, p: string) => {
+    const b = assetStore.sound(String(p));
+    return b ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null;
+  });
 
   ipcMain.handle('file:save', async (e, o: { defaultName: string; filters: FileFilter[]; content: string; path?: string }) => {
     if (o.path) {

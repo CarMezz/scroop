@@ -35,6 +35,8 @@ import {
 import { exportVmf } from '../shared/vmfExporter';
 import { importVmf } from '../shared/vmfImporter';
 import { Collab } from './collab';
+import { initGraphView } from './graphview';
+import { initLibrary } from './library';
 import { PlaytestSession } from './playtest';
 import { Viewport, ViewKind, VIS_CATEGORIES } from './viewport';
 
@@ -552,6 +554,9 @@ async function compile(runOnly = false): Promise<void> {
 
 // ---------- actions ----------
 
+const graphView = initGraphView(vp, openModal, () => refresh(true));
+const library = initLibrary(vp, openModal, () => refresh(true));
+
 const actions: Record<string, () => void> = {
   studio: () => void openStudio(),
   new: () => openModal('new-modal'),
@@ -616,6 +621,8 @@ const actions: Record<string, () => void> = {
   cancelcompile: () => void api?.cancelCompile(),
   runonly: () => void compile(true),
   palette: () => openPalette(),
+  graph: () => graphView.open(),
+  library: () => library.open(),
   net: () => void openNet(),
   settings: () => void openSettings(),
   help: () => openModal('help-modal')
@@ -671,6 +678,14 @@ function populateMaterialSelect(): void {
 }
 populateMaterialSelect();
 matSel.addEventListener('change', () => (vp.drawMaterial = matSel.value));
+
+vp.onTextPaste = (r) => {
+  const ru = getLang() === 'ru';
+  log(`[paste] ${r.inserted ? '' : ru ? 'ничего не вставлено: ' : 'nothing inserted: '}${r.brushes} ${ru ? 'браш.' : 'brushes'}, ${r.entities} ${ru ? 'энтити' : 'entities'}\n`);
+  for (const e of r.errors) log(`  error: ${e}\n`);
+  for (const w of r.warnings.slice(0, 30)) log(`  warning: ${w}\n`);
+  if (r.errors.length || r.warnings.length || !r.inserted) showConsole();
+};
 
 vp.onPickMaterial = (mat) => {
   if (![...matSel.options].some((o) => o.value === mat)) {
@@ -838,6 +853,14 @@ window.addEventListener('keydown', (e) => {
   } else if (e.code === 'F5') {
     e.preventDefault();
     void compile(false);
+  } else if (e.code === 'F7') {
+    e.preventDefault();
+    if (graphView.isOpen()) $('graph-modal').hidden = true;
+    else graphView.open();
+  } else if (e.code === 'F8') {
+    e.preventDefault();
+    if (library.isOpen()) $('library-modal').hidden = true;
+    else library.open();
   } else if (e.code === 'F6') {
     e.preventDefault();
     if (playtest.active) playtest.stop();
@@ -881,7 +904,10 @@ function buildPaletteCommands(): PaletteCmd[] {
     { title: ru ? 'Скрыть крыши (Alt+C)' : 'Toggle Hide Roofs (Alt+C)', cat: 'View', run: () => vp.setHideRoofs(!vp.hideRoofs) },
     { title: ru ? 'Габарит игрока 72u (P)' : 'Toggle 32x32x72 Player Hull (P)', cat: 'View', run: () => vp.setShowPlayer(!vp.showPlayer) },
     { title: ru ? 'Показать все скрытые (Shift+H)' : 'Show All Hidden (Shift+H)', cat: 'View', run: () => vp.showAll() },
-    { title: ru ? 'Локальные снимки (История)' : 'Local History Snapshots', cat: 'File', run: actions.snapshots }
+    { title: ru ? 'Локальные снимки (История)' : 'Local History Snapshots', cat: 'File', run: actions.snapshots },
+    { title: ru ? 'Граф логики (F7)' : 'Logic Graph (F7)', cat: 'View', run: () => graphView.open() },
+    { title: ru ? 'Библиотека ассетов (F8)' : 'Asset Library (F8)', cat: 'View', run: () => library.open() },
+    { title: ru ? 'Библиотека: отсутствующие ассеты карты' : 'Library: assets the map uses but cannot find', cat: 'Check', run: () => library.open('materials') }
   ];
   for (const up of vp.getUserPrefabs()) {
     cmds.push({ title: up.name, cat: 'Saved Prefab', run: () => vp.insertPrefab(up.id) });

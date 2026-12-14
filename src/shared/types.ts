@@ -1,3 +1,4 @@
+import type { AssetIndex, AssetThumb, ModelBounds } from './assettypes';
 export type V3 = [number, number, number];
 
 export const GRID_SIZES = [1, 2, 4, 8, 16, 32, 64, 128, 256] as const;
@@ -889,6 +890,11 @@ export interface ElectronApi {
   hostStop(): Promise<void>;
   focusWindow?(): Promise<void>;
   loadGameFgds?(): Promise<{ files: string[]; texts: string[] }>;
+  /** Scans the active game/mod (loose folders and VPKs) for materials, models and sounds. */
+  assetsIndex(): Promise<AssetIndex | null>;
+  assetThumb(materialPath: string): Promise<AssetThumb | null>;
+  assetModelBounds(modelPath: string): Promise<ModelBounds | null>;
+  assetSound(soundPath: string): Promise<Uint8Array | null>;
 }
 
 declare global {

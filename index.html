@@ -35,6 +35,7 @@
       <button data-act="runonly" data-i18n="tb.run">Launch</button>
       <label class="chk"><input type="checkbox" id="run-game" checked /> <span data-i18n="tb.rungame">Auto-run</span></label>
       <span class="sep"></span>
+      <button data-act="library" data-i18n="tb.lib" title="Asset library: materials, models, sounds [F8]">Library</button>
       <button data-act="palette" data-i18n="tb.cmd" title="Ctrl+K">Commands</button>
       <button data-act="net" data-i18n="tb.net">Net</button>
       <button data-act="settings" data-i18n="tb.settings">Paths</button>
@@ -81,6 +82,7 @@
       <button data-act="cordon" data-i18n="tb.cordon" title="Toggle Hammer Cordon bounds (auto-seals sub-region on compile)">Cordon</button>
       <button data-act="frame" data-i18n="tb.frame" title="Center on selection (F)">Center</button>
       <button data-act="check" data-i18n="tb.check" title="Map problems & leak check">Check</button>
+      <button data-act="graph" data-i18n="tb.graph" title="Logic graph: who triggers what [F7]">Graph</button>
     </div>
 
     <aside id="outliner">
@@ -465,7 +467,8 @@ Display:      Z = Wireframe       L = Entity I/O lines       P = 32x32x72 player
 
 File / Build: Ctrl+N New   Ctrl+O Open   Ctrl+S Save   Ctrl+E Export VMF
               Ctrl+K Command list        F6 Built-in Playtest (no Steam)
-              F5 Compile &amp; Run (Source)  F1 Help</pre>
+              F5 Compile &amp; Run (Source)  F1 Help
+              F7 Logic graph   F8 Asset library</pre>
       <div id="m-ru" class="manual" hidden>
         <h4>Краткая справка</h4>
         <ul>
@@ -474,6 +477,9 @@ File / Build: Ctrl+N New   Ctrl+O Open   Ctrl+S Save   Ctrl+E Export VMF
           <li><b>Ландшафт Source (Displacements):</b> <kbd>G</kbd> включает кисть скульптинга рельефа (<code>dispinfo</code> Power 2/3, соседние тайлы сшиваются автоматически; <kbd>Shift</kbd> — углубление, <kbd>Ctrl</kbd> — сглаживание). Рельеф экспортируется в стандартный <code>dispinfo</code> для <code>vbsp</code> и работает во встроенном тесте <kbd>F6</kbd>.</li>
           <li><b>FGD, Кордон и свои префабы:</b> редактор автоматически подгружает <code>.fgd</code> файлы выбранной игры (и поддерживает ручную загрузку в «Пути»). Кнопка <b>Кордон</b> ограничивает и герметизирует область быстрой тестовой компиляции. Любое выделение можно сохранить в меню <b>+ Префаб</b>.</li>
           <li><b>Мод / Игра на Source:</b> создаёт мод в <code>steamapps/sourcemods</code>, адаптирует реальный <code>gameinfo.txt</code> базовой игры (включая 64-битный HL2 / SDK 2013 и SteamAppId) и копирует <code>client.dll</code> / <code>server.dll</code> в <code>bin</code> и <code>bin/x64</code> мода.</li>
+          <li><b>Граф логики (<kbd>F7</kbd>):</b> все связи I/O в виде схемы «кто что запускает». Тяните узлы, соединяйте их, перетащив <b>●</b> на другой узел, правьте задержку и параметры в панели справа, <kbd>Del</kbd> удаляет связь. Подсвечиваются несуществующие цели, мгновенные петли без задержки, кнопка <i>Проследить</i> показывает цепочку срабатываний по времени. Переименование узла обновляет все ссылки на него.</li>
+          <li><b>Текстовый формат карты:</b> <kbd>Ctrl+V</kbd> понимает не только буфер редактора, но и простой текст (<code>room</code>, <code>wall hole=</code>, <code>stairs</code>, <code>ent</code>, <code>bent</code>, <code>out</code>… в координатах Source). Результат и замечания по строкам выводятся в консоль внизу, вставка отменяется одним <kbd>Ctrl+Z</kbd>. Описание формата — в файле <code>AI_INSTRUCTIONS.md</code>.</li>
+          <li><b>Библиотека ассетов (<kbd>F8</kbd>):</b> материалы с превью, модели (с габаритами) и звуки (с прослушиванием) из мода и VPK базовой игры. Фильтры «В этой карте» и «Отсутствуют» показывают, что карта использует и чего не найдено; материал применяется к выделенным брашам, модель ставится как <code>prop_*</code> с размером по габаритам.</li>
           <li><b>Сеть (Co-op):</b> при подключении и переподключении клиента используется изолированный экземпляр <code>Y.Doc</code>, исключающий удаление объектов комнаты; предыдущая локальная сцена сохраняется в «Историю».</li>
         </ul>
       </div>
@@ -485,6 +491,9 @@ File / Build: Ctrl+N New   Ctrl+O Open   Ctrl+S Save   Ctrl+E Export VMF
           <li><b>Displacement Terrain:</b> <kbd>G</kbd> sculpts Source <code>dispinfo</code> heightmaps directly in 3D (auto-stitching adjacent displacement blocks; <kbd>Shift</kbd> lowers, <kbd>Ctrl</kbd> smooths), supported by both <code>vbsp</code> and built-in <kbd>F6</kbd> Playtest.</li>
           <li><b>FGD, Cordon &amp; Custom Prefabs:</b> game <code>.fgd</code> files load automatically (plus manual <i>Load .FGD</i> in Paths). <b>Cordon</b> seals and compiles a sub-box of your map. Any selection can be saved as a reusable prefab.</li>
           <li><b>Mod / Game Setup:</b> scaffolds a sourcemod adapting the donor game's real <code>gameinfo.txt</code> mounts/SteamAppId and provisioning 32-bit &amp; 64-bit <code>client.dll</code> / <code>server.dll</code> binaries.</li>
+          <li><b>Logic Graph (<kbd>F7</kbd>):</b> every I/O link as a "who fires what" diagram. Drag nodes, connect them by dragging the <b>●</b> onto another node, edit delay/parameter in the side panel, <kbd>Del</kbd> removes a link. Missing targets and zero-delay loops are flagged, <i>Trace</i> lists the cascade over time, and renaming a node updates every reference to it.</li>
+          <li><b>Текстовый формат карты:</b> <kbd>Ctrl+V</kbd> понимает не только буфер редактора, но и простой текст (<code>room</code>, <code>wall hole=</code>, <code>stairs</code>, <code>ent</code>, <code>bent</code>, <code>out</code>… в координатах Source). Результат и замечания по строкам выводятся в консоль внизу, вставка отменяется одним <kbd>Ctrl+Z</kbd>. Описание формата — в файле <code>AI_INSTRUCTIONS.md</code>.</li>
+          <li><b>Asset Library (<kbd>F8</kbd>):</b> materials with thumbnails, models (with dimensions) and sounds (with playback) from the mod and the base game's VPKs. "In this map" and "Missing" filters show what the map uses and what cannot be found; apply a material to selected brushes or place a model as a <code>prop_*</code> sized from its bounds.</li>
         </ul>
       </div>
       <div class="btns"><button data-close class="accent" data-i18n="m.close">Close</button></div>

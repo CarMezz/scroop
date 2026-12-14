@@ -34,6 +34,7 @@ import {
 } from '../shared/ops';
 import { buildStarterScene, PREFABS, StarterMapKind } from '../shared/prefabs';
 import { normalizeScene } from '../shared/scene';
+import { looksLikeTextMap, parseTextMap } from '../shared/textmap';
 import {
   Brush,
   BrushEnt,
@@ -471,6 +472,8 @@ function dirToSourceAngles(d: THREE.Vector3): string {
 export class Viewport {
   onEvent: () => void = () => {};
   onDocChange: () => void = () => {};
+  /** Called after pasting text in the SrcText format, with what was inserted and what was skipped. */
+  onTextPaste: (r: { brushes: number; entities: number; warnings: string[]; errors: string[]; inserted: boolean }) => void = () => {};
   onPing: (pos: V3) => void = () => {};
   onPickMaterial: (mat: string) => void = () => {};
 
@@ -1741,6 +1744,13 @@ export class Viewport {
     try {
       data = JSON.parse(text || this.clip);
     } catch {
+      // not the editor's own clipboard JSON: maybe the text map format (SrcText)
+      if (text && looksLikeTextMap(text)) {
+        const r = parseTextMap(text);
+        const done = this.insertParsed(r.brushes, r.entities, true);
+        this.onTextPaste({ brushes: r.brushes.length, entities: r.entities.length, warnings: r.warnings, errors: r.errors, inserted: done });
+        return done;
+      }
       return false;
     }
     if (!data || data.srcoop !== 2) return false;
@@ -1750,15 +1760,22 @@ export class Viewport {
     } catch {
       return false;
     }
-    const all: Part[] = [...sc.brushes, ...sc.entities];
+    return this.insertParsed(sc.brushes, sc.entities, true);
+  }
+
+  /** Adds already validated parts as new objects (fresh ids/groups). `atView` re-centres them on the camera target. */
+  insertParsed(brushes: Brush[], entities: Entity[], atView: boolean, frame = false): boolean {
+    const all: Part[] = [...brushes, ...entities];
     const bb = boundsOf(all);
     if (!bb) return false;
-    const target = this.spawnPos([0, 0, 0], true);
-    const g = this.snap;
-    const cx = (bb.lo[0] + bb.hi[0]) / 2;
-    const cz = (bb.lo[2] + bb.hi[2]) / 2;
-    const dx = snapTo(target[0] - cx, g);
-    const dz = snapTo(target[2] - cz, g);
+    let dx = 0;
+    let dz = 0;
+    if (atView) {
+      const target = this.spawnPos([0, 0, 0], true);
+      const g = this.snap;
+      dx = snapTo(target[0] - (bb.lo[0] + bb.hi[0]) / 2, g);
+      dz = snapTo(target[2] - (bb.lo[2] + bb.hi[2]) / 2, g);
+    }
     const made: string[] = [];
     const groupMap = new Map<string, string>();
     const mapGroup = (grp?: string): string | undefined => {
@@ -1771,13 +1788,13 @@ export class Viewport {
       return ng;
     };
     this.doc.transact(() => {
-      for (const b of sc.brushes) {
+      for (const b of brushes) {
         const id = uid();
         const group = mapGroup(b.group);
         this.brushes.set(id, { ...b, id, pos: [b.pos[0] + dx, b.pos[1], b.pos[2] + dz], ...(group ? { group } : {}) });
         made.push(id);
       }
-      for (const e of sc.entities) {
+      for (const e of entities) {
         const id = uid();
         const group = mapGroup(e.group);
         this.entities.set(id, { ...e, id, pos: [e.pos[0] + dx, e.pos[1], e.pos[2] + dz], ...(group ? { group } : {}) });
@@ -1785,6 +1802,7 @@ export class Viewport {
       }
     });
     this.select(made, 'set', false);
+    if (frame) this.frameSelected();
     return true;
   }
 

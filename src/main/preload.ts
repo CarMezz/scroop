@@ -28,7 +28,11 @@ const api: ElectronApi = {
   hostStart: (port, password, initialUpdate) => ipcRenderer.invoke('host:start', port, password, initialUpdate),
   hostStop: () => ipcRenderer.invoke('host:stop'),
   focusWindow: () => ipcRenderer.invoke('win:focus'),
-  loadGameFgds: () => ipcRenderer.invoke('fgd:load')
+  loadGameFgds: () => ipcRenderer.invoke('fgd:load'),
+  assetsIndex: () => ipcRenderer.invoke('assets:index'),
+  assetThumb: (p) => ipcRenderer.invoke('assets:thumb', p),
+  assetModelBounds: (p) => ipcRenderer.invoke('assets:model', p),
+  assetSound: (p) => ipcRenderer.invoke('assets:sound', p)
 };
 
 contextBridge.exposeInMainWorld('api', api);
