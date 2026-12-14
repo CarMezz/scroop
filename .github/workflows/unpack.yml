@@ -1,0 +1,54 @@
+name: Wipe and Unpack ZIP
+
+on:
+  push:
+    paths:
+      - 'upload.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wipe repo and unpack upload.zip
+        run: |
+          set -e
+          if [ ! -f "upload.zip" ]; then
+            echo "Файл upload.zip не найден в корне репозитория"
+            exit 1
+          fi
+
+          # 1. Сносим всё в корне, кроме .git, .github и самого архива
+          find . -mindepth 1 -maxdepth 1 \
+            ! -name '.git' \
+            ! -name '.github' \
+            ! -name 'upload.zip' \
+            -exec rm -rf {} +
+
+          # 2. Распаковываем во временную папку (чтобы случайный .git в архиве не сломал пуш)
+          mkdir -p _unpack_tmp
+          unzip -o upload.zip -d _unpack_tmp
+          rm -rf _unpack_tmp/__MACOSX _unpack_tmp/.git
+
+          # 3. Переносим все папки (включая скрытые файлы) в корень и чистим мусор
+          cp -a _unpack_tmp/. .
+          rm -rf _unpack_tmp upload.zip
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Изменений нет"
+          else
+            git commit -m "Wipe and unpack upload.zip"
+            git push
+    
+          fi
