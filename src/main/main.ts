@@ -43,12 +43,12 @@ import type {
 // ---------- window ----------
 
 function createWindow(): void {
-  const iconCandidates = [
-    join(__dirname, '../../assets/icon.ico'),
-    join(__dirname, '../../assets/icon.png'),
-    join(app.getAppPath(), 'assets/icon.ico'),
-    join(app.getAppPath(), 'assets/icon.png')
-  ];
+  // .ico нужен только Windows; на Linux/macOS окну подходит .png
+  const iconFiles = process.platform === 'win32' ? ['icon.ico', 'icon.png'] : ['icon.png'];
+  const iconCandidates = iconFiles.flatMap((f) => [
+    join(__dirname, '../../assets', f),
+    join(app.getAppPath(), 'assets', f)
+  ]);
   const icon = iconCandidates.find((p) => existsSync(p));
   const win = new BrowserWindow({
     width: 1560,
