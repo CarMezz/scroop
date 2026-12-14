@@ -42,7 +42,7 @@ function covers(brushes: Brush[], p: [number, number, number]): boolean {
 // ============================================================ Text map format
 console.log('Text map format + instruction file');
 {
-  const doc = readFileSync(join(process.cwd(), 'AI_INSTRUCTIONS.md'), 'utf8');
+  const doc = readFileSync(join(process.cwd(), 'AI_INSTRUCTIONS.md'), 'utf8').replace(/\r\n/g, '\n'); // git на Windows может отдать CRLF
   const blocks = [...doc.slice(doc.indexOf('## Example')).matchAll(/```srcoop\n([\s\S]*?)```/g)].map((x) => x[1]);
   ok(blocks.length === 2, `instruction file carries two examples (${blocks.length})`);
   const r = parseTextMap(blocks[0]);
