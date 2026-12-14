@@ -14,7 +14,9 @@
     "start": "npm run build && electron .",
     "dist": "npm run build && electron-builder --win portable --x64 --publish never",
     "dist:zip": "npm run build && electron-builder --win zip --x64 --publish never",
-    "test": "tsx scripts/test.ts && tsx scripts/test-tools.ts"
+    "test": "tsx scripts/test.ts && tsx scripts/test-tools.ts",
+    "dist:win": "npm run build && electron-builder --win portable --x64 --publish never",
+    "dist:linux": "npm run build && electron-builder --linux AppImage tar.gz --x64 --publish never"
   },
   "dependencies": {
     "ws": "^8.18.0"
@@ -68,6 +70,27 @@
     },
     "portable": {
       "artifactName": "SrcCoop-Blockout-${version}.${ext}"
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "category": "Graphics",
+      "executableName": "srcoop-blockout",
+      "synopsis": "Co-op Source Engine level editor",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "tar.gz",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "SrcCoop-Blockout-${version}-linux-${arch}.${ext}"
     }
   }
 }
