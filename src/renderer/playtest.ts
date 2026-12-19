@@ -59,6 +59,8 @@ interface SimEntity {
   minVal: number;
   maxVal: number;
   timerAcc: number;
+  sparkAcc?: number;
+  shuffled?: number[];
   hp: number;
   isNpc: boolean;
   isPickup: boolean;
@@ -127,6 +129,15 @@ function sourceAnglesToThreeDir(str: string | undefined): V3 {
   const p = ((Number.isFinite(a[0]) ? a[0] : 0) * Math.PI) / 180;
   const y = ((Number.isFinite(a[1]) ? a[1] : 0) * Math.PI) / 180;
   return [Math.cos(p) * Math.cos(y), -Math.sin(p), -Math.cos(p) * Math.sin(y)];
+}
+
+function sourceLightDir(angles: string | undefined, pitchProp: string | undefined): V3 {
+  const a = (angles ?? '0 0 0').trim().split(/\s+/).map(Number);
+  const pVal = pitchProp !== undefined && pitchProp !== '' ? Number(pitchProp) : Number.isFinite(a[0]) ? a[0] : -90;
+  const p = ((Number.isFinite(pVal) ? pVal : -90) * Math.PI) / 180;
+  const y = ((Number.isFinite(a[1]) ? a[1] : 0) * Math.PI) / 180;
+  // In Source light_spot / light_environment, negative pitch points DOWN (-90 = straight down).
+  return [Math.cos(p) * Math.cos(y), Math.sin(p), -Math.cos(p) * Math.sin(y)];
 }
 
 function buildSolidGeo(s: Solid): THREE.BufferGeometry {
@@ -237,6 +248,11 @@ export class PlaytestSession {
   private flashlight = new THREE.SpotLight(0xfff6e0, 2.5, 950, Math.PI / 5.5, 0.35, 1.2);
   private flashTarget = new THREE.Object3D();
   private tracers: { line: THREE.Line; born: number }[] = [];
+  private sparks: { mesh: THREE.Points; vel: Float32Array; age: number; life: number }[] = [];
+  private blasts: { mesh: THREE.Mesh; light?: THREE.PointLight; age: number; life: number; maxR: number }[] = [];
+  private shakeAmp = 0;
+  private shakeDur = 0;
+  private shakeTime = 0;
   private ray = new THREE.Raycaster();
 
   private brushes: SimBrush[] = [];
@@ -296,6 +312,11 @@ export class PlaytestSession {
     this.entities = [];
     this.ioQueue = [];
     this.tracers = [];
+    this.sparks = [];
+    this.blasts = [];
+    this.shakeAmp = 0;
+    this.shakeDur = 0;
+    this.shakeTime = 0;
     this.keys.clear();
     this.simTime = 0;
     this.health = 100;
@@ -502,7 +523,7 @@ export class PlaytestSession {
         if (cls === 'light_spot') {
           const sl = new THREE.SpotLight(col, intensity * 1.5, dist, Math.PI / 3.2, 0.4, 1.1);
           sl.position.set(...e.pos);
-          const dir = sourceAnglesToThreeDir(e.props.angles ?? '-90 0 0');
+          const dir = sourceLightDir(e.props.angles, e.props.pitch);
           const tgt = new THREE.Object3D();
           tgt.position.set(e.pos[0] + dir[0] * 100, e.pos[1] + dir[1] * 100, e.pos[2] + dir[2] * 100);
           sl.target = tgt;
@@ -520,7 +541,7 @@ export class PlaytestSession {
         const [r, g, b, br] = parseRgb(e.props._light, [255, 245, 225, 250]);
         const [ar, ag, ab] = parseRgb(e.props._ambient, [175, 200, 235, 60]);
         const sun = new THREE.DirectionalLight(new THREE.Color(r / 255, g / 255, b / 255), Math.max(0.6, Math.min(2.4, br / 160)));
-        const dir = sourceAnglesToThreeDir(`${e.props.pitch ?? '-45'} ${(e.props.angles ?? '0 30 0').split(/\s+/)[1] ?? '30'} 0`);
+        const dir = sourceLightDir(e.props.angles, e.props.pitch ?? '-45');
         sun.position.set(-dir[0] * 500, Math.max(100, -dir[1] * 500), -dir[2] * 500);
         this.scene.add(sun);
         this.scene.add(new THREE.HemisphereLight(new THREE.Color(ar / 255, ag / 255, ab / 255), 0x333333, 0.6));
@@ -531,6 +552,40 @@ export class PlaytestSession {
         const col = new THREE.Color(r / 255, g / 255, b / 255);
         this.scene.fog = new THREE.Fog(col, near, far);
         this.scene.background = col;
+      } else if (cls === 'point_spotlight') {
+        const [r, g, b] = parseRgb(e.props.rendercolor, [255, 255, 255, 255]);
+        const len = Math.max(32, Math.min(2048, Number(e.props.spotlightlength ?? '500') || 500));
+        const wid = Math.max(8, Math.min(256, Number(e.props.spotlightwidth ?? '50') || 50));
+        const flags = Number(e.props.spawnflags ?? '3') || 0;
+        const startOn = (flags & 1) !== 0;
+        const dir = sourceAnglesToThreeDir(e.props.angles ?? '0 0 0');
+        const dirVec = new THREE.Vector3(dir[0], dir[1], dir[2]).normalize();
+        const coneGeo = new THREE.ConeGeometry(wid * 0.85, len, 14, 1, true);
+        // Move cone apex to local origin pointing along -Y, then orient -Y to dirVec.
+        coneGeo.translate(0, -len / 2, 0);
+        const coneMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(r / 255, g / 255, b / 255),
+          transparent: true,
+          opacity: 0.14,
+          depthWrite: false,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide
+        });
+        this.geos.push(coneGeo);
+        this.mats.push(coneMat);
+        const beam = new THREE.Mesh(coneGeo, coneMat);
+        beam.position.set(e.pos[0], e.pos[1], e.pos[2]);
+        beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dirVec);
+        beam.visible = startOn;
+        this.scene.add(beam);
+        se.mesh = beam;
+        se.enabled = startOn;
+      } else if (cls === 'env_spark') {
+        const flags = Number(e.props.spawnflags ?? '64') || 0;
+        se.enabled = (flags & 64) !== 0;
+        se.sparkAcc = Math.random() * Math.max(0.2, Number(e.props.MaxDelay ?? '2') || 2);
+      } else if (cls === 'logic_branch') {
+        se.value = e.props.InitialValue === '1' ? 1 : 0;
       } else if (se.isNpc) {
         se.mesh = this.makeNpcMesh(cls);
         se.mesh.position.set(e.pos[0], e.pos[1], e.pos[2]);
@@ -590,6 +645,17 @@ export class PlaytestSession {
     for (const g of this.geos) g.dispose();
     for (const m of this.mats) m.dispose();
     for (const t of this.textures) t.dispose();
+    for (const s of this.sparks) {
+      s.mesh.geometry.dispose();
+      (s.mesh.material as THREE.Material).dispose();
+    }
+    for (const b of this.blasts) {
+      b.mesh.geometry.dispose();
+      (b.mesh.material as THREE.Material).dispose();
+    }
+    this.sparks = [];
+    this.blasts = [];
+    this.shakeAmp = 0;
     this.geos = [];
     this.mats = [];
     this.textures = [];
@@ -735,7 +801,9 @@ export class PlaytestSession {
           }
         } else if (inp === 'lock') sb.locked = true;
         else if (inp === 'unlock') sb.locked = false;
-        else if (inp === 'enable') {
+        else if (inp === 'press' && sb.classname === 'func_button' && !sb.locked) {
+          this.fireOutput(sb.outputs, 'OnPressed');
+        } else if (inp === 'enable') {
           sb.enabled = true;
           sb.mesh.visible = true;
         } else if (inp === 'disable') {
@@ -765,6 +833,48 @@ export class PlaytestSession {
         } else if (inp === 'subtract' && se.classname === 'math_counter') {
           se.value -= Number(ev.param) || 1;
           if (se.value <= se.minVal) this.fireOutput(se.outputs, 'OnHitMin');
+        } else if (inp === 'setvalue' && se.classname === 'math_counter') {
+          se.value = Number(ev.param) || 0;
+          if (se.value >= se.maxVal) this.fireOutput(se.outputs, 'OnHitMax');
+          else if (se.value <= se.minVal) this.fireOutput(se.outputs, 'OnHitMin');
+        } else if (inp === 'multiply' && se.classname === 'math_counter') {
+          se.value *= Number(ev.param) || 1;
+          if (se.value >= se.maxVal) this.fireOutput(se.outputs, 'OnHitMax');
+        } else if (inp === 'divide' && se.classname === 'math_counter') {
+          const d = Number(ev.param);
+          if (Number.isFinite(d) && d !== 0) se.value /= d;
+          if (se.value <= se.minVal) this.fireOutput(se.outputs, 'OnHitMin');
+        } else if (se.classname === 'logic_branch' && ['setvalue', 'setvaluetest', 'toggle', 'toggletest', 'test'].includes(inp)) {
+          if (inp === 'setvalue' || inp === 'setvaluetest') se.value = Number(ev.param) ? 1 : 0;
+          else if (inp === 'toggle' || inp === 'toggletest') se.value = se.value ? 0 : 1;
+          if (inp !== 'setvalue' && inp !== 'toggle') {
+            this.fireOutput(se.outputs, se.value ? 'OnTrue' : 'OnFalse');
+          }
+        } else if (se.classname === 'logic_case' && ['invalue', 'pickrandom', 'pickrandomshuffle'].includes(inp)) {
+          this.fireLogicCase(se, inp, ev.param);
+        } else if (inp === 'startshake' && se.classname === 'env_shake') {
+          const global = ((Number(se.props.spawnflags ?? '0') || 0) & 1) !== 0;
+          const radius = Number(se.props.radius ?? '800') || 800;
+          const dist = Math.hypot(this.pos.x - se.pos[0], this.pos.y - se.pos[1], this.pos.z - se.pos[2]);
+          if (global || dist <= radius) {
+            const falloff = global ? 1 : Math.max(0.2, 1 - dist / radius);
+            this.shakeAmp = Math.max(this.shakeAmp, (Number(se.props.amplitude ?? '8') || 8) * falloff);
+            this.shakeDur = Math.max(0.2, Number(se.props.duration ?? '2') || 2);
+            this.shakeTime = this.shakeDur;
+          }
+        } else if (inp === 'stopshake' && se.classname === 'env_shake') {
+          this.shakeTime = 0;
+          this.shakeAmp = 0;
+        } else if (se.classname === 'env_spark' && ['startspark', 'stopspark', 'togglespark', 'sparkonce'].includes(inp)) {
+          if (inp === 'startspark') se.enabled = true;
+          else if (inp === 'stopspark') se.enabled = false;
+          else if (inp === 'togglespark') se.enabled = !se.enabled;
+          else this.spawnSparks(se.pos, Number(se.props.Magnitude ?? '2') || 2);
+        } else if (inp === 'explode' && se.classname === 'env_explosion') {
+          this.spawnExplosion(se);
+        } else if (se.classname === 'point_spotlight' && (inp === 'lighton' || inp === 'lightoff')) {
+          se.enabled = inp === 'lighton';
+          if (se.mesh) se.mesh.visible = se.enabled;
         } else if ((inp === 'display' || inp === 'showhudhint') && (se.classname === 'game_text' || se.classname === 'env_hudhint')) {
           this.showBanner(se.props.message || se.targetname || 'OBJECTIVE', Math.max(2, Number(se.props.holdtime ?? '3.5') || 3.5));
         } else if (inp === 'fade' && se.classname === 'env_fade') {
@@ -818,6 +928,100 @@ export class PlaytestSession {
     this.scene.add(mesh);
     this.entities.push(npc);
     this.fireOutput(maker.outputs, 'OnSpawnNPC');
+  }
+
+  private fireLogicCase(se: SimEntity, inp: string, param: string): void {
+    const outRows = parseConnections(se.outputs).rows;
+    const nums = new Set<number>();
+    for (const k of Object.keys(se.props)) {
+      const m = /^case(\d+)$/i.exec(k);
+      if (m && se.props[k] !== '') nums.add(Number(m[1]));
+    }
+    for (const r of outRows) {
+      const m = /^oncase(\d+)$/i.exec(r.output);
+      if (m) nums.add(Number(m[1]));
+    }
+    const list = [...nums].filter((n) => n >= 1 && n <= 16).sort((a, b) => a - b);
+    const pad = (n: number): string => `OnCase${String(n).padStart(2, '0')}`;
+    if (inp === 'invalue') {
+      const hit = list.find((n) => (se.props[`Case${String(n).padStart(2, '0')}`] ?? se.props[`case${String(n).padStart(2, '0')}`] ?? '') === param);
+      this.fireOutput(se.outputs, hit !== undefined ? pad(hit) : 'OnDefault');
+      return;
+    }
+    if (!list.length) {
+      this.fireOutput(se.outputs, 'OnDefault');
+      return;
+    }
+    if (inp === 'pickrandom') {
+      const n = list[Math.floor(Math.random() * list.length)];
+      this.fireOutput(se.outputs, pad(n));
+      return;
+    }
+    if (!se.shuffled?.length) se.shuffled = [...list];
+    const idx = Math.floor(Math.random() * se.shuffled.length);
+    const picked = se.shuffled.splice(idx, 1)[0];
+    this.fireOutput(se.outputs, pad(picked));
+  }
+
+  private spawnSparks(origin: V3, magnitude = 2): void {
+    const count = Math.max(8, Math.min(28, Math.round(magnitude * 8)));
+    const pos = new Float32Array(count * 3);
+    const vel = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = origin[0];
+      pos[i * 3 + 1] = origin[1];
+      pos[i * 3 + 2] = origin[2];
+      const ang = Math.random() * Math.PI * 2;
+      const spd = (40 + Math.random() * 140) * Math.max(0.6, Math.min(2, magnitude / 2));
+      vel[i * 3] = Math.cos(ang) * spd;
+      vel[i * 3 + 1] = 60 + Math.random() * 150;
+      vel[i * 3 + 2] = Math.sin(ang) * spd;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({ color: 0xffd166, size: 6, transparent: true, opacity: 1, depthWrite: false });
+    const mesh = new THREE.Points(geo, mat);
+    this.scene.add(mesh);
+    this.sparks.push({ mesh, vel, age: 0, life: 0.45 + Math.random() * 0.25 });
+  }
+
+  private spawnExplosion(se: SimEntity): void {
+    const mag = Math.max(10, Number(se.props.iMagnitude ?? '100') || 100);
+    const noDmg = ((Number(se.props.spawnflags ?? '0') || 0) & 1) !== 0;
+    const radius = Math.max(128, mag * 2.4);
+    const geo = new THREE.SphereGeometry(1, 14, 10);
+    const mat = new THREE.MeshBasicMaterial({ color: 0xff8c2a, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(se.pos[0], se.pos[1], se.pos[2]);
+    const light = new THREE.PointLight(0xff9933, 6, radius * 2.2, 1.2);
+    light.position.set(se.pos[0], se.pos[1] + 8, se.pos[2]);
+    this.scene.add(mesh, light);
+    this.blasts.push({ mesh, light, age: 0, life: 0.55, maxR: radius * 0.45 });
+    this.spawnSparks(se.pos, 4);
+    const pd = Math.hypot(this.pos.x - se.pos[0], this.pos.y - se.pos[1], this.pos.z - se.pos[2]);
+    if (pd < radius * 2.5) {
+      const f = Math.max(0.25, 1 - pd / (radius * 2.5));
+      this.shakeAmp = Math.max(this.shakeAmp, 14 * f);
+      this.shakeDur = Math.max(0.35, 0.7 * f);
+      this.shakeTime = Math.max(this.shakeTime, this.shakeDur);
+    }
+    if (!noDmg) {
+      if (pd < radius) this.takeDamage(mag * (1 - pd / radius));
+      for (const npc of this.entities) {
+        if (!npc.isNpc || npc.killed) continue;
+        const nd = Math.hypot(npc.pos[0] - se.pos[0], npc.pos[1] - se.pos[1], npc.pos[2] - se.pos[2]);
+        if (nd < radius) {
+          npc.hp -= mag * (1 - nd / radius);
+          this.fireOutput(npc.outputs, 'OnDamaged');
+          if (npc.hp <= 0) {
+            npc.killed = true;
+            if (npc.mesh) npc.mesh.visible = false;
+            this.kills++;
+            this.fireOutput(npc.outputs, 'OnDeath');
+          }
+        }
+      }
+    }
   }
 
   private findLookTarget(maxDist: number): { brush?: SimBrush; ent?: SimEntity; point?: THREE.Vector3 } {
@@ -1145,6 +1349,13 @@ export class PlaytestSession {
           se.timerAcc = 0;
           this.fireOutput(se.outputs, 'OnTimer');
         }
+      } else if (se.classname === 'env_spark') {
+        se.sparkAcc = (se.sparkAcc ?? 1) - dt;
+        if (se.sparkAcc <= 0) {
+          this.spawnSparks(se.pos, Number(se.props.Magnitude ?? '2') || 2);
+          const maxDelay = Math.max(0.2, Number(se.props.MaxDelay ?? '2') || 2);
+          se.sparkAcc = 0.25 + Math.random() * maxDelay;
+        }
       } else if (se.isPickup && se.mesh && se.mesh.visible) {
         se.mesh.rotation.y += dt * 1.4;
         const dist = Math.hypot(this.pos.x - se.pos[0], this.pos.z - se.pos[2]);
@@ -1177,6 +1388,14 @@ export class PlaytestSession {
     }
 
     this.cam.position.set(this.pos.x, this.pos.y + this.eyeHeight(), this.pos.z);
+    if (this.shakeTime > 0) {
+      this.shakeTime = Math.max(0, this.shakeTime - dt);
+      const decay = this.shakeDur > 0 ? this.shakeTime / this.shakeDur : 0;
+      const amp = Math.min(18, this.shakeAmp) * decay;
+      this.cam.position.x += (Math.random() * 2 - 1) * amp;
+      this.cam.position.y += (Math.random() * 2 - 1) * amp;
+      this.cam.position.z += (Math.random() * 2 - 1) * amp * 0.5;
+    }
     this.cam.rotation.set(this.pitch, this.yaw, 0);
     if (this.flashOn) {
       this.flashlight.position.copy(this.cam.position);
@@ -1236,6 +1455,38 @@ export class PlaytestSession {
         (tr.line.material as THREE.Material).dispose();
         return false;
       }
+      return true;
+    });
+    this.sparks = this.sparks.filter((s) => {
+      s.age += dt;
+      if (s.age >= s.life) {
+        this.scene.remove(s.mesh);
+        s.mesh.geometry.dispose();
+        (s.mesh.material as THREE.Material).dispose();
+        return false;
+      }
+      const attr = s.mesh.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < attr.count; i++) {
+        s.vel[i * 3 + 1] -= 520 * dt;
+        attr.setXYZ(i, attr.getX(i) + s.vel[i * 3] * dt, attr.getY(i) + s.vel[i * 3 + 1] * dt, attr.getZ(i) + s.vel[i * 3 + 2] * dt);
+      }
+      attr.needsUpdate = true;
+      (s.mesh.material as THREE.PointsMaterial).opacity = 1 - s.age / s.life;
+      return true;
+    });
+    this.blasts = this.blasts.filter((b) => {
+      b.age += dt;
+      if (b.age >= b.life) {
+        this.scene.remove(b.mesh);
+        if (b.light) this.scene.remove(b.light);
+        b.mesh.geometry.dispose();
+        (b.mesh.material as THREE.Material).dispose();
+        return false;
+      }
+      const k = b.age / b.life;
+      b.mesh.scale.setScalar(Math.max(4, b.maxR * Math.pow(k, 0.45)));
+      (b.mesh.material as THREE.MeshBasicMaterial).opacity = 0.85 * (1 - k);
+      if (b.light) b.light.intensity = 6 * (1 - k);
       return true;
     });
     this.renderer?.render(this.scene, this.cam);

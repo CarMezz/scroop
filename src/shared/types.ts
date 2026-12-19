@@ -363,7 +363,7 @@ export const ENTITY_DEFS: Record<string, EntityDef> = {
   },
   npc_citizen: {
     brush: false, shape: 'box', color: 0x4cc9f0,
-    props: { angles: '0 0 0', cititzentype: '1', additionalequipment: 'weapon_smg1', targetname: '' }, arrow: true,
+    props: { angles: '0 0 0', citizentype: '1', additionalequipment: 'weapon_smg1', targetname: '' }, arrow: true,
     category: 'NPCs & Enemies', outputs: ['OnDeath', 'OnPlayerUse'], inputs: ['Kill']
   },
   npc_turret_floor: {

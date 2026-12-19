@@ -1747,7 +1747,7 @@ export class Viewport {
       // not the editor's own clipboard JSON: maybe the text map format (SrcText)
       if (text && looksLikeTextMap(text)) {
         const r = parseTextMap(text);
-        const done = this.insertParsed(r.brushes, r.entities, true);
+        const done = this.insertParsed(r.brushes, r.entities, true, false, r.meta);
         this.onTextPaste({ brushes: r.brushes.length, entities: r.entities.length, warnings: r.warnings, errors: r.errors, inserted: done });
         return done;
       }
@@ -1764,13 +1764,14 @@ export class Viewport {
   }
 
   /** Adds already validated parts as new objects (fresh ids/groups). `atView` re-centres them on the camera target. */
-  insertParsed(brushes: Brush[], entities: Entity[], atView: boolean, frame = false): boolean {
+  insertParsed(brushes: Brush[], entities: Entity[], atView: boolean, frame = false, meta?: Partial<SceneData['meta']>): boolean {
     const all: Part[] = [...brushes, ...entities];
     const bb = boundsOf(all);
-    if (!bb) return false;
+    const hasMeta = !!(meta?.skyname || meta?.title);
+    if (!bb && !hasMeta) return false;
     let dx = 0;
     let dz = 0;
-    if (atView) {
+    if (atView && bb) {
       const target = this.spawnPos([0, 0, 0], true);
       const g = this.snap;
       dx = snapTo(target[0] - (bb.lo[0] + bb.hi[0]) / 2, g);
@@ -1788,6 +1789,8 @@ export class Viewport {
       return ng;
     };
     this.doc.transact(() => {
+      if (meta?.skyname && /^[\w-]{1,64}$/.test(meta.skyname)) this.meta.set('skyname', meta.skyname);
+      if (meta?.title) this.meta.set('title', meta.title.replace(/["\r\n]/g, '').trim().slice(0, 128));
       for (const b of brushes) {
         const id = uid();
         const group = mapGroup(b.group);
@@ -1801,8 +1804,10 @@ export class Viewport {
         made.push(id);
       }
     });
-    this.select(made, 'set', false);
-    if (frame) this.frameSelected();
+    if (made.length) {
+      this.select(made, 'set', false);
+      if (frame) this.frameSelected();
+    }
     return true;
   }
 

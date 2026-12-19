@@ -4,6 +4,7 @@ const DICT: Record<string, [string, string]> = {
   // Top bar & Tool strip [en, ru]
   'tb.studio': ['Mod / Game', 'Мод / Игра'],
   'tb.graph': ['Graph', 'Граф'],
+  'tb.srctext': ['SrcText', 'SrcText'],
   'tb.lib': ['Library', 'Библиотека'],
   'tb.new': ['New', 'Новая'],
   'tb.open': ['Open', 'Открыть'],

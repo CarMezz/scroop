@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { AssetStore, resolveSearchPaths } from '../src/main/assets';
 import { VpkArchive } from '../src/main/vpk';
 import { parseKv, parseVmt } from '../src/shared/kv';
-import { Brush, ENTITY_DEFS, Entity, fromSource, MATERIALS, V3 } from '../src/shared/types';
+import { Brush, ENTITY_DEFS, Entity, fromSource, MATERIALS, SHAPES, V3 } from '../src/shared/types';
 import { decodeVtf, imageSize } from '../src/shared/vtf';
 
 let failed = 0;
@@ -97,7 +97,7 @@ console.log('Text map format + instruction file');
   ok(g.brushes.length === 2 && g.brushes[0].group === g.brushes[1].group, 'grouped bent lines share a group');
   ok(g.brushes[1].ent?.props.targetname === 'dd' && g.brushes.every((x) => x.ent?.outputs === 'OnOpen,x,Kill,,0,1'), 'group members share keyvalues and outputs');
 
-  // stairs / ramp / prefab
+  // stairs / ramp / prefab (including 90° rotation)
   const st = parseTextMap('stairs 0 0 0 128 64 64 dir=+x step=16 clip=1');
   ok(st.brushes.length === 4 + 1 && st.brushes.at(-1)?.material === 'TOOLS/TOOLSPLAYERCLIP', `stairs with clip: 4 steps + ramp (${st.brushes.length})`);
   const rp = parseTextMap('ramp 0 0 0 64 64 32 dir=-y');
@@ -105,7 +105,35 @@ console.log('Text map format + instruction file');
   const pid = PREFABS[0].id;
   const pf = parseTextMap(`prefab ${pid} 512 0 0`);
   ok(pf.errors.length === 0 && pf.brushes.length + pf.entities.length > 0, 'prefab command inserts a built-in prefab');
+  const pfr = parseTextMap('prefab door_button 0 0 0 rot=90');
+  const pfrDoor = pfr.brushes.find((b) => b.ent?.classname === 'func_door');
+  const pfrBtn = pfr.brushes.find((b) => b.ent?.classname === 'func_button');
+  ok(pfr.errors.length === 0 && pfr.warnings.length === 0 && pfrDoor?.ent?.props.movedir === '-90 0 0' && pfrBtn?.ent?.props.movedir === '0 180 0', `prefab rot=90 rotates button movedir while keeping vertical door movedir (${pfrDoor?.ent?.props.movedir} / ${pfrBtn?.ent?.props.movedir})`);
+  const pfs = parseTextMap('prefab stairs_smooth 0 0 0 rot=90');
+  ok(pfs.brushes.some((b) => b.shape === 'wedge1'), 'prefab rot=90 rotates wedge shape');
   ok(parseTextMap('prefab nope 0 0 0').errors.length === 1, 'unknown prefab is an error');
+
+  // meta, per-surface room materials, hole clamping, brush yaw/rot roundtrip
+  const fancy = parseTextMap([
+    'meta skyname=sky_day02_05 title="Dockside"',
+    'room -256 -256 -16 256 256 192 floor=TILE/TILEFLOOR001A wall=BRICK/BRICKWALL003A ceil=METAL/METALFLOOR001A hole=n:0:64:112',
+    'brush -32 -32 0 32 32 64 CONCRETE/CONCRETEWALL001A yaw=35',
+    'brush 64 0 0 96 32 64 METAL/METALWALL001A rot="15 25 -10"',
+    'bent func_breakable 128 0 0 192 8 64 mat=GLASS/GLASSWINDOW001A yaw=45 health=25'
+  ].join('\n'));
+  ok(fancy.errors.length === 0, `fancy commands parse without errors (${fancy.errors.join('; ')})`);
+  ok(fancy.meta?.skyname === 'sky_day02_05' && fancy.meta?.title === 'Dockside', 'meta skyname and title parsed');
+  ok(fancy.brushes.some((b) => b.material === 'TILE/TILEFLOOR001A') && fancy.brushes.some((b) => b.material === 'BRICK/BRICKWALL003A') && fancy.brushes.some((b) => b.material === 'METAL/METALFLOOR001A'), 'room floor=/wall=/ceil= override surfaces');
+  const roomSlabs = fancy.brushes.slice(0, -3);
+  ok(roomSlabs.every((b) => b.pos[0] - b.size[0] / 2 >= -256 - 1e-4 && b.pos[0] + b.size[0] / 2 <= 256 + 1e-4), 'room hole at offset=0 stays clamped inside room box');
+  const yawBrush = fancy.brushes.find((b) => b.rot && b.rot[1] === 35);
+  const rotBrush = fancy.brushes.find((b) => b.rot && b.rot[0] === 15);
+  const glassEnt = fancy.brushes.find((b) => b.ent?.classname === 'func_breakable');
+  ok(!!yawBrush && !!rotBrush && glassEnt?.material === 'GLASS/GLASSWINDOW001A' && glassEnt.rot?.[1] === 45, 'yaw=/rot= and bent mat= parsed');
+  const fancySer = serializeTextMap(fancy.brushes, fancy.entities, fancy.meta);
+  const fancyBack = parseTextMap(fancySer);
+  ok(fancyBack.errors.length === 0 && fancyBack.meta?.skyname === 'sky_day02_05' && fancyBack.meta?.title === 'Dockside', 'meta survives SrcText roundtrip');
+  ok(fancyBack.brushes.some((b) => b.rot?.[1] === 35) && fancyBack.brushes.some((b) => b.rot?.[0] === 15 && b.rot?.[2] === -10), 'brush yaw/rot survive SrcText roundtrip');
 
   // roundtrip through the serializer
   const text = serializeTextMap(r.brushes, r.entities);
@@ -117,6 +145,30 @@ console.log('Text map format + instruction file');
   const btn2 = r2.brushes.find((x) => x.ent?.classname === 'func_button');
   ok(btn2?.ent?.outputs === 'OnPressed,door_a,Open,,0,-1', 'roundtrip keeps outputs');
 
+  // arch & terrain commands
+  const ar = parseTextMap('arch -128 -8 0 128 8 160 pillar=32 bevel=32 BRICK/BRICKWALL003A');
+  ok(ar.errors.length === 0 && ar.brushes.length === 5 && ar.brushes.some((b) => b.shape.startsWith('wedge_top')), `arch builds 5 brushes with wedge_top haunches (${ar.brushes.length})`);
+  ok(parseTextMap('arch 0 0 0 16 16 16').errors.length === 1, 'arch that is too small is an error');
+  const trn = parseTextMap('terrain -256 -256 -16 256 256 0 preset=crater amp=64 power=3');
+  ok(trn.errors.length === 0 && trn.brushes[0]?.disp?.power === 3 && trn.brushes[0]?.disp?.heights.length === 81 && trn.brushes[0]?.material === 'NATURE/GRASSFLOOR002A', 'terrain builds power=3 displacement brush');
+
+  // smart checkScene rules
+  const chkBad = checkScene(normalizeScene({
+    brushes: [
+      { id: 'w1', pos: [0, -8, 0], size: [256, 16, 256], material: 'CONCRETE/CONCRETEFLOOR001A', shape: 'box' },
+      { id: 'd1', pos: [0, 56, 0], size: [64, 112, 8], material: 'METAL/METALWALL001A', shape: 'box', ent: { classname: 'func_door', props: { targetname: 'lonely_door', spawnflags: '0' }, outputs: '' } },
+      { id: 'fd1', pos: [80, 32, 0], size: [16, 64, 16], material: 'CONCRETE/CONCRETEWALL001A', shape: 'box', ent: { classname: 'func_detail', props: { targetname: 'det1' }, outputs: '' } }
+    ],
+    entities: [
+      { id: 'mk1', classname: 'npc_maker', pos: [0, 16, 0], size: [16, 16, 16], props: { targetname: 'dup', NPCType: 'bad_type' }, outputs: '' },
+      { id: 'mk2', classname: 'info_target', pos: [32, 16, 0], size: [16, 16, 16], props: { targetname: 'dup' }, outputs: '' }
+    ]
+  }));
+  ok(chkBad.some((i) => i.level === 'warn' && /lonely_door/.test(i.text)), 'checkScene flags unreachable func_door');
+  ok(chkBad.some((i) => i.level === 'warn' && /NPCType/.test(i.text)), 'checkScene flags invalid npc_maker NPCType');
+  ok(chkBad.some((i) => i.level === 'info' && /dup/.test(i.text)), 'checkScene notes duplicate targetname');
+  ok(chkBad.some((i) => i.level === 'info' && /func_detail/.test(i.text)), 'checkScene notes func_detail targetname/IO ignored');
+
   // the single instruction file must describe everything the parser and the editor really have
   const line = (re: string): boolean => new RegExp(`^- ${re}( \\[brush\\])?( \\||$)`, 'm').test(doc);
   const missingClasses = Object.keys(ENTITY_DEFS).filter((c) => !line(c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -125,7 +177,13 @@ console.log('Text map format + instruction file');
   ok(stale.length === 0, `AI_INSTRUCTIONS.md lists no class the editor does not have (stale: ${stale.join(', ')})`);
   ok(PREFABS.every((p) => doc.includes(`- ${p.id}:`)), 'AI_INSTRUCTIONS.md lists every prefab id');
   ok(MATERIALS.every((m) => doc.includes(m)), 'AI_INSTRUCTIONS.md lists every built-in material');
-  ok(['brush ', 'room ', 'wall ', 'stairs ', 'ramp ', 'ent ', 'bent ', 'out ', 'prefab '].every((c) => new RegExp(`^${c}`, 'm').test(doc)), 'AI_INSTRUCTIONS.md documents every command');
+  const matLine = doc.match(/^Built-in palette:\n([^\n]+)/m)?.[1] ?? '';
+  const matTokens = matLine.split(',').map((s) => s.trim()).filter(Boolean);
+  ok(matTokens.length === new Set(matTokens).size && matTokens.length === MATERIALS.length, `AI_INSTRUCTIONS.md material palette has no duplicates (${matTokens.length}/${MATERIALS.length})`);
+  const shapeFamilies = ['box', 'wedge0..3', 'wedge_top0..3', 'prism0..3', 'cyl8/12/16/24', 'cone8/12/16', 'pyramid', 'gable0/1'];
+  ok(shapeFamilies.every((sf) => doc.includes(sf)) && SHAPES.length === 23, 'AI_INSTRUCTIONS.md documents every shape family');
+  ok(!doc.includes('cititzentype') && doc.includes('citizentype=1') && ENTITY_DEFS.npc_citizen.props.citizentype === '1', 'npc_citizen uses citizentype without typo');
+  ok(['meta ', 'brush ', 'room ', 'wall ', 'stairs ', 'ramp ', 'arch ', 'terrain ', 'ent ', 'bent ', 'out ', 'prefab '].every((c) => new RegExp(`^${c}`, 'm').test(doc)), 'AI_INSTRUCTIONS.md documents every command');
   ok(doc.includes('## How to work') && !doc.includes('## Current map') && !doc.includes('## Your task'), 'the file is self-contained (no map-specific sections)');
 }
 

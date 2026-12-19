@@ -37,6 +37,7 @@ import { importVmf } from '../shared/vmfImporter';
 import { Collab } from './collab';
 import { initGraphView } from './graphview';
 import { initLibrary } from './library';
+import { initTextModal } from './textmodal';
 import { PlaytestSession } from './playtest';
 import { Viewport, ViewKind, VIS_CATEGORIES } from './viewport';
 
@@ -556,6 +557,13 @@ async function compile(runOnly = false): Promise<void> {
 
 const graphView = initGraphView(vp, openModal, () => refresh(true));
 const library = initLibrary(vp, openModal, () => refresh(true));
+const textModal = initTextModal(vp, (msg) => {
+  if (msg) {
+    log(msg);
+    showConsole();
+  }
+  refresh(true);
+});
 
 const actions: Record<string, () => void> = {
   studio: () => void openStudio(),
@@ -622,6 +630,7 @@ const actions: Record<string, () => void> = {
   runonly: () => void compile(true),
   palette: () => openPalette(),
   graph: () => graphView.open(),
+  srctext: () => textModal.open(),
   library: () => library.open(),
   net: () => void openNet(),
   settings: () => void openSettings(),
@@ -838,6 +847,10 @@ window.addEventListener('keydown', (e) => {
   if (ctrl && e.code === 'KeyK') {
     e.preventDefault();
     openPalette();
+  } else if (ctrl && e.code === 'KeyJ') {
+    e.preventDefault();
+    if (textModal.isOpen()) $('srctext-modal').hidden = true;
+    else textModal.open();
   } else if (ctrl && e.code === 'KeyS') {
     e.preventDefault();
     void saveScene(e.shiftKey);
@@ -906,6 +919,9 @@ function buildPaletteCommands(): PaletteCmd[] {
     { title: ru ? 'Показать все скрытые (Shift+H)' : 'Show All Hidden (Shift+H)', cat: 'View', run: () => vp.showAll() },
     { title: ru ? 'Локальные снимки (История)' : 'Local History Snapshots', cat: 'File', run: actions.snapshots },
     { title: ru ? 'Граф логики (F7)' : 'Logic Graph (F7)', cat: 'View', run: () => graphView.open() },
+    { title: ru ? 'SrcText: импорт / экспорт (Ctrl+J)' : 'SrcText: Import / Export (Ctrl+J)', cat: 'Map', run: () => textModal.open() },
+    { title: ru ? 'Копировать выделение как SrcText' : 'Copy Selection as SrcText', cat: 'Edit', run: () => void textModal.copySelection() },
+    { title: ru ? 'Копировать карту как SrcText' : 'Copy Map as SrcText', cat: 'Edit', run: () => void textModal.copyMap() },
     { title: ru ? 'Библиотека ассетов (F8)' : 'Asset Library (F8)', cat: 'View', run: () => library.open() },
     { title: ru ? 'Библиотека: отсутствующие ассеты карты' : 'Library: assets the map uses but cannot find', cat: 'Check', run: () => library.open('materials') }
   ];

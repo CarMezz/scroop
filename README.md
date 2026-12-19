@@ -1,4 +1,4 @@
-# SrcCoop Blockout (v0.5.0)
+# SrcCoop Blockout (v0.6.0)
 
 Кооперативный редактор уровней и модов на **Source Engine** с поддержкой совместного маппинга в реальном времени, встроенным FPS-тестером без Steam (`F6`), инструментом среза плоскостью (`Clip Tool`), свободным 3D-вращением брашей, покраской отдельных граней, скульптингом ландшафта Source (`dispinfo`), загрузкой `.fgd` и созданием собственных модов в `steamapps/sourcemods`.
 
@@ -14,6 +14,16 @@ npm run start        # сборка + запуск Electron
 npm run dist         # portable .exe в release/ (с валидной Win32-иконкой assets/icon.ico)
 npm run dist:zip     # чистый .zip архив в release/
 ```
+
+## Что нового в v0.6.0
+
+1. **Окно `SrcText` (`Ctrl+J`, кнопка «SrcText»).** Валидатор и предпросмотр текста карты (включая ```` ```srcoop ```` из чата) **до** вставки: счётчик брашей, энтити и `meta`, построчные ошибки и предупреждения, центрирование на камере и вставка одним `Ctrl+Z`. Плюс кнопки **«Коп. выделение»** и **«Коп. карту»** (подключён `serializeTextMap()`), те же команды есть в палитре `Ctrl+K`. Код: `src/renderer/textmodal.ts`.
+2. **Расширенный формат `SrcText` (`src/shared/textmap.ts`).** Новые команды `meta skyname=... title="..."`, `arch` (готовые арки на базе `archParts`) и `terrain` (рельеф `dispinfo` через `makeDisplacement`); у `room` — раздельные материалы `floor=/wall=/ceil=` и фикс зажима проёмов у углов; у `brush`/`bent` — `yaw=` и `rot="rx ry rz"` (теперь сохраняются при round-trip); у `prefab` — поворот `rot=0|90|180|270` (включая формы и `angles`/`movedir`/`pushdir`). `pasteText` применяет `meta` в той же транзакции Yjs.
+3. **Прокачанный `F6` Playtest (`src/renderer/playtest.ts`).**
+   - Исправлен знак `pitch` у `light_spot` и `light_environment` (отрицательный `pitch` теперь светит вниз, как в Source Engine).
+   - Добавлены эффекты: `env_shake` (тряска камеры с учётом радиуса), `env_spark` (искры + `StartSpark`/`StopSpark`/`ToggleSpark`/`SparkOnce`), `env_explosion` (вспышка, взрывная волна, урон игроку и NPC, тряска), `point_spotlight` (объёмный конус света + `LightOn`/`LightOff`).
+   - Расширена логика: `logic_case` (`InValue`, `PickRandom`, `PickRandomShuffle`), `logic_branch` (`SetValue`, `SetValueTest`, `Toggle`, `ToggleTest`, `Test`), `math_counter` (`SetValue`, `Multiply`, `Divide`), `func_button` (`Press`, `Lock`, `Unlock`).
+4. **Умнее `Check Map` (`src/shared/check.ts`) и обновлённый `AI_INSTRUCTIONS.md`.** Проверка дубликатов `targetname` (с учётом групп брашей), недоступных `func_door` без кнопок/триггеров и флагов `Use`/`Touch`, неверного `NPCType` у `npc_maker` и игнорируемых I/O/`targetname` на `func_detail`. В `types.ts` исправлена опечатка `cititzentype` → `citizentype`. `AI_INSTRUCTIONS.md` дополнен всеми 23 формами (`wedge_top0..3`, `prism0..3`), новыми командами, `mat=` у `bent`, габаритами и ориентацией префабов, шпаргалкой HL2-ассетов и гайдом по левел-дизайну и освещению. В `scripts/test-tools.ts` добавлены проверки на все новые возможности.
 
 ## Что нового в v0.5.0
 

@@ -92,23 +92,44 @@ export function checkScene(s: SceneData): Issue[] {
     else seen.set(key, b.id);
   }
 
-  // Collect all targetnames for I/O validation
+  // Collect all targetnames (deduplicating multi-solid brush groups) for I/O & duplicate validation
   const names = new Set<string>();
+  const nameOwners = new Map<string, string[]>();
+  const seenGroupNames = new Set<string>();
+  const recordName = (id: string, tn: string): void => {
+    names.add(tn);
+    const arr = nameOwners.get(tn) ?? [];
+    arr.push(id);
+    nameOwners.set(tn, arr);
+  };
   for (const b of s.brushes) {
     const tn = b.ent?.props.targetname?.trim();
-    if (tn) names.add(tn);
+    if (!tn || !b.ent) continue;
+    if (b.group) {
+      const gk = `${b.group}::${b.ent.classname}::${tn}`;
+      if (seenGroupNames.has(gk)) continue;
+      seenGroupNames.add(gk);
+    }
+    recordName(b.id, tn);
   }
   for (const e of s.entities) {
     const tn = e.props.targetname?.trim();
-    if (tn) names.add(tn);
+    if (tn) recordName(e.id, tn);
+  }
+  for (const [tn, ids] of nameOwners) {
+    if (ids.length > 1) {
+      out.push({ level: 'info', text: `Targetname "${tn}" is shared by ${ids.length} entities (fine for linked doors/spawners; otherwise make unique).`, ids });
+    }
   }
 
+  const targetedPatterns: string[] = [];
   const checkIo = (id: string, label: string, outputs: string): void => {
     const { rows, badLines } = parseConnections(outputs);
     if (badLines.length) {
       out.push({ level: 'warn', text: `${label}: malformed connection line "${badLines[0]}" (expected Output,target,Input,param,delay,refires).`, ids: [id] });
     }
     for (const r of rows) {
+      targetedPatterns.push(r.target);
       if (!matchesTarget(r.target, names)) {
         out.push({ level: 'warn', text: `${label}: output ${r.output} targets "${r.target}", which does not exist on the map.`, ids: [id] });
       }
@@ -118,6 +139,9 @@ export function checkScene(s: SceneData): Issue[] {
   for (const b of s.brushes) {
     if (!b.ent) continue;
     checkIo(b.id, b.ent.classname, b.ent.outputs);
+    if (b.ent.classname === 'func_detail' && (b.ent.outputs.trim() || b.ent.props.targetname?.trim())) {
+      out.push({ level: 'info', text: 'func_detail is baked into static geometry on compile; targetname and I/O outputs are ignored.', ids: [b.id] });
+    }
     if (b.ent.classname === 'trigger_teleport') {
       const tgt = b.ent.props.target?.trim() ?? '';
       if (!tgt || !matchesTarget(tgt, names))
@@ -132,6 +156,25 @@ export function checkScene(s: SceneData): Issue[] {
     checkIo(e.id, e.classname, e.outputs);
     if (e.classname.startsWith('prop_') && !e.props.model?.trim()) {
       out.push({ level: 'warn', text: `${e.classname} has an empty "model" path.`, ids: [e.id] });
+    }
+    if (e.classname === 'npc_maker') {
+      const nt = e.props.NPCType?.trim() ?? '';
+      if (!nt || !nt.toLowerCase().startsWith('npc_')) {
+        out.push({ level: 'warn', text: `npc_maker has missing or invalid NPCType${nt ? ` ("${nt}")` : ''}.`, ids: [e.id] });
+      }
+    }
+  }
+
+  // Flag brush doors that have neither Use/Touch/Starts-Open flags nor any incoming I/O link
+  for (const b of s.brushes) {
+    const cls = b.ent?.classname;
+    if (cls !== 'func_door' && cls !== 'func_door_rotating') continue;
+    const flags = Number(b.ent?.props.spawnflags ?? '0') || 0;
+    if ((flags & 1) !== 0 || (flags & 256) !== 0 || (flags & 1024) !== 0) continue;
+    const tn = b.ent?.props.targetname?.trim() ?? '';
+    const isTargeted = !!tn && targetedPatterns.some((pat) => matchesTarget(pat, new Set([tn])));
+    if (!isTargeted) {
+      out.push({ level: 'warn', text: `${cls}${tn ? ` "${tn}"` : ''} has no button/trigger targeting it and lacks Use (+USE) or Touch spawnflags.`, ids: [b.id] });
     }
   }
 
