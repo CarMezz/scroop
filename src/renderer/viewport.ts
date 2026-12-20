@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import * as Y from 'yjs';
+import { uniqueVertices } from '../shared/collision';
+import { autoNodrawOccluded, generateInfoNodes } from '../shared/optimize';
 import { parseConnections } from '../shared/check';
 import {
   clipWorldSolid,
@@ -24,6 +26,7 @@ import {
   hollowParts,
   Part,
   parseSourceVec,
+  formatSourceVec,
   rotateBox90,
   shiftEntPoints,
   snapPartToGrid,
@@ -62,7 +65,7 @@ import {
 } from '../shared/types';
 
 export type Mode = 'translate' | 'scale' | 'rotate';
-export type Tool = 'select' | 'draw' | 'clip' | 'face' | 'sculpt' | 'measure';
+export type Tool = 'select' | 'draw' | 'clip' | 'face' | 'sculpt' | 'vertex' | 'measure';
 export type ClipMode = 'both' | 'back' | 'front';
 export type ViewKind = 'persp' | 'top' | 'front' | 'side' | 'quad';
 export type PaneKind = Exclude<ViewKind, 'quad'>;
@@ -432,7 +435,7 @@ function makeMaterial(base: string, alpha: number, style: TexStyle = 'grid'): TH
   tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
-  return new THREE.ShaderMaterial({
+  const mat = new THREE.ShaderMaterial({
     uniforms: { map: { value: tex }, alpha: { value: alpha } },
     transparent: alpha < 1,
     depthWrite: alpha >= 1,
@@ -454,6 +457,8 @@ function makeMaterial(base: string, alpha: number, style: TexStyle = 'grid'): TH
         #include <colorspace_fragment>
       }`
   });
+  mat.userData.fallbackMap = tex;
+  return mat;
 }
 
 function sourceAnglesToDir(str: string | undefined): THREE.Vector3 {
@@ -481,6 +486,8 @@ export class Viewport {
   onTextPaste: (r: { brushes: number; entities: number; warnings: string[]; errors: string[]; inserted: boolean }) => void = () => {};
   onPing: (pos: V3) => void = () => {};
   onPickMaterial: (mat: string) => void = () => {};
+  textureLoader: ((mat: string) => Promise<{ w: number; h: number; data: Uint8Array } | null>) | null = null;
+  useRealTextures = true;
 
   doc!: Y.Doc;
   brushes!: Y.Map<Brush>;
@@ -553,6 +560,28 @@ export class Viewport {
   private sculpting: Map<string, Displacement> | null = null;
   private lastPointer = { x: 0, y: 0 };
 
+  // Real VTF Texture cache
+  private realTexMap = new Map<string, THREE.Texture | null>();
+  private texPending = new Set<string>();
+
+  // 3D Ladder Endpoint Handles (func_useableladder point0 / point1)
+  private ladderHandleGroup = new THREE.Group();
+  private ladderHandles: THREE.Mesh[] = [];
+  private ladderDrag: { entId: string; key: 'point0' | 'point1'; plane: THREE.Plane; pane: PaneRect; curPos: V3 } | null = null;
+
+  // Vertex Edit Tool Handles
+  private vertexGroup = new THREE.Group();
+  private vertexHandles: THREE.Mesh[] = [];
+  private vertexDrag: {
+    brushId: string;
+    solid: Solid;
+    indices: number[];
+    curVerts: V3[];
+    plane: THREE.Plane;
+    pane: PaneRect;
+    preview: THREE.LineSegments;
+  } | null = null;
+
   private grids: Record<'xz' | 'xy' | 'zy', THREE.GridHelper | null> = { xz: null, xy: null, zy: null };
   private mats = new Map<string, THREE.ShaderMaterial>();
   private items = new Map<string, Item>();
@@ -606,6 +635,24 @@ export class Viewport {
     this.cordonMesh.visible = false;
     this.cordonMesh.raycast = () => {};
     this.scene.add(this.cordonMesh);
+
+    // Ladder endpoint handles (point0 = green, point1 = amber)
+    this.ladderHandleGroup.visible = false;
+    for (const [key, col] of [['point0', 0x43d17a], ['point1', 0xffd166]] as const) {
+      const m = new THREE.Mesh(
+        handleGeo,
+        new THREE.MeshBasicMaterial({ color: col, depthTest: false, transparent: true, opacity: 0.95 })
+      );
+      m.renderOrder = 22;
+      m.userData.ladderKey = key;
+      this.ladderHandles.push(m);
+      this.ladderHandleGroup.add(m);
+    }
+    this.scene.add(this.ladderHandleGroup);
+
+    // Vertex Edit handles container
+    this.vertexGroup.visible = false;
+    this.scene.add(this.vertexGroup);
 
     // Build 6 Face Push/Pull handles
     this.faceBox = new THREE.LineSegments(boxEdges, new THREE.LineBasicMaterial({ color: 0xffd166, depthTest: false }));
@@ -913,10 +960,136 @@ export class Viewport {
     this.cancelDraw();
     this.cancelClip();
     this.clearRuler();
+    this.cancelVertexDrag();
+    this.ladderDrag = null;
     this.sculpting = null;
     this.canvas.style.cursor = t === 'select' ? '' : 'crosshair';
     this.refreshGizmo();
     this.onEvent();
+  }
+
+  setUseRealTextures(on: boolean): void {
+    this.useRealTextures = on;
+    for (const [name, mat] of this.mats) {
+      if (on) {
+        const key = name.toUpperCase();
+        const cached = this.realTexMap.get(key);
+        if (cached) {
+          mat.uniforms.map.value = cached;
+          mat.needsUpdate = true;
+        } else this.requestRealTexture(name);
+      } else if (mat.userData.fallbackMap) {
+        mat.uniforms.map.value = mat.userData.fallbackMap;
+        mat.needsUpdate = true;
+      }
+    }
+    this.onEvent();
+  }
+
+  refreshRealTextures(): void {
+    for (const tex of this.realTexMap.values()) tex?.dispose();
+    this.realTexMap.clear();
+    this.texPending.clear();
+    this.setUseRealTextures(this.useRealTextures);
+  }
+
+  private requestRealTexture(name: string): void {
+    if (!this.useRealTextures || !this.textureLoader) return;
+    const key = name.toUpperCase();
+    if (key.startsWith('TOOLS/') || key === 'LIGHTS/WHITE001') return;
+    if (this.realTexMap.has(key) || this.texPending.has(key)) return;
+    this.texPending.add(key);
+    this.textureLoader(key.toLowerCase())
+      .then((th) => {
+        this.texPending.delete(key);
+        if (!th || !th.w || !th.h || !th.data?.length) {
+          this.realTexMap.set(key, null);
+          return;
+        }
+        const tex = new THREE.DataTexture(new Uint8Array(th.data), th.w, th.h, THREE.RGBAFormat);
+        tex.flipY = true;
+        tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.generateMipmaps = true;
+        tex.anisotropy = 8;
+        tex.needsUpdate = true;
+        this.realTexMap.set(key, tex);
+        if (this.useRealTextures) {
+          for (const [mName, m] of this.mats) {
+            if (mName.toUpperCase() === key) {
+              m.uniforms.map.value = tex;
+              m.needsUpdate = true;
+            }
+          }
+        }
+      })
+      .catch(() => {
+        this.texPending.delete(key);
+        this.realTexMap.set(key, null);
+      });
+  }
+
+  autoNodraw(): number {
+    const res = autoNodrawOccluded(this.getScene());
+    if (!res.patches.length) return 0;
+    this.doc.transact(() => {
+      for (const p of res.patches) {
+        const b = this.brushes.get(p.id);
+        if (b && !b.locked) this.brushes.set(p.id, { ...b, faceMats: p.faceMats });
+      }
+    });
+    return res.changedFaces;
+  }
+
+  generateNavNodes(spacing = 256): number {
+    const nodes = generateInfoNodes(this.getScene(), spacing);
+    if (!nodes.length) return 0;
+    this.doc.transact(() => {
+      for (const n of nodes) this.entities.set(n.id, n);
+    });
+    this.select(nodes.map((n) => n.id), 'set', false);
+    return nodes.length;
+  }
+
+  captureFrame(width: number, height: number, mode: 'png' | 'rgba'): string | Uint8Array {
+    const w = Math.max(16, Math.min(2048, Math.round(width)));
+    const h = Math.max(16, Math.min(2048, Math.round(height)));
+    const tcHelper = this.tc.getHelper();
+    const prevTc = tcHelper.visible;
+    const prevFace = this.faceGroup.visible;
+    const prevLad = this.ladderHandleGroup.visible;
+    const prevVtx = this.vertexGroup.visible;
+    const prevLink = this.linkGroup.visible;
+    const prevAspect = this.persp.aspect;
+    tcHelper.visible = false;
+    this.faceGroup.visible = false;
+    this.ladderHandleGroup.visible = false;
+    this.vertexGroup.visible = false;
+    this.linkGroup.visible = false;
+    this.setGridForPane('persp');
+    this.persp.aspect = w / h;
+    this.persp.updateProjectionMatrix();
+    this.renderer.render(this.scene, this.persp);
+
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    const ctx = out.getContext('2d')!;
+    ctx.drawImage(this.canvas, 0, 0, w, h);
+
+    this.persp.aspect = prevAspect;
+    this.persp.updateProjectionMatrix();
+    tcHelper.visible = prevTc;
+    this.faceGroup.visible = prevFace;
+    this.ladderHandleGroup.visible = prevLad;
+    this.vertexGroup.visible = prevVtx;
+    this.linkGroup.visible = prevLink;
+
+    if (mode === 'png') return out.toDataURL('image/png');
+    const img = ctx.getImageData(0, 0, w, h);
+    return new Uint8Array(img.data.buffer.slice(0));
   }
 
   cycleClipMode(): ClipMode {
@@ -2342,6 +2515,7 @@ export class Viewport {
       m.visible = !this.wire;
       this.mats.set(name, m);
     }
+    this.requestRealTexture(name);
     return m;
   }
 
@@ -2519,6 +2693,13 @@ export class Viewport {
   private refreshGizmo(): void {
     this.tc.detach();
     this.faceGroup.visible = false;
+    this.ladderHandleGroup.visible = false;
+    this.clearVertexHandles();
+    if (this.tool === 'vertex') {
+      this.group = false;
+      this.rebuildVertexHandles();
+      return;
+    }
     if (this.tool !== 'select') {
       this.group = false;
       return;
@@ -2527,6 +2708,10 @@ export class Viewport {
     if (!ids.length) {
       this.group = false;
       return;
+    }
+    if (ids.length === 1) {
+      const ent = this.entities.get(ids[0]);
+      if (ent?.classname === 'func_useableladder') this.updateLadderHandles(ent);
     }
 
     const hasBrushes = ids.some((id) => this.brushes.has(id));
@@ -2561,6 +2746,180 @@ export class Viewport {
     this.pivot.position.set((bb.lo[0] + bb.hi[0]) / 2, (bb.lo[1] + bb.hi[1]) / 2, (bb.lo[2] + bb.hi[2]) / 2);
     this.tc.attach(this.pivot);
     this.tc.setMode(tcMode);
+  }
+
+  private updateLadderHandles(e: Entity): void {
+    const p0s = parseSourceVec(e.props.point0);
+    const p1s = parseSourceVec(e.props.point1);
+    const p0 = p0s ? fromSource(p0s) : ([e.pos[0], e.pos[1] - 64, e.pos[2]] as V3);
+    const p1 = p1s ? fromSource(p1s) : ([e.pos[0], e.pos[1] + 64, e.pos[2]] as V3);
+    this.ladderHandles[0].position.set(...p0);
+    this.ladderHandles[1].position.set(...p1);
+    this.ladderHandleGroup.visible = true;
+  }
+
+  private scaleAuxHandlesForCamera(cam: THREE.Camera): void {
+    if (this.ladderHandleGroup.visible) {
+      for (const m of this.ladderHandles) {
+        const sc = cam instanceof THREE.OrthographicCamera ? Math.max(4, (cam.top - cam.bottom) * 0.018) : Math.max(4, Math.min(28, cam.position.distanceTo(m.position) * 0.022));
+        m.scale.setScalar(sc);
+      }
+    }
+    if (this.vertexGroup.visible) {
+      for (const m of this.vertexHandles) {
+        const sc = cam instanceof THREE.OrthographicCamera ? Math.max(3, (cam.top - cam.bottom) * 0.015) : Math.max(3, Math.min(22, cam.position.distanceTo(m.position) * 0.018));
+        m.scale.setScalar(sc);
+      }
+    }
+  }
+
+  private tryBeginLadderDrag(e: PointerEvent, pane: PaneRect): boolean {
+    if (!this.ladderHandleGroup.visible) return false;
+    const ids = this.visibleSelection();
+    if (ids.length !== 1) return false;
+    const ent = this.entities.get(ids[0]);
+    if (!ent || ent.classname !== 'func_useableladder') return false;
+    const cam = this.cameraForPane(pane.kind, pane.width / Math.max(1, pane.height));
+    this.scaleAuxHandlesForCamera(cam);
+    this.ray.setFromCamera(this.ndcOf(e, pane), cam);
+    const hit = this.ray.intersectObjects(this.ladderHandles, false)[0];
+    if (!hit) return false;
+    const key = hit.object.userData.ladderKey as 'point0' | 'point1';
+    const normal = new THREE.Vector3();
+    cam.getWorldDirection(normal);
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hit.object.position);
+    this.ladderDrag = { entId: ent.id, key, plane, pane, curPos: [hit.object.position.x, hit.object.position.y, hit.object.position.z] };
+    this.tc.enabled = false;
+    return true;
+  }
+
+  private moveLadderDrag(e: PointerEvent): void {
+    const d = this.ladderDrag;
+    if (!d) return;
+    const cam = this.cameraForPane(d.pane.kind, d.pane.width / Math.max(1, d.pane.height));
+    this.ray.setFromCamera(this.ndcOf(e, d.pane), cam);
+    const pt = new THREE.Vector3();
+    if (!this.ray.ray.intersectPlane(d.plane, pt)) return;
+    const g = this.snap;
+    d.curPos = [snapTo(pt.x, g), snapTo(pt.y, g), snapTo(pt.z, g)];
+    const hMesh = d.key === 'point0' ? this.ladderHandles[0] : this.ladderHandles[1];
+    hMesh.position.set(...d.curPos);
+  }
+
+  private endLadderDrag(): void {
+    const d = this.ladderDrag;
+    this.ladderDrag = null;
+    this.tc.enabled = true;
+    if (!d) return;
+    const ent = this.entities.get(d.entId);
+    if (!ent) return;
+    const srcPt = formatSourceVec([d.curPos[0], -d.curPos[2], d.curPos[1]]);
+    const props = { ...ent.props, [d.key]: srcPt };
+    const p0s = parseSourceVec(props.point0);
+    const p1s = parseSourceVec(props.point1);
+    const nextPos: V3 = p0s && p1s
+      ? fromSource([(p0s[0] + p1s[0]) / 2, (p0s[1] + p1s[1]) / 2, (p0s[2] + p1s[2]) / 2])
+      : ent.pos;
+    this.doc.transact(() => this.entities.set(ent.id, { ...ent, pos: nextPos, props }));
+  }
+
+  private clearVertexHandles(): void {
+    this.cancelVertexDrag();
+    for (const m of this.vertexHandles) {
+      this.vertexGroup.remove(m);
+      (m.material as THREE.Material).dispose();
+    }
+    this.vertexHandles = [];
+    this.vertexGroup.visible = false;
+  }
+
+  private rebuildVertexHandles(): void {
+    const sel = this.visibleSelection().map((id) => this.brushes.get(id)).filter((b): b is Brush => !!b && !b.disp);
+    if (!sel.length) return;
+    for (const b of sel) {
+      const solid = worldSolidForBrush(b);
+      for (const uv of uniqueVertices(solid)) {
+        const m = new THREE.Mesh(
+          handleGeo,
+          new THREE.MeshBasicMaterial({ color: 0x00e5ff, depthTest: false, transparent: true, opacity: 0.92 })
+        );
+        m.position.set(...uv.pos);
+        m.renderOrder = 23;
+        m.userData.vtx = { brushId: b.id, solid, indices: uv.indices };
+        this.vertexHandles.push(m);
+        this.vertexGroup.add(m);
+      }
+    }
+    this.vertexGroup.visible = this.vertexHandles.length > 0;
+  }
+
+  private tryBeginVertexDrag(e: PointerEvent, pane: PaneRect): boolean {
+    if (!this.vertexGroup.visible || !this.vertexHandles.length) return false;
+    const cam = this.cameraForPane(pane.kind, pane.width / Math.max(1, pane.height));
+    this.scaleAuxHandlesForCamera(cam);
+    this.ray.setFromCamera(this.ndcOf(e, pane), cam);
+    const hit = this.ray.intersectObjects(this.vertexHandles, false)[0];
+    if (!hit) return false;
+    const info = hit.object.userData.vtx as { brushId: string; solid: Solid; indices: number[] };
+    const normal = new THREE.Vector3();
+    cam.getWorldDirection(normal);
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, hit.object.position);
+    const curVerts = info.solid.verts.map((v) => [...v] as V3);
+    const geo = new THREE.BufferGeometry();
+    const preview = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xffd166, depthTest: false }));
+    preview.renderOrder = 24;
+    this.scene.add(preview);
+    this.vertexDrag = { brushId: info.brushId, solid: info.solid, indices: info.indices, curVerts, plane, pane, preview };
+    this.updateVertexPreview();
+    return true;
+  }
+
+  private updateVertexPreview(): void {
+    const d = this.vertexDrag;
+    if (!d) return;
+    const pts: number[] = [];
+    for (const f of d.solid.faces) {
+      for (let i = 0; i < f.length; i++) {
+        pts.push(...d.curVerts[f[i]], ...d.curVerts[f[(i + 1) % f.length]]);
+      }
+    }
+    d.preview.geometry.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  }
+
+  private moveVertexDrag(e: PointerEvent): void {
+    const d = this.vertexDrag;
+    if (!d) return;
+    const cam = this.cameraForPane(d.pane.kind, d.pane.width / Math.max(1, d.pane.height));
+    this.ray.setFromCamera(this.ndcOf(e, d.pane), cam);
+    const pt = new THREE.Vector3();
+    if (!this.ray.ray.intersectPlane(d.plane, pt)) return;
+    const g = this.snap;
+    const snapped: V3 = [snapTo(pt.x, g), snapTo(pt.y, g), snapTo(pt.z, g)];
+    for (const idx of d.indices) d.curVerts[idx] = snapped;
+    this.updateVertexPreview();
+  }
+
+  private cancelVertexDrag(): void {
+    if (!this.vertexDrag) return;
+    this.scene.remove(this.vertexDrag.preview);
+    this.vertexDrag.preview.geometry.dispose();
+    (this.vertexDrag.preview.material as THREE.Material).dispose();
+    this.vertexDrag = null;
+  }
+
+  private endVertexDrag(): void {
+    const d = this.vertexDrag;
+    if (!d) return;
+    this.cancelVertexDrag();
+    const b = this.brushes.get(d.brushId);
+    if (!b) return;
+    const norm = solidToNormalizedPolys({ verts: d.curVerts, faces: d.solid.faces });
+    if (!norm) return;
+    const { rot: _r, disp: _d, ...rest } = b;
+    this.doc.transact(() => {
+      this.brushes.set(b.id, { ...rest, pos: norm.pos, size: norm.size, shape: 'box', polys: norm.polys });
+    });
+    this.refreshGizmo();
   }
 
   private updateFaceHandlesFromBounds(customBounds?: { lo: V3; hi: V3 }): void {
@@ -3396,6 +3755,12 @@ export class Viewport {
           void c.requestPointerLock?.();
         } else this.panning = pane.kind;
       } else if (e.button === 0) {
+        if (!e.altKey && this.tool === 'vertex' && this.tryBeginVertexDrag(e, pane)) {
+          return;
+        }
+        if (!e.altKey && this.tool === 'select' && this.tryBeginLadderDrag(e, pane)) {
+          return;
+        }
         if (!e.altKey && this.tool === 'select' && this.mode === 'scale' && this.tryBeginFaceDrag(e, pane)) {
           return;
         }
@@ -3433,6 +3798,14 @@ export class Viewport {
         this.look = false;
         this.panning = null;
       } else if (e.button === 0) {
+        if (this.vertexDrag) {
+          this.endVertexDrag();
+          return;
+        }
+        if (this.ladderDrag) {
+          this.endLadderDrag();
+          return;
+        }
         if (this.faceDrag) {
           this.endFaceDrag();
           return;
@@ -3469,6 +3842,14 @@ export class Viewport {
     });
     window.addEventListener('pointermove', (e) => {
       this.lastPointer = { x: e.clientX, y: e.clientY };
+      if (this.vertexDrag) {
+        this.moveVertexDrag(e);
+        return;
+      }
+      if (this.ladderDrag) {
+        this.moveLadderDrag(e);
+        return;
+      }
       if (this.faceDrag) {
         const pane = this.down?.pane ?? this.paneAt(e.clientX, e.clientY);
         this.moveFaceDrag(e, pane);
@@ -3609,6 +3990,7 @@ export class Viewport {
     else if (c === 'KeyW') this.setMode('translate');
     else if (c === 'KeyE') this.setMode('rotate');
     else if (c === 'KeyR') this.setMode('scale');
+    else if (c === 'KeyV' && e.shiftKey) this.consume(e, () => this.setTool(this.tool === 'vertex' ? 'select' : 'vertex'));
     else if (c === 'KeyV') this.setTool('select');
     else if (c === 'KeyB') this.setTool('draw');
     else if (c === 'KeyX') {
@@ -3804,6 +4186,7 @@ export class Viewport {
       this.setGridForPane(p.kind);
       const cam = this.cameraForPane(p.kind, p.pw / p.ph);
       this.scaleFaceHandlesForCamera(cam);
+      this.scaleAuxHandlesForCamera(cam);
       this.renderer.setViewport(p.x, p.y, p.pw, p.ph);
       this.renderer.setScissor(p.x, p.y, p.pw, p.ph);
       this.renderer.render(this.scene, cam);
@@ -3844,6 +4227,7 @@ export class Viewport {
       this.renderQuad(w, h);
     } else {
       this.scaleFaceHandlesForCamera(this.cam);
+      this.scaleAuxHandlesForCamera(this.cam);
       this.renderer.render(this.scene, this.cam);
     }
     requestAnimationFrame(this.loop);

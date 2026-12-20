@@ -18,6 +18,10 @@ const api: ElectronApi = {
   setProjectChapter: (name, chapterNum, chapterTitle, alsoMenuBg) =>
     ipcRenderer.invoke('project:set-chapter', name, chapterNum, chapterTitle, alsoMenuBg),
   prepareWorkshopPackage: () => ipcRenderer.invoke('project:workshop-pack'),
+  saveWorkshopPreview: (pngDataUrl) => ipcRenderer.invoke('project:save-preview', pngDataUrl),
+  saveChapterThumb: (chapterNum, width, height, rgba) => ipcRenderer.invoke('project:save-chapter-thumb', chapterNum, width, height, rgba),
+  checkChangelevels: () => ipcRenderer.invoke('project:check-changelevels'),
+  addReturnLandmark: (targetMap, landmarkName, pos) => ipcRenderer.invoke('project:add-landmark', targetMap, landmarkName, pos),
   createCustomMaterial: (req) => ipcRenderer.invoke('project:create-mat', req),
   launchModMenu: () => ipcRenderer.invoke('project:launch-menu'),
   compile: (req) => ipcRenderer.invoke('compile', req),

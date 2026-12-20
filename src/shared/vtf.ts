@@ -204,3 +204,67 @@ export function decodeVtf(buf: Uint8Array, maxDim = 128): Thumb | null {
   }
   return { w: tw, h: th, data: out };
 }
+
+const pow2Ceil = (n: number): number => {
+  let p = 1;
+  while (p < n && p < 2048) p <<= 1;
+  return p;
+};
+
+/** Resamples an RGBA buffer bilinearly/nearest to [tw, th]. */
+function resampleRgba(src: Uint8Array, w: number, h: number, tw: number, th: number): Uint8Array {
+  if (w === tw && h === th) return src;
+  const out = new Uint8Array(tw * th * 4);
+  for (let y = 0; y < th; y++) {
+    const sy = Math.min(h - 1, Math.floor((y * h) / th));
+    for (let x = 0; x < tw; x++) {
+      const sx = Math.min(w - 1, Math.floor((x * w) / tw));
+      const si = (sy * w + sx) * 4;
+      const di = (y * tw + x) * 4;
+      out[di] = src[si];
+      out[di + 1] = src[si + 1];
+      out[di + 2] = src[si + 2];
+      out[di + 3] = src[si + 3];
+    }
+  }
+  return out;
+}
+
+/**
+ * Encodes an RGBA8888 image as a valid uncompressed VTF v7.2 file (great for UI chapter thumbnails).
+ * Automatically resizes to power-of-two dimensions required by older Source Engine builds.
+ */
+export function encodeVtfRgba(w: number, h: number, rgba: Uint8Array, clamp = true): Uint8Array {
+  const tw = pow2Ceil(Math.max(4, Math.min(1024, Math.round(w))));
+  const th = pow2Ceil(Math.max(4, Math.min(1024, Math.round(h))));
+  const pixels = resampleRgba(rgba, w, h, tw, th);
+  const headerSize = 80;
+  const out = new Uint8Array(headerSize + pixels.length);
+  const dv = new DataView(out.buffer);
+  out[0] = 0x56; // V
+  out[1] = 0x54; // T
+  out[2] = 0x46; // F
+  out[3] = 0x00;
+  dv.setUint32(4, 7, true); // version major
+  dv.setUint32(8, 2, true); // version minor
+  dv.setUint32(12, headerSize, true);
+  dv.setUint16(16, tw, true);
+  dv.setUint16(18, th, true);
+  // CLAMP_S (0x04) | CLAMP_T (0x08) | NOMIP (0x100) | NOLOD (0x200) | EIGHTBITALPHA (0x2000)
+  const flags = (clamp ? 0x0c : 0) | 0x100 | 0x200 | 0x2000;
+  dv.setUint32(20, flags, true);
+  dv.setUint16(24, 1, true); // frames
+  dv.setUint16(26, 0, true); // firstFrame
+  dv.setFloat32(32, 0.5, true); // reflectivity RGB
+  dv.setFloat32(36, 0.5, true);
+  dv.setFloat32(40, 0.5, true);
+  dv.setFloat32(48, 1.0, true); // bumpmapScale
+  dv.setInt32(52, 0, true); // IMAGE_FORMAT_RGBA8888
+  out[56] = 1; // mipmapCount
+  dv.setInt32(57, -1, true); // lowResImageFormat (none)
+  out[61] = 0; // lowResWidth
+  out[62] = 0; // lowResHeight
+  dv.setUint16(63, 1, true); // depth
+  out.set(pixels, headerSize);
+  return out;
+}

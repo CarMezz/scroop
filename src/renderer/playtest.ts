@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { parseConnections } from '../shared/check';
-import { dispSide, sampleDisplacement, Solid, solidFor, solidForBrush } from '../shared/geometry';
+import { aabbIntersectsConvex, convexSurfaceY } from '../shared/collision';
+import { dispSide, sampleDisplacement, Solid, solidFor, solidForBrush, worldSolidForBrush } from '../shared/geometry';
 import { parseSourceVec } from '../shared/ops';
 import {
   Brush,
@@ -38,6 +39,8 @@ interface SimBrush {
   moveProgress: number;
   moveDir: -1 | 0 | 1;
   moveSpeed: number;
+  rotDeg: number;
+  rotDist: number;
   waitTime: number;
   waitTimer: number;
   inside: boolean;
@@ -45,6 +48,14 @@ interface SimBrush {
   health: number;
   outputs: string;
   props: Record<string, string>;
+  worldSolid?: Solid;
+  solidDirty?: boolean;
+}
+
+export interface PlaytestAssets {
+  loadThumb?: (mat: string) => Promise<{ w: number; h: number; data: Uint8Array } | null>;
+  loadModelBounds?: (mdl: string) => Promise<{ min: V3; max: V3 } | null>;
+  loadSound?: (snd: string) => Promise<Uint8Array | null>;
 }
 
 interface SimEntity {
@@ -68,6 +79,14 @@ interface SimEntity {
   isPickup: boolean;
   ladderA?: V3;
   ladderB?: V3;
+  soundBuf?: AudioBuffer;
+  soundSource?: AudioBufferSourceNode;
+  soundGain?: GainNode;
+  soundPlaying?: boolean;
+  soundVol?: number;
+  soundRadius?: number;
+  soundLoop?: boolean;
+  soundGlobal?: boolean;
   props: Record<string, string>;
   outputs: string;
 }
@@ -265,6 +284,8 @@ export class PlaytestSession {
   private geos: THREE.BufferGeometry[] = [];
   private mats: THREE.Material[] = [];
   private textures: THREE.Texture[] = [];
+  private audioCtx: AudioContext | null = null;
+  private runToken = 0;
 
   private spawnPos: V3 = [0, 8, 0];
   private spawnYaw = 0;
@@ -297,9 +318,16 @@ export class PlaytestSession {
     this.dom.exitBtn.addEventListener('click', () => this.stop());
   }
 
-  start(data: SceneData, customMatColors?: Map<string, string>): void {
+  start(data: SceneData, customMatColors?: Map<string, string>, assets?: PlaytestAssets): void {
     this.stop();
+    const token = ++this.runToken;
     this.active = true;
+    try {
+      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AC && assets?.loadSound) this.audioCtx = new AC();
+    } catch {
+      this.audioCtx = null;
+    }
     this.dom.overlay.hidden = false;
     this.dom.hudBanner.textContent = '';
     this.dom.hudPrompt.textContent = '';
@@ -394,6 +422,24 @@ export class PlaytestSession {
           });
       matCache.set(key, m);
       this.mats.push(m);
+      if (assets?.loadThumb && !isUnlit && m instanceof THREE.MeshLambertMaterial) {
+        const lam = m;
+        assets
+          .loadThumb(key.toLowerCase())
+          .then((th) => {
+            if (token !== this.runToken || !this.active || !th || !th.w || !th.h || !th.data?.length) return;
+            const realTex = new THREE.DataTexture(new Uint8Array(th.data), th.w, th.h, THREE.RGBAFormat);
+            realTex.flipY = true;
+            realTex.wrapS = realTex.wrapT = THREE.RepeatWrapping;
+            realTex.colorSpace = THREE.SRGBColorSpace;
+            realTex.needsUpdate = true;
+            this.textures.push(realTex);
+            lam.map = realTex;
+            lam.color.setHex(0xffffff);
+            lam.needsUpdate = true;
+          })
+          .catch(() => {});
+      }
       return m;
     };
 
@@ -455,16 +501,27 @@ export class PlaytestSession {
         moveDist = Math.max(8, proj - lip);
       }
       const moveOffset: V3 = [moveDirVec[0] * moveDist, moveDirVec[1] * moveDist, moveDirVec[2] * moveDist];
+      const rotDist = cls === 'func_door_rotating' ? Number(props.distance ?? '90') || 90 : 0;
       const startsOpen = (cls === 'func_door' || cls === 'func_door_rotating') && (flags & 1) !== 0;
+      const initRotDeg = cls === 'func_door_rotating' && startsOpen ? rotDist : 0;
+      const needsConvex =
+        !b.disp &&
+        ((!!b.polys && b.polys.length >= 4) ||
+          (!!b.rot && b.rot.some((x) => Math.abs(x) > 1e-3)) ||
+          (b.shape !== 'box' && (!b.shape.startsWith('wedge') || b.shape.startsWith('wedge_top'))) ||
+          cls === 'func_door_rotating');
 
       const sb: SimBrush = {
         id: b.id,
         data: b,
         mesh,
         basePos: [...b.pos] as V3,
-        curPos: startsOpen
-          ? [b.pos[0] + moveOffset[0], b.pos[1] + moveOffset[1], b.pos[2] + moveOffset[2]]
-          : ([...b.pos] as V3),
+        curPos:
+          cls === 'func_door_rotating'
+            ? ([...b.pos] as V3)
+            : startsOpen
+              ? [b.pos[0] + moveOffset[0], b.pos[1] + moveOffset[1], b.pos[2] + moveOffset[2]]
+              : ([...b.pos] as V3),
         size: [...b.size] as V3,
         shape: b.shape,
         classname: cls,
@@ -479,14 +536,20 @@ export class PlaytestSession {
         moveProgress: startsOpen ? 1 : 0,
         moveDir: 0,
         moveSpeed: Math.max(16, Number(props.speed ?? '110') || 110),
+        rotDeg: initRotDeg,
+        rotDist,
         waitTime: Number(props.wait ?? '3'),
         waitTimer: 0,
         inside: false,
         cooldown: 0,
         health: Math.max(1, Number(props.health ?? '35') || 35),
         outputs: b.ent?.outputs ?? '',
-        props
+        props,
+        solidDirty: needsConvex
       };
+      if (cls === 'func_door_rotating') {
+        mesh.rotation.y = THREE.MathUtils.degToRad((b.rot?.[1] ?? 0) + initRotDeg);
+      }
       mesh.position.set(...sb.curPos);
       mesh.userData.simBrush = sb;
       this.brushes.push(sb);
@@ -607,6 +670,26 @@ export class PlaytestSession {
           o.userData.simEnt = se;
         });
         this.scene.add(se.mesh);
+      } else if (cls === 'ambient_generic') {
+        const flags = Number(e.props.spawnflags ?? '0') || 0;
+        se.soundGlobal = (flags & 1) !== 0;
+        se.soundLoop = (flags & 32) === 0;
+        se.soundVol = Math.max(0, Math.min(1, (Number(e.props.health ?? '10') || 10) / 10));
+        se.soundRadius = Math.max(64, Number(e.props.radius ?? '1250') || 1250);
+        const startSilent = (flags & 16) !== 0;
+        const sndPath = (e.props.message ?? '').trim();
+        if (this.audioCtx && assets?.loadSound && sndPath) {
+          const ctx = this.audioCtx;
+          assets
+            .loadSound(sndPath.replace(/^sound\//i, '').replace(/\\/g, '/').toLowerCase())
+            .then((bytes) => (bytes ? ctx.decodeAudioData(bytes.slice().buffer) : null))
+            .then((buf) => {
+              if (!buf || token !== this.runToken || !this.active) return;
+              se.soundBuf = buf;
+              if (!startSilent) this.playAmbient(se);
+            })
+            .catch(() => {});
+        }
       } else if (se.isPickup || cls.startsWith('prop_')) {
         const col = cls.startsWith('weapon_')
           ? 0xd4a22c
@@ -618,14 +701,33 @@ export class PlaytestSession {
                 ? 0xe88b1e
                 : 0x6283a8;
         const size: V3 = cls.startsWith('prop_') ? [26, 44, 26] : [18, 12, 18];
-        const geo = new THREE.BoxGeometry(...size);
+        const geo = new THREE.BoxGeometry(1, 1, 1);
         const mat = new THREE.MeshLambertMaterial({ color: col });
         this.geos.push(geo);
         this.mats.push(mat);
         const m = new THREE.Mesh(geo, mat);
+        m.scale.set(...size);
         m.position.set(e.pos[0], e.pos[1] + size[1] / 2, e.pos[2]);
         this.scene.add(m);
         se.mesh = m;
+        if (cls.startsWith('prop_') && assets?.loadModelBounds && e.props.model) {
+          const mdl = e.props.model.replace(/\\/g, '/').toLowerCase();
+          assets
+            .loadModelBounds(mdl)
+            .then((bb) => {
+              if (!bb || token !== this.runToken || !this.active || !se.mesh) return;
+              const sx = Math.max(4, bb.max[0] - bb.min[0]);
+              const sz = Math.max(4, bb.max[1] - bb.min[1]);
+              const sy = Math.max(4, bb.max[2] - bb.min[2]);
+              se.mesh.scale.set(sx, sy, sz);
+              se.mesh.position.set(
+                e.pos[0] + (bb.min[0] + bb.max[0]) / 2,
+                e.pos[1] + (bb.min[2] + bb.max[2]) / 2,
+                e.pos[2] - (bb.min[1] + bb.max[1]) / 2
+              );
+            })
+            .catch(() => {});
+        }
       }
 
       this.entities.push(se);
@@ -651,7 +753,13 @@ export class PlaytestSession {
   stop(): void {
     if (!this.active) return;
     this.active = false;
+    this.runToken++;
     cancelAnimationFrame(this.raf);
+    if (this.audioCtx) {
+      for (const se of this.entities) this.stopAmbient(se);
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
     if (document.pointerLockElement === this.dom.canvas) document.exitPointerLock?.();
     for (const [t, ev, fn] of this.boundHandlers) t.removeEventListener(ev, fn);
     this.boundHandlers = [];
@@ -729,6 +837,7 @@ export class PlaytestSession {
   private bindInput(): void {
     this.on(window, 'resize', () => this.resize());
     this.on(this.dom.canvas, 'pointerdown', ((e: PointerEvent) => {
+      if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume().catch(() => {});
       if (document.pointerLockElement !== this.dom.canvas) {
         this.dom.canvas.requestPointerLock?.();
         return;
@@ -908,7 +1017,17 @@ export class PlaytestSession {
         } else if (inp === 'turnon' && se.light) se.light.visible = true;
         else if (inp === 'turnoff' && se.light) se.light.visible = false;
         else if (inp === 'toggle' && se.light) se.light.visible = !se.light.visible;
-        else if (inp === 'endgame' && se.classname === 'game_end') this.showBanner('LEVEL COMPLETE (ESC to return)', 6);
+        else if (se.classname === 'ambient_generic') {
+          if (inp === 'playsound') this.playAmbient(se);
+          else if (inp === 'stopsound' || inp === 'fadeout') this.stopAmbient(se);
+          else if (inp === 'togglesound') {
+            if (se.soundPlaying) this.stopAmbient(se);
+            else this.playAmbient(se);
+          } else if (inp === 'volume') {
+            const v = Number(ev.param);
+            if (Number.isFinite(v)) se.soundVol = Math.max(0, Math.min(1, v / 10));
+          }
+        } else if (inp === 'endgame' && se.classname === 'game_end') this.showBanner('LEVEL COMPLETE (ESC to return)', 6);
         else if (inp === 'kill') {
           se.killed = true;
           if (se.mesh) se.mesh.visible = false;
@@ -1119,6 +1238,82 @@ export class PlaytestSession {
     return this.crouched ? 36 : 64;
   }
 
+  private playAmbient(se: SimEntity): void {
+    if (!this.audioCtx || !se.soundBuf) return;
+    this.stopAmbient(se);
+    const src = this.audioCtx.createBufferSource();
+    src.buffer = se.soundBuf;
+    src.loop = !!se.soundLoop;
+    const gain = this.audioCtx.createGain();
+    gain.gain.value = this.ambientGainFor(se);
+    src.connect(gain);
+    gain.connect(this.audioCtx.destination);
+    src.onended = () => {
+      if (se.soundSource === src) se.soundPlaying = false;
+    };
+    src.start(0);
+    se.soundSource = src;
+    se.soundGain = gain;
+    se.soundPlaying = true;
+  }
+
+  private stopAmbient(se: SimEntity): void {
+    if (se.soundSource) {
+      try {
+        se.soundSource.stop();
+        se.soundSource.disconnect();
+      } catch {
+        /* already stopped */
+      }
+      se.soundSource = undefined;
+    }
+    if (se.soundGain) {
+      try {
+        se.soundGain.disconnect();
+      } catch {
+        /* ignore */
+      }
+      se.soundGain = undefined;
+    }
+    se.soundPlaying = false;
+  }
+
+  private ambientGainFor(se: SimEntity): number {
+    const base = se.soundVol ?? 0.5;
+    if (se.soundGlobal) return base * 0.65;
+    const r = se.soundRadius ?? 1250;
+    const d = Math.hypot(this.pos.x - se.pos[0], this.pos.y - se.pos[1], this.pos.z - se.pos[2]);
+    if (d >= r) return 0;
+    const falloff = 1 - d / r;
+    return base * falloff * falloff;
+  }
+
+  private getBrushWorldSolid(b: SimBrush): Solid {
+    if (!b.worldSolid || b.solidDirty) {
+      const rot: V3 =
+        b.classname === 'func_door_rotating'
+          ? [b.data.rot?.[0] ?? 0, (b.data.rot?.[1] ?? 0) + b.rotDeg, b.data.rot?.[2] ?? 0]
+          : b.data.rot ?? [0, 0, 0];
+      b.worldSolid = worldSolidForBrush({
+        ...b.data,
+        pos: b.curPos,
+        size: b.size,
+        rot
+      });
+      b.solidDirty = false;
+    }
+    return b.worldSolid;
+  }
+
+  private usesConvexTest(b: SimBrush): boolean {
+    if (b.data.disp && b.shape === 'box' && !b.data.polys) return false;
+    if (b.data.polys && b.data.polys.length >= 4) return true;
+    if (b.classname === 'func_door_rotating') return true;
+    if (b.data.rot && b.data.rot.some((x) => Math.abs(x) > 1e-3)) return true;
+    if (b.shape !== 'box' && (!b.shape.startsWith('wedge') || b.shape.startsWith('wedge_top'))) return true;
+    return false;
+  }
+
   private brushSurfaceY(px: number, pz: number, b: SimBrush): number {
     const bx0 = b.curPos[0] - b.size[0] / 2;
     const bx1 = b.curPos[0] + b.size[0] / 2;
@@ -1131,6 +1326,9 @@ export class PlaytestSession {
       const v = (bz1 - pz) / Math.max(1, bz1 - bz0);
       return by1 + sampleDisplacement(b.data.disp, u, v);
     }
+    if (this.usesConvexTest(b)) {
+      return convexSurfaceY(px, pz, 16, this.getBrushWorldSolid(b), by1);
+    }
     if (b.shape.startsWith('wedge') && !b.shape.startsWith('wedge_top')) {
       return this.wedgeSurfaceY(px, pz, bx0, bx1, by0, by1, bz0, bz1, b.shape);
     }
@@ -1139,6 +1337,9 @@ export class PlaytestSession {
 
   private overlapsBrush(px: number, py: number, pz: number, h: number, b: SimBrush): boolean {
     const r = 16;
+    if (this.usesConvexTest(b)) {
+      return aabbIntersectsConvex([px - r, py, pz - r], [px + r, py + h, pz + r], this.getBrushWorldSolid(b));
+    }
     const bx0 = b.curPos[0] - b.size[0] / 2;
     const bx1 = b.curPos[0] + b.size[0] / 2;
     const by0 = b.curPos[1] - b.size[1] / 2;
@@ -1210,7 +1411,26 @@ export class PlaytestSession {
     for (const b of this.brushes) {
       if (b.killed) continue;
       if (b.cooldown > 0) b.cooldown = Math.max(0, b.cooldown - dt);
-      if (b.classname === 'func_door' || b.classname === 'func_movelinear' || b.classname === 'func_door_rotating') {
+      if (b.classname === 'func_door_rotating') {
+        if (b.moveDir !== 0) {
+          const distDeg = Math.max(1, Math.abs(b.rotDist || 90));
+          b.moveProgress = Math.max(0, Math.min(1, b.moveProgress + (b.moveDir * b.moveSpeed * dt) / distDeg));
+          b.rotDeg = b.rotDist * b.moveProgress;
+          b.mesh.rotation.y = THREE.MathUtils.degToRad((b.data.rot?.[1] ?? 0) + b.rotDeg);
+          b.solidDirty = true;
+          if (b.moveProgress >= 1 && b.moveDir > 0) {
+            b.moveDir = 0;
+            this.fireOutput(b.outputs, 'OnFullyOpen');
+            if (b.waitTime > 0) b.waitTimer = b.waitTime;
+          } else if (b.moveProgress <= 0 && b.moveDir < 0) {
+            b.moveDir = 0;
+            this.fireOutput(b.outputs, 'OnFullyClosed');
+          }
+        } else if (b.waitTimer > 0) {
+          b.waitTimer -= dt;
+          if (b.waitTimer <= 0) b.moveDir = -1;
+        }
+      } else if (b.classname === 'func_door' || b.classname === 'func_movelinear') {
         if (b.moveDir !== 0) {
           const dist = Math.max(1, Math.hypot(...b.moveOffset));
           const prev: V3 = [...b.curPos] as V3;
@@ -1221,6 +1441,7 @@ export class PlaytestSession {
             b.basePos[2] + b.moveOffset[2] * b.moveProgress
           ];
           b.mesh.position.set(...b.curPos);
+          b.solidDirty = true;
           const dy = b.curPos[1] - prev[1];
           const topPrev = prev[1] + b.size[1] / 2;
           if (
@@ -1391,6 +1612,8 @@ export class PlaytestSession {
           se.timerAcc = 0;
           this.fireOutput(se.outputs, 'OnTimer');
         }
+      } else if (se.classname === 'ambient_generic' && se.soundPlaying && se.soundGain) {
+        se.soundGain.gain.value = this.ambientGainFor(se);
       } else if (se.classname === 'env_spark') {
         se.sparkAcc = (se.sparkAcc ?? 1) - dt;
         if (se.sparkAcc <= 0) {

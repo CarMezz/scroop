@@ -1,3 +1,4 @@
+import { checkAreaportalBrush } from './optimize';
 import { parseSourceVec } from './ops';
 import { NON_SEALING, SceneData, V3 } from './types';
 
@@ -137,9 +138,16 @@ export function checkScene(s: SceneData): Issue[] {
     }
   };
 
+  // Pre-collect sealing world brushes for func_areaportal checks
+  const sealingWorld = s.brushes.filter((b) => !b.ent && !NON_SEALING.has(b.material));
+
   for (const b of s.brushes) {
     if (!b.ent) continue;
     checkIo(b.id, b.ent.classname, b.ent.outputs);
+    if (b.ent.classname === 'func_areaportal') {
+      const msg = checkAreaportalBrush(b, sealingWorld);
+      if (msg) out.push({ level: 'warn', text: msg, ids: [b.id] });
+    }
     if (b.ent.classname === 'func_detail' && (b.ent.outputs.trim() || b.ent.props.targetname?.trim())) {
       out.push({ level: 'info', text: 'func_detail is baked into static geometry on compile; targetname and I/O outputs are ignored.', ids: [b.id] });
     }

@@ -20,7 +20,10 @@ import { AssetStore, resolveSearchPaths } from '../src/main/assets';
 import { VpkArchive } from '../src/main/vpk';
 import { parseKv, parseVmt } from '../src/shared/kv';
 import { Brush, ENTITY_DEFS, Entity, fromSource, MATERIALS, SHAPES, V3 } from '../src/shared/types';
-import { decodeVtf, imageSize } from '../src/shared/vtf';
+import { aabbIntersectsConvex, convexSurfaceY, uniqueVertices } from '../src/shared/collision';
+import { worldSolidForBrush } from '../src/shared/geometry';
+import { autoNodrawOccluded, checkAreaportalBrush, collectSceneAssetRefs, generateInfoNodes } from '../src/shared/optimize';
+import { decodeVtf, encodeVtfRgba, imageSize } from '../src/shared/vtf';
 
 let failed = 0;
 let passed = 0;
@@ -487,6 +490,84 @@ try {
   ok(store.has('materials/concrete/wall1.vtf') && !store.has('materials/zzz.vtf'), 'has()');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
+}
+
+// ============================================================ v0.7.0: VTF encoder, SAT collision, optimize/nav/areaportal
+console.log('v0.7.0 modules');
+{
+  // encodeVtfRgba roundtrip (including non-POT resize to power of two)
+  const srcW = 6;
+  const srcH = 4;
+  const px = new Uint8Array(srcW * srcH * 4);
+  for (let i = 0; i < srcW * srcH; i++) px.set([20, 140, 220, 255], i * 4);
+  const vtf = encodeVtfRgba(srcW, srcH, px, true);
+  const dec = decodeVtf(vtf, 128)!;
+  ok(!!dec && dec.w === 8 && dec.h === 4 && dec.data[0] === 20 && dec.data[1] === 140 && dec.data[2] === 220 && dec.data[3] === 255, `encodeVtfRgba roundtrip (${dec?.w}x${dec?.h})`);
+
+  // SAT convex collision (rotated box + cylinder + wedge)
+  const rotBox = worldSolidForBrush({
+    id: 'rb1',
+    pos: [0, 32, 0],
+    size: [128, 64, 32],
+    material: 'DEV/GRAYGRID',
+    shape: 'box',
+    rot: [0, 45, 0]
+  });
+  ok(aabbIntersectsConvex([-16, 0, -16], [16, 72, 16], rotBox), 'SAT hits center of 45-deg rotated box');
+  ok(!aabbIntersectsConvex([52, 0, 52], [84, 72, 84], rotBox), 'SAT misses empty AABB corner of 45-deg rotated box');
+  ok(near(convexSurfaceY(0, 0, 12, rotBox, 0), 64, 0.2), 'convexSurfaceY returns top of rotated box');
+  const cyl = worldSolidForBrush({ id: 'c1', pos: [0, 32, 0], size: [64, 64, 64], material: 'DEV/GRAYGRID', shape: 'cyl12' });
+  ok(!aabbIntersectsConvex([26, 0, 26], [42, 72, 42], cyl), 'SAT misses empty corner outside cylinder');
+  ok(uniqueVertices(rotBox).length === 8, 'uniqueVertices deduplicates rotated box corners');
+
+  // autoNodrawOccluded: two adjacent slabs share one fully occluded face on each side
+  const nodrawRes = autoNodrawOccluded({
+    version: 2,
+    meta: { skyname: 'sky_day01_01' },
+    brushes: [
+      { id: 'a', pos: [0, 32, 0], size: [64, 64, 64], material: 'CONCRETE/CONCRETEWALL001A', shape: 'box' },
+      { id: 'b', pos: [64, 32, 0], size: [64, 64, 64], material: 'CONCRETE/CONCRETEWALL001A', shape: 'box' }
+    ],
+    entities: []
+  });
+  ok(nodrawRes.changedFaces === 2 && nodrawRes.patches.length === 2, `autoNodrawOccluded marks shared hidden faces (${nodrawRes.changedFaces})`);
+
+  // generateInfoNodes: sealed room gets ground info_node(s) inside, not on roof
+  const room = parseTextMap('room -256 -256 -16 256 256 192 CONCRETE/CONCRETEWALL001A');
+  const navNodes = generateInfoNodes(normalizeScene({ brushes: room.brushes, entities: [] }), 256);
+  ok(navNodes.length >= 1 && navNodes.every((n) => n.pos[1] > 0 && n.pos[1] < 192), `generateInfoNodes places nodes inside sealed room (${navNodes.length})`);
+
+  // checkAreaportalBrush: floating portal warns, sealed doorway passes
+  const apFloat = checkAreaportalBrush(
+    { id: 'ap1', pos: [0, 56, 0], size: [64, 112, 8], material: 'TOOLS/TOOLSAREAPORTAL', shape: 'box', ent: { classname: 'func_areaportal', props: {}, outputs: '' } },
+    room.brushes
+  );
+  ok(typeof apFloat === 'string' && /areaportal/.test(apFloat), 'checkAreaportalBrush warns on floating portal');
+  const apOk = checkAreaportalBrush(
+    { id: 'ap2', pos: [0, 56, 0], size: [64, 112, 8], material: 'TOOLS/TOOLSAREAPORTAL', shape: 'box', ent: { classname: 'func_areaportal', props: {}, outputs: '' } },
+    [
+      { id: 'fl', pos: [0, -8, 0], size: [256, 16, 64], material: 'CONCRETE/CONCRETEFLOOR001A', shape: 'box' },
+      { id: 'lt', pos: [0, 120, 0], size: [256, 16, 64], material: 'CONCRETE/CONCRETEWALL001A', shape: 'box' },
+      { id: 'lw', pos: [-64, 56, 0], size: [64, 112, 64], material: 'CONCRETE/CONCRETEWALL001A', shape: 'box' },
+      { id: 'rw', pos: [64, 56, 0], size: [64, 112, 64], material: 'CONCRETE/CONCRETEWALL001A', shape: 'box' }
+    ]
+  );
+  ok(apOk === null, `checkAreaportalBrush accepts sealed doorway portal (${apOk})`);
+
+  // collectSceneAssetRefs gathers materials (incl. faceMats), models, and ambient_generic sounds
+  const refs = collectSceneAssetRefs({
+    version: 2,
+    meta: { skyname: 'sky_day01_01' },
+    brushes: [
+      { id: 'r1', pos: [0, 0, 0], size: [64, 64, 64], material: 'SRCOOP/CUSTOM_WALL', faceMats: { 0: 'BRICK/BRICKWALL003A', 1: 'TOOLS/TOOLSNODRAW' }, shape: 'box' }
+    ],
+    entities: [
+      { id: 'p1', classname: 'prop_static', pos: [0, 0, 0], size: [16, 16, 16], props: { model: 'models/props_c17/oildrum001.mdl' }, outputs: '' },
+      { id: 's1', classname: 'ambient_generic', pos: [0, 0, 0], size: [16, 16, 16], props: { message: 'sound/ambient/hum.wav' }, outputs: '' }
+    ]
+  });
+  ok(refs.materials.includes('srcoop/custom_wall') && refs.materials.includes('brick/brickwall003a') && !refs.materials.includes('tools/toolsnodraw'), 'collectSceneAssetRefs filters tools/* and keeps faceMats');
+  ok(refs.models[0] === 'models/props_c17/oildrum001.mdl' && refs.sounds[0] === 'ambient/hum.wav', 'collectSceneAssetRefs collects models and sounds');
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

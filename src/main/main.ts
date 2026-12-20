@@ -18,9 +18,13 @@ import {
   resolveGameFolder,
   safeGameName
 } from '../shared/gamePaths';
+import { parseVmt } from '../shared/kv';
 import { parsePointfile } from '../shared/pointfile';
 import { buildStarterScene, templateStarterKind } from '../shared/prefabs';
+import { normalizeScene } from '../shared/scene';
+import { encodeVtfRgba } from '../shared/vtf';
 import type {
+  ChangelevelIssue,
   CompileRequest,
   CompileResult,
   CompilerSettings,
@@ -411,6 +415,7 @@ async function prepareWorkshopPackage(win: BrowserWindow | null): Promise<Worksh
     return { ok: false, notes: ['Pick a folder outside steamapps/sourcemods so Steam does not detect a duplicate mod.'] };
   }
   const outDir = join(chosen, `${slug}_workshop`);
+  lastWorkshopDir = outDir;
   const contentDir = join(outDir, 'content');
   if (existsSync(contentDir)) rmSync(contentDir, { recursive: true, force: true });
   const filesCopied = copyModForRelease(gameDir, contentDir);
@@ -451,6 +456,177 @@ async function prepareWorkshopPackage(win: BrowserWindow | null): Promise<Worksh
       `Generated workshopitem.vdf (hidden draft, AppId ${appId}) and README_WORKSHOP.txt.`
     ]
   };
+}
+
+let lastWorkshopDir = '';
+
+function collectModFilesForBspzip(
+  gameDir: string,
+  refs: { materials: string[]; models: string[]; sounds: string[] }
+): [string, string][] {
+  const found = new Map<string, string>();
+  const tryAdd = (relRaw: string): boolean => {
+    const rel = relRaw.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    if (!rel || found.has(rel)) return found.has(rel);
+    const abs = join(gameDir, rel);
+    if (existsSync(abs)) {
+      found.set(rel, abs);
+      return true;
+    }
+    return false;
+  };
+  const visitVmt = (matPath: string, depth = 0): void => {
+    if (depth > 4) return;
+    const rel = `materials/${matPath.replace(/\\/g, '/').replace(/\.vmt$/i, '').replace(/^materials\//i, '').toLowerCase()}.vmt`;
+    if (!tryAdd(rel)) return;
+    try {
+      const info = parseVmt(readFileSync(join(gameDir, rel), 'utf8'));
+      if (!info) return;
+      if (info.include) visitVmt(info.include, depth + 1);
+      for (const k of ['$basetexture', '$basetexture2', '$hdrbasetexture', '$bumpmap', '$normalmap', '$detail', '$envmapmask']) {
+        const val = info.params[k];
+        if (!val) continue;
+        const vtfRel = `materials/${val.replace(/\\/g, '/').replace(/\.vtf$/i, '').replace(/^materials\//i, '').toLowerCase()}.vtf`;
+        tryAdd(vtfRel);
+      }
+    } catch {
+      /* ignore broken vmt */
+    }
+  };
+  for (const m of refs.materials) visitVmt(m);
+  for (const mdl of refs.models) {
+    const stem = mdl.replace(/\\/g, '/').replace(/\.mdl$/i, '').toLowerCase();
+    if (tryAdd(`${stem}.mdl`)) {
+      for (const ext of ['.vvd', '.dx80.vtx', '.dx90.vtx', '.sw.vtx', '.phy', '.ani']) tryAdd(`${stem}${ext}`);
+    }
+  }
+  for (const snd of refs.sounds) {
+    const rel = `sound/${snd.replace(/\\/g, '/').replace(/^sound\//i, '').toLowerCase()}`;
+    tryAdd(rel);
+  }
+  return [...found.entries()];
+}
+
+function checkProjectChangelevels(): ChangelevelIssue[] {
+  const s = loadSettings();
+  if (!s.gameDir) return [];
+  const mapsDir = join(s.gameDir, 'maps_src');
+  if (!existsSync(mapsDir)) return [];
+
+  const scenes = new Map<string, ReturnType<typeof normalizeScene>>();
+  for (const f of readdirSync(mapsDir)) {
+    if (!/\.srcoop\.json$|\.json$/i.test(f)) continue;
+    const slug = f.replace(/\.srcoop\.json$|\.json$/i, '').toLowerCase();
+    try {
+      scenes.set(slug, normalizeScene(JSON.parse(readFileSync(join(mapsDir, f), 'utf8'))));
+    } catch {
+      /* skip invalid json */
+    }
+  }
+
+  const out: ChangelevelIssue[] = [];
+  for (const [srcSlug, sc] of scenes) {
+    for (const b of sc.brushes) {
+      if (b.ent?.classname !== 'trigger_changelevel') continue;
+      const target = (b.ent.props.map ?? '').trim().replace(/\.bsp$/i, '').toLowerCase();
+      const lm = (b.ent.props.landmark ?? '').trim();
+      if (!target) {
+        out.push({ sourceMap: srcSlug, targetMap: '', landmark: lm, pos: b.pos, problem: 'no_target_map', message: `${srcSlug}: trigger_changelevel has no target map.` });
+        continue;
+      }
+      const targetScene = scenes.get(target);
+      if (!targetScene) {
+        out.push({ sourceMap: srcSlug, targetMap: target, landmark: lm, pos: b.pos, problem: 'no_target_map', message: `${srcSlug} -> ${target}: target map "${target}.srcoop.json" not found in maps_src/.` });
+        continue;
+      }
+      if (!lm) {
+        out.push({ sourceMap: srcSlug, targetMap: target, landmark: '', pos: b.pos, problem: 'missing_landmark_prop', message: `${srcSlug} -> ${target}: trigger_changelevel is missing "landmark" keyvalue.` });
+        continue;
+      }
+      const hasLm = targetScene.entities.some((e) => e.classname === 'info_landmark' && (e.props.targetname ?? '').trim().toLowerCase() === lm.toLowerCase());
+      if (!hasLm) {
+        out.push({ sourceMap: srcSlug, targetMap: target, landmark: lm, pos: b.pos, problem: 'missing_target_landmark', message: `${srcSlug} -> ${target}: target map is missing info_landmark "${lm}".` });
+      }
+    }
+  }
+  return out;
+}
+
+function addReturnLandmark(targetMap: string, landmarkName: string, pos: V3): { ok: boolean; msg: string } {
+  const s = loadSettings();
+  if (!s.gameDir) return { ok: false, msg: 'No active mod.' };
+  const slug = mapSlug(targetMap);
+  const lm = landmarkName.trim();
+  if (!lm) return { ok: false, msg: 'Landmark name is empty.' };
+  const mapsDir = join(s.gameDir, 'maps_src');
+  const p1 = join(mapsDir, `${slug}.srcoop.json`);
+  const p2 = join(mapsDir, `${slug}.json`);
+  const target = existsSync(p1) ? p1 : existsSync(p2) ? p2 : '';
+  if (!target) return { ok: false, msg: `Map "${slug}" not found in maps_src/.` };
+  try {
+    const sc = normalizeScene(JSON.parse(readFileSync(target, 'utf8')));
+    if (sc.entities.some((e) => e.classname === 'info_landmark' && (e.props.targetname ?? '').trim().toLowerCase() === lm.toLowerCase())) {
+      return { ok: true, msg: `${slug} already has info_landmark "${lm}".` };
+    }
+    sc.entities.push({
+      id: `lm_${Date.now().toString(36)}`,
+      classname: 'info_landmark',
+      pos: [Math.round(pos[0]), Math.round(pos[1]), Math.round(pos[2])],
+      size: [16, 16, 16],
+      props: { targetname: lm },
+      outputs: ''
+    });
+    writeFileSync(target, JSON.stringify(sc, null, 2), 'utf8');
+    return { ok: true, msg: `Added info_landmark "${lm}" to ${slug}.` };
+  } catch (e) {
+    return { ok: false, msg: (e as Error).message };
+  }
+}
+
+async function saveWorkshopPreview(win: BrowserWindow | null, pngDataUrl: string): Promise<string | null> {
+  const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(pngDataUrl ?? '');
+  if (!m) return null;
+  const buf = Buffer.from(m[1], 'base64');
+  if (lastWorkshopDir && existsSync(lastWorkshopDir)) {
+    const target = join(lastWorkshopDir, 'preview.png');
+    writeFileSync(target, buf);
+    return target;
+  }
+  const s = loadSettings();
+  const opts: Electron.SaveDialogOptions = {
+    title: 'Save Workshop preview image (preview.png)',
+    defaultPath: s.gameDir ? join(dirname(dirname(s.gameDir)), 'preview.png') : 'preview.png',
+    filters: [{ name: 'PNG Image', extensions: ['png'] }]
+  };
+  const r = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
+  if (win && !win.isDestroyed()) {
+    win.focus();
+    win.webContents.focus();
+  }
+  if (r.canceled || !r.filePath) return null;
+  writeFileSync(r.filePath, buf);
+  return r.filePath;
+}
+
+function saveChapterThumb(chapterNum: number, width: number, height: number, rgba: Uint8Array): string | null {
+  const s = loadSettings();
+  if (!s.gameDir || !existsSync(s.gameDir)) return null;
+  const n = Math.floor(Number(chapterNum));
+  if (!Number.isInteger(n) || n < 1 || n > 15) return null;
+  const outDir = join(s.gameDir, 'materials', 'vgui', 'chapters');
+  mkdirSync(outDir, { recursive: true });
+  const vtfBytes = encodeVtfRgba(width, height, rgba, true);
+  const vtfPath = join(outDir, `chapter${n}.vtf`);
+  writeFileSync(vtfPath, vtfBytes);
+  const vmt =
+    `"UnlitGeneric"\n{\n` +
+    `\t"$basetexture" "vgui/chapters/chapter${n}"\n` +
+    `\t"$vertexcolor" "1"\n` +
+    `\t"$vertexalpha" "1"\n` +
+    `\t"$nolod" "1"\n` +
+    `\t"$ignorez" "1"\n}\n`;
+  writeFileSync(join(outDir, `chapter${n}.vmt`), vmt, 'utf8');
+  return vtfPath;
 }
 
 function hasClientDll(binDir: string): boolean {
@@ -940,6 +1116,28 @@ async function compile(req: CompileRequest, log: (t: string) => void): Promise<C
     log('\n=== BSP was not produced ===\n');
     return fail;
   }
+  const bspzipExe = join(s.binDir, 'bspzip' + ext);
+  if (req.packBsp !== false && req.assetRefs && existsSync(bspzipExe)) {
+    const customFiles = collectModFilesForBspzip(s.gameDir, req.assetRefs);
+    if (customFiles.length > 0) {
+      const listPath = base + '_bspzip.txt';
+      const packedPath = base + '_packed.bsp';
+      const listText = customFiles.map(([rel, abs]) => `${rel}\n${abs}`).join('\n') + '\n';
+      writeFileSync(listPath, listText, 'utf8');
+      log(`\n=== [bspzip] Packing ${customFiles.length} custom mod file(s) into ${name}.bsp ===`);
+      const zr = await runStep(bspzipExe, ['-addlist', base + '.bsp', listPath, packedPath], log);
+      if (zr.code === 0 && existsSync(packedPath)) {
+        copyFileSync(packedPath, base + '.bsp');
+        try {
+          rmSync(packedPath);
+        } catch {
+          /* ignore */
+        }
+      } else {
+        log('WARNING: bspzip returned non-zero exit code; continuing with unpacked BSP.\n');
+      }
+    }
+  }
   const mapsDir = join(s.gameDir, 'maps');
   mkdirSync(mapsDir, { recursive: true });
   copyFileSync(base + '.bsp', join(mapsDir, name + '.bsp'));
@@ -1143,6 +1341,14 @@ function registerIpc(): void {
     setProjectChapter(name, chapterNum, chapterTitle, alsoMenuBg)
   );
   ipcMain.handle('project:workshop-pack', (e) => prepareWorkshopPackage(winOf(e.sender)));
+  ipcMain.handle('project:save-preview', (e, pngDataUrl: string) => saveWorkshopPreview(winOf(e.sender), String(pngDataUrl)));
+  ipcMain.handle('project:save-chapter-thumb', (_e, chapterNum: number, w: number, h: number, rgba: Uint8Array) =>
+    saveChapterThumb(chapterNum, w, h, rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba))
+  );
+  ipcMain.handle('project:check-changelevels', () => checkProjectChangelevels());
+  ipcMain.handle('project:add-landmark', (_e, targetMap: string, landmarkName: string, pos: V3) =>
+    addReturnLandmark(String(targetMap), String(landmarkName), pos)
+  );
   ipcMain.handle('project:create-mat', (_e, req: CustomMatRequest) => createCustomMaterial(req));
   ipcMain.handle('project:launch-menu', (e) => {
     const s = loadSettings();

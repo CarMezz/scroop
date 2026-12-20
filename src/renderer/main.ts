@@ -4,6 +4,7 @@ import { registerFgdEntities } from '../shared/fgdParser';
 import { DispPreset } from '../shared/geometry';
 import { getLang, setLang, tr } from '../shared/i18n';
 import { HollowMode } from '../shared/ops';
+import { collectSceneAssetRefs } from '../shared/optimize';
 import { PREFABS, StarterMapKind } from '../shared/prefabs';
 import { normalizeScene } from '../shared/scene';
 import {
@@ -38,7 +39,7 @@ import { Collab } from './collab';
 import { initGraphView } from './graphview';
 import { initLibrary } from './library';
 import { initTextModal } from './textmodal';
-import { PlaytestSession } from './playtest';
+import { PlaytestAssets, PlaytestSession } from './playtest';
 import { Viewport, ViewKind, VIS_CATEGORIES } from './viewport';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -65,6 +66,44 @@ const playtest = new PlaytestSession({
   dmgEl: $('pt-dmg'),
   exitBtn: $('pt-exit')
 });
+let assetsIndexPromise: Promise<unknown> | null = null;
+function ensureAssetsIndex(): Promise<unknown> {
+  if (!api?.assetsIndex) return Promise.resolve(null);
+  if (!assetsIndexPromise) {
+    assetsIndexPromise = api.assetsIndex().catch(() => {
+      assetsIndexPromise = null;
+      return null;
+    });
+  }
+  return assetsIndexPromise;
+}
+function resetAssetsIndex(): Promise<unknown> {
+  assetsIndexPromise = null;
+  return ensureAssetsIndex();
+}
+function makePlaytestAssets(): PlaytestAssets | undefined {
+  if (!api) return undefined;
+  return {
+    loadThumb: async (mat) => {
+      await ensureAssetsIndex();
+      return api.assetThumb(mat);
+    },
+    loadModelBounds: async (mdl) => {
+      await ensureAssetsIndex();
+      return api.assetModelBounds(mdl);
+    },
+    loadSound: async (snd) => {
+      await ensureAssetsIndex();
+      return api.assetSound(snd);
+    }
+  };
+}
+vp.textureLoader = async (mat) => {
+  if (!api?.assetThumb) return null;
+  await ensureAssetsIndex();
+  return api.assetThumb(mat);
+};
+
 playtest.onChangeLevel = async (nextMap) => {
   if (!api) return;
   const f = await api.openProjectMap(nextMap);
@@ -72,7 +111,7 @@ playtest.onChangeLevel = async (nextMap) => {
     try {
       const sc = normalizeScene(JSON.parse(f.content));
       const cmap = new Map(customMats.map((m) => [m.material.toUpperCase(), m.color]));
-      playtest.start(sc, cmap);
+      playtest.start(sc, cmap, makePlaytestAssets());
     } catch {
       /* ignore invalid next map */
     }
@@ -538,7 +577,9 @@ async function compile(runOnly = false): Promise<void> {
       mapName: mapName(),
       vmf: runOnly ? '' : exportVmf(scene, { grid: vp.snap, sealCordon: useCordon }),
       run: $<HTMLInputElement>('run-game').checked,
-      runOnly
+      runOnly,
+      assetRefs: runOnly ? undefined : collectSceneAssetRefs(scene),
+      packBsp: !runOnly
     });
     if (res.leak) {
       vp.setLeak(res.leak.map(fromSource));
@@ -587,6 +628,7 @@ const actions: Record<string, () => void> = {
   },
   'tool-face': () => vp.setTool(vp.tool === 'face' ? 'select' : 'face'),
   'tool-sculpt': () => vp.setTool(vp.tool === 'sculpt' ? 'select' : 'sculpt'),
+  'tool-vertex': () => vp.setTool(vp.tool === 'vertex' ? 'select' : 'vertex'),
   'tool-measure': () => vp.setTool(vp.tool === 'measure' ? 'select' : 'measure'),
   brush: () => vp.addBrush(),
   dup: () => vp.duplicateSelected(),
@@ -607,6 +649,22 @@ const actions: Record<string, () => void> = {
   rotate: () => vp.setMode('rotate'),
   scale: () => vp.setMode('scale'),
   wire: () => vp.setWire(!vp.wire),
+  realtex: () => {
+    vp.setUseRealTextures(!vp.useRealTextures);
+    if (vp.useRealTextures) void ensureAssetsIndex();
+  },
+  autonodraw: () => {
+    const n = vp.autoNodraw();
+    log(`[optimize] Marked ${n} occluded face(s) as TOOLS/TOOLSNODRAW.\n`);
+    showConsole();
+    refresh(true);
+  },
+  autonav: () => {
+    const n = vp.generateNavNodes(256);
+    log(`[nav] Placed ${n} info_node entity/entities.\n`);
+    showConsole();
+    refresh(true);
+  },
   links: () => vp.setShowLinks(!vp.showLinks),
   player: () => vp.setShowPlayer(!vp.showPlayer),
   roofs: () => vp.setHideRoofs(!vp.hideRoofs),
@@ -624,7 +682,7 @@ const actions: Record<string, () => void> = {
   playtest: () => {
     vp.releaseInputLock();
     const cmap = new Map(customMats.map((m) => [m.material.toUpperCase(), m.color]));
-    playtest.start(vp.getScene(), cmap);
+    playtest.start(vp.getScene(), cmap, makePlaytestAssets());
   },
   cancelcompile: () => void api?.cancelCompile(),
   runonly: () => void compile(true),
@@ -902,6 +960,12 @@ function buildPaletteCommands(): PaletteCmd[] {
     { title: ru ? 'Срез плоскостью (Clip Tool X)' : 'Clipping Tool (X)', cat: 'Tool', run: () => vp.setTool('clip') },
     { title: ru ? 'Покраска отдельных граней (Shift+A)' : 'Face Texture Paint (Shift+A)', cat: 'Tool', run: () => vp.setTool('face') },
     { title: ru ? 'Скульптинг рельефа (Displacement G)' : 'Terrain Displacement Sculpt (G)', cat: 'Tool', run: () => vp.setTool('sculpt') },
+    { title: ru ? 'Редактор вершин (Vertex Edit Shift+V)' : 'Vertex Edit Tool (Shift+V)', cat: 'Tool', run: () => vp.setTool('vertex') },
+    { title: ru ? 'Реальные VTF-текстуры (вкл/выкл)' : 'Toggle Real VTF Textures', cat: 'View', run: actions.realtex },
+    { title: ru ? 'Авто-Nodraw скрытых граней' : 'Auto-Nodraw Occluded Faces', cat: 'Optimize', run: actions.autonodraw },
+    { title: ru ? 'Авто-сетка info_node (навигация NPC)' : 'Auto-Generate info_node Grid', cat: 'AI / Nav', run: actions.autonav },
+    { title: ru ? 'Скриншот превью Workshop (512×512 PNG)' : 'Capture Workshop Preview (512x512 PNG)', cat: 'Project', run: () => void $('st-capture-preview').click() },
+    { title: ru ? 'Проверить переходы changelevel между картами' : 'Check Cross-Map Changelevel Links', cat: 'Check', run: () => void $('st-check-links').click() },
     { title: ru ? 'Свободное 3D вращение (E)' : '3D Arbitrary Rotate Gizmo (E)', cat: 'Tool', run: () => vp.setMode('rotate') },
     { title: ru ? 'Вкл/Выкл Кордон (Cordon)' : 'Toggle Cordon Compile Bounds', cat: 'Map', run: () => void vp.toggleCordon() },
     { title: ru ? 'Сохранить выделение как префаб...' : 'Save Selection as Prefab...', cat: 'Prefab', run: () => void promptSavePrefab() },
@@ -1086,6 +1150,8 @@ async function applyGame(g: SteamGame): Promise<void> {
   gameReady = true;
   await syncProjectMaterials();
   await autoLoadGameFgds();
+  await resetAssetsIndex();
+  vp.refreshRealTextures();
   refresh();
 }
 
@@ -1276,6 +1342,23 @@ async function refreshStudioInfo(): Promise<void> {
         await refreshStudioInfo();
       });
       row.appendChild(chBtn);
+      if (m.chapter && api.saveChapterThumb) {
+        const thBtn = h('button', 'small', getLang() === 'ru' ? 'Обложка' : 'Thumb');
+        thBtn.title = getLang() === 'ru'
+          ? `Снять текущий 3D-вид в materials/vgui/chapters/chapter${m.chapter}.vtf`
+          : `Capture current 3D view as materials/vgui/chapters/chapter${m.chapter}.vtf`;
+        thBtn.addEventListener('click', async () => {
+          $('studio-modal').hidden = true;
+          const rgba = vp.captureFrame(256, 128, 'rgba') as Uint8Array;
+          const out = await api.saveChapterThumb!(m.chapter!, 256, 128, rgba);
+          if (out) {
+            showConsole();
+            log(`[chapter] Saved thumbnail: ${out}\n`);
+            await uiAlert(getLang() === 'ru' ? `Сохранена миниатюра главы:\n${out}` : `Saved chapter thumbnail:\n${out}`);
+          }
+        });
+        row.appendChild(thBtn);
+      }
     } else if (!m.isStart) {
       const startBtn = h('button', 'small', 'chapter1');
       startBtn.title = 'Set as chapter1.cfg & menu background map';
@@ -1395,6 +1478,47 @@ $('st-workshop-pack').addEventListener('click', async () => {
   showConsole();
   log(`\n=== Workshop / Release Package ===\n${r.notes.join('\n')}\n`);
   await uiAlert(r.notes.join('\n'));
+});
+
+$('st-capture-preview').addEventListener('click', async () => {
+  if (!api?.saveWorkshopPreview) return;
+  const wasOpen = !$('studio-modal').hidden;
+  $('studio-modal').hidden = true;
+  const png = vp.captureFrame(512, 512, 'png') as string;
+  const saved = await api.saveWorkshopPreview(png);
+  if (wasOpen) $('studio-modal').hidden = false;
+  if (saved) {
+    showConsole();
+    log(`[workshop] Saved preview: ${saved}\n`);
+    await uiAlert(getLang() === 'ru' ? `Превью сохранено:\n${saved}` : `Preview saved:\n${saved}`);
+  }
+});
+
+$('st-check-links').addEventListener('click', async () => {
+  if (!api?.checkChangelevels) return;
+  const list = await api.checkChangelevels();
+  if (!list.length) {
+    await uiAlert(getLang() === 'ru' ? 'Все переходы trigger_changelevel и info_landmark совпадают.' : 'All trigger_changelevel / info_landmark pairs match.');
+    return;
+  }
+  showConsole();
+  log(`\n=== Changelevel Check (${list.length} issue(s)) ===\n`);
+  for (const it of list) log(`warning: ${it.message}\n`);
+  const fixable = list.find((x) => x.problem === 'missing_target_landmark');
+  if (fixable && api.addReturnLandmark) {
+    const ok = await uiConfirm(
+      getLang() === 'ru'
+        ? `Найдено проблем: ${list.length}.\n${list.map((x) => '• ' + x.message).join('\n')}\n\nАвтоматически создать info_landmark "${fixable.landmark}" в карте "${fixable.targetMap}"?`
+        : `Found ${list.length} issue(s).\n${list.map((x) => '• ' + x.message).join('\n')}\n\nAuto-create info_landmark "${fixable.landmark}" in "${fixable.targetMap}"?`
+    );
+    if (ok) {
+      const r = await api.addReturnLandmark(fixable.targetMap, fixable.landmark, fixable.pos);
+      log(`[changelevel] ${r.msg}\n`);
+      await uiAlert(r.msg);
+    }
+  } else {
+    await uiAlert(list.map((x) => '• ' + x.message).join('\n'));
+  }
 });
 
 $('st-pick-other').addEventListener('click', () => {
@@ -2080,7 +2204,11 @@ function renderMapPanel(box: HTMLElement): void {
   repBtn.addEventListener('click', () => openReplaceMat());
   const fgdBtn = h('button', '', tr('tb.fgd'));
   fgdBtn.addEventListener('click', () => void importFgdFile());
-  wrap.append(checkBtn, skyBtn, repBtn, fgdBtn);
+  const nodrawBtn = h('button', '', tr('in.autonodraw'));
+  nodrawBtn.addEventListener('click', actions.autonodraw);
+  const navBtn = h('button', '', tr('in.autonav'));
+  navBtn.addEventListener('click', actions.autonav);
+  wrap.append(checkBtn, skyBtn, repBtn, fgdBtn, nodrawBtn, navBtn);
   box.appendChild(wrap);
 
   box.appendChild(h('div', 'sub', tr('in.cordon')));
@@ -2608,11 +2736,13 @@ function sync(): void {
   on('tool-clip', vp.tool === 'clip');
   on('tool-face', vp.tool === 'face');
   on('tool-sculpt', vp.tool === 'sculpt');
+  on('tool-vertex', vp.tool === 'vertex');
   on('tool-measure', vp.tool === 'measure');
   on('translate', vp.tool === 'select' && vp.mode === 'translate');
   on('rotate', vp.tool === 'select' && vp.mode === 'rotate');
   on('scale', vp.tool === 'select' && vp.mode === 'scale');
   on('wire', vp.wire);
+  on('realtex', vp.useRealTextures);
   on('links', vp.showLinks);
   on('player', vp.showPlayer);
   on('roofs', vp.hideRoofs);

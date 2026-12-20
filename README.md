@@ -1,4 +1,4 @@
-# SrcCoop Blockout (v0.6.4)
+# SrcCoop Blockout (v0.7.0)
 
 Кооперативный редактор уровней и модов на **Source Engine** с поддержкой совместного маппинга в реальном времени, встроенным FPS-тестером без Steam (`F6`), инструментом среза плоскостью (`Clip Tool`), свободным 3D-вращением брашей, покраской отдельных граней, скульптингом ландшафта Source (`dispinfo`), загрузкой `.fgd` и созданием собственных модов в `steamapps/sourcemods`.
 
@@ -14,6 +14,24 @@ npm run start        # сборка + запуск Electron
 npm run dist         # portable .exe в release/ (с валидной Win32-иконкой assets/icon.ico)
 npm run dist:zip     # чистый .zip архив в release/
 ```
+
+## Что нового в v0.7.0
+
+1. **Настоящие VTF-текстуры во вьюпорте и `F6` Playtest.** Кнопка `VTF` на панели (включено по умолчанию): ленивая подгрузка текстур из VPK/папки активного мода в triplanar-шейдер вьюпорта и материалы `Playtest` с мгновенным переключением на процедурную сетку.
+2. **Автоупаковка кастомных ассетов в `.bsp` (`bspzip.exe`).** После `vrad` компилятор ищет используемые картой локальные `.vmt`/`.vtf` (включая `$basetexture`, `$bumpmap`, `$detail`, `$include`), `.mdl` (с `.vvd`/`.vtx`/`.phy`/`.ani`) и звуки мода и вшивает их в `.bsp` через `bspzip -addlist`.
+3. **Превью Workshop (`preview.png`) и обложки глав (`materials/vgui/chapters/chapterN.vtf`).** В `Mod / Game → Maps` появились кнопки **`Превью PNG`** (512×512) и **`Обложка`** напротив глав (`encodeVtfRgba()` кодирует валидный VTF v7.2 + `.vmt`).
+4. **Vertex Edit (`Shift+V`) и 3D-хендлы `func_useableladder`.**
+   - Инструмент **`Вершины`** позволяет таскать отдельные вершины браша в 3D (выпекая валидный `polys` через `solidToNormalizedPolys`).
+   - У выделенного `func_useableladder` на концах `point0` (низ) и `point1` (верх) появляются перетаскиваемые 3D-маркеры.
+5. **Прокачанный `F6` Playtest (`src/renderer/playtest.ts` + `src/shared/collision.ts`).**
+   - Точная 3D SAT-коллизия (`aabbIntersectsConvex` + `convexSurfaceY`) для повёрнутых брашей, `polys`, цилиндров, призм, конусов, крыш и `wedge_top`.
+   - Настоящее вращение `func_door_rotating` вокруг центра.
+   - Звук `ambient_generic` через Web Audio (`PlaySound`/`StopSound`/`ToggleSound`/`Volume`, флаги `Play Everywhere`, `Start Silent`, `Is NOT Looped`, затухание по радиусу).
+   - Реальные габариты `prop_*` из заголовка `.mdl`.
+6. **Оптимизация, ИИ-навигация и межкартные проверки (`src/shared/optimize.ts`).**
+   - **`Авто-Nodraw`**: красит полностью перекрытые грани мировых брашей в `TOOLS/TOOLSNODRAW` одним `Ctrl+Z`.
+   - **`Сетка info_node`**: автоматически расставляет навигационные узлы NPC по полу внутри помещений.
+   - Проверка `func_areaportal` в `Check Map` и кнопка **`Проверить переходы`** (`trigger_changelevel` ↔ `info_landmark` между всеми `maps_src/*.srcoop.json` с авто-добавлением недостающего `info_landmark`).
 
 ## Что нового в v0.6.4
 

@@ -874,6 +874,19 @@ export interface CompileRequest {
   run: boolean;
   /** Skip compilation and only launch the game with the last built map. */
   runOnly?: boolean;
+  /** Referenced asset paths (materials/models/sounds) so bspzip can embed mod-local custom files. */
+  assetRefs?: { materials: string[]; models: string[]; sounds: string[] };
+  /** Embed custom loose mod files into the compiled .bsp using bspzip.exe when available. */
+  packBsp?: boolean;
+}
+
+export interface ChangelevelIssue {
+  sourceMap: string;
+  targetMap: string;
+  landmark: string;
+  pos: V3;
+  problem: 'no_target_map' | 'missing_landmark_prop' | 'missing_target_landmark';
+  message: string;
 }
 
 export interface CompileResult {
@@ -907,6 +920,10 @@ export interface ElectronApi {
   setProjectStartMap(name: string, alsoMenuBg: boolean): Promise<ProjectInfo | null>;
   setProjectChapter?(name: string, chapterNum: number, chapterTitle?: string, alsoMenuBg?: boolean): Promise<ProjectInfo | null>;
   prepareWorkshopPackage?(): Promise<WorkshopPackageResult>;
+  saveWorkshopPreview?(pngDataUrl: string): Promise<string | null>;
+  saveChapterThumb?(chapterNum: number, width: number, height: number, rgba: Uint8Array): Promise<string | null>;
+  checkChangelevels?(): Promise<ChangelevelIssue[]>;
+  addReturnLandmark?(targetMap: string, landmarkName: string, pos: V3): Promise<{ ok: boolean; msg: string }>;
   createCustomMaterial(req: CustomMatRequest): Promise<CustomMatInfo>;
   launchModMenu(): Promise<boolean>;
   compile(req: CompileRequest): Promise<CompileResult>;
