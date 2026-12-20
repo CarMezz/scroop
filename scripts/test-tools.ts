@@ -506,17 +506,15 @@ console.log('v0.7.0 modules');
 
   // SAT convex collision (rotated box + cylinder + wedge)
   const rotBox = worldSolidForBrush({
-    id: 'rb1',
     pos: [0, 32, 0],
     size: [128, 64, 32],
-    material: 'DEV/GRAYGRID',
     shape: 'box',
     rot: [0, 45, 0]
   });
   ok(aabbIntersectsConvex([-16, 0, -16], [16, 72, 16], rotBox), 'SAT hits center of 45-deg rotated box');
   ok(!aabbIntersectsConvex([52, 0, 52], [84, 72, 84], rotBox), 'SAT misses empty AABB corner of 45-deg rotated box');
   ok(near(convexSurfaceY(0, 0, 12, rotBox, 0), 64, 0.2), 'convexSurfaceY returns top of rotated box');
-  const cyl = worldSolidForBrush({ id: 'c1', pos: [0, 32, 0], size: [64, 64, 64], material: 'DEV/GRAYGRID', shape: 'cyl12' });
+  const cyl = worldSolidForBrush({ pos: [0, 32, 0], size: [64, 64, 64], shape: 'cyl12' });
   ok(!aabbIntersectsConvex([26, 0, 26], [42, 72, 42], cyl), 'SAT misses empty corner outside cylinder');
   ok(uniqueVertices(rotBox).length === 8, 'uniqueVertices deduplicates rotated box corners');
 
