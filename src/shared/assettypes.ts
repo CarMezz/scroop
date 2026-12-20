@@ -27,3 +27,13 @@ export interface AssetThumb {
   /** RGBA bytes, w*h*4 */
   data: Uint8Array;
 }
+export interface ModelMeshData {
+  positions: Float32Array;
+  normals: Float32Array;
+  uvs: Float32Array;
+  groups: { start: number; count: number; material: string }[];
+  materials: string[];
+  min: [number, number, number];
+  max: [number, number, number];
+  triangles: number;
+}

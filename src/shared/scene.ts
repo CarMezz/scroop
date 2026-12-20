@@ -70,7 +70,11 @@ function cleanDisp(raw: unknown): Displacement | undefined {
   const side = (1 << power) + 1;
   const want = side * side;
   if (d.heights.length !== want || !d.heights.every((n) => typeof n === 'number' && Number.isFinite(n))) return undefined;
-  return { power, heights: (d.heights as number[]).map((n) => Math.round(n * 100) / 100) };
+  const alphas =
+    Array.isArray(d.alphas) && d.alphas.length === want && d.alphas.every((n) => typeof n === 'number' && Number.isFinite(n))
+      ? (d.alphas as number[]).map((n) => Math.max(0, Math.min(255, Math.round(n))))
+      : undefined;
+  return { power, heights: (d.heights as number[]).map((n) => Math.round(n * 100) / 100), ...(alphas ? { alphas } : {}) };
 }
 
 /** Validates and upgrades a scene (v1 or v2) loaded from disk or the network. Throws on garbage. */

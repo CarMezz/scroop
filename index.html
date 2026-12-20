@@ -78,7 +78,8 @@
       </select></label>
       <button data-act="wire" data-i18n="tb.wire" title="Wireframe (Z)">Wire</button>
       <button data-act="realtex" data-i18n="tb.realtex" title="Toggle real Valve VTF textures from active game/mod">VTF</button>
-      <button data-act="links" data-i18n="tb.links" title="Entity I/O lines (L)">I/O</button>
+      <button data-act="lit" data-i18n="tb.lit" title="Toggle live 3D light preview (light / light_spot / light_environment)">Lit</button>
+      <button data-act="links" data-i18n="tb.links" title="Entity I/O & info_node links (L)">I/O</button>
       <button data-act="player" data-i18n="tb.player" title="32x32x72 player hull (P)">Hull</button>
       <button data-act="roofs" data-i18n="tb.roofs" title="Hide ceiling slabs (Alt+C)">No Roof</button>
       <button data-act="cordon" data-i18n="tb.cordon" title="Toggle Hammer Cordon bounds (auto-seals sub-region on compile)">Cordon</button>
@@ -128,7 +129,10 @@
         <div id="pt-prompt"></div>
         <div id="pt-bar">
           <span>WASD Move | Shift Sprint | Ctrl Crouch | Space Jump | E Use | LMB Shoot | F Light | N Noclip | R Respawn | ESC Exit</span>
-          <button id="pt-exit" class="small">Exit (ESC)</button>
+          <span class="pt-actions">
+            <button id="pt-real-hl2" class="small accent">Real HL2 (F5)</button>
+            <button id="pt-exit" class="small">Exit (ESC)</button>
+          </span>
         </div>
         <div id="pt-stats"></div>
       </div>
@@ -228,6 +232,7 @@
           <button id="st-launch-menu" data-i18n="st.runmenu">Run Mod Menu</button>
           <button id="st-workshop-pack" data-i18n="st.workshop">Workshop Pack...</button>
           <button id="st-capture-preview" data-i18n="st.preview">Preview PNG</button>
+          <button id="st-cubemaps" data-i18n="st.cubemaps">Cubemaps</button>
           <button id="st-check-links" data-i18n="st.checklinks">Check Links</button>
           <button id="st-pick-other" data-i18n="st.switch">Switch Game...</button>
         </div>

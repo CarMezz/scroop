@@ -1,4 +1,4 @@
-# SrcCoop Blockout (v0.7.0)
+# SrcCoop Blockout (v0.8.0)
 
 Кооперативный редактор уровней и модов на **Source Engine** с поддержкой совместного маппинга в реальном времени, встроенным FPS-тестером без Steam (`F6`), инструментом среза плоскостью (`Clip Tool`), свободным 3D-вращением брашей, покраской отдельных граней, скульптингом ландшафта Source (`dispinfo`), загрузкой `.fgd` и созданием собственных модов в `steamapps/sourcemods`.
 
@@ -14,6 +14,20 @@ npm run start        # сборка + запуск Electron
 npm run dist         # portable .exe в release/ (с валидной Win32-иконкой assets/icon.ico)
 npm run dist:zip     # чистый .zip архив в release/
 ```
+
+## Что нового в v0.8.0
+
+1. **Настоящие `.mdl` модели во вьюпорте и `F6` Playtest (`src/shared/mdl.ts`, `src/renderer/viewport/textures.ts`).** Чистый TS-парсер триплета `.mdl` + `.vvd` (включая fixup-таблицы) + `.dx90.vtx` (v7) с подгрузкой VTF-материалов из VPK/мода.
+2. **Точное превью UV (`uvScale`/`uvShift`/`uvRot`) и `infodecal`/`info_overlay`.** Шейдер вьюпорта использует реальные Source-выровненные UV при нестандартных параметрах текстуры; добавлены декали и оверлеи с текстурированным превью и автоматическим учётом в `bspzip`.
+3. **Displacement Alpha Blend (`disp.alphas`).** Хранение, валидация, полный VMF round-trip (`dispinfo/alphas`), отображение через вершинные цвета во вьюпорте и `F6`, а также кисть покраски в инструменте Terrain (`G` + `Alt` или команда *Terrain Blend Alpha Paint Mode* в `Ctrl+K`).
+4. **Авто-`buildcubemaps` и расширенный `bspzip`.** В `.bsp` теперь дополнительно упаковываются кастомные скайбоксы (`materials/skybox/<skyname>*`), `detail.vbsp`, `scripts/soundscapes_*.txt`, декали и оверлеи. Кнопка **`Кубмапы`** в `Mod / Game → Maps` (и в `Ctrl+K`) автоматически пропекает отражения в `.bsp`.
+5. **Мастер 3D Skybox (`sky_camera`), `Lit` превью, `Hint/Skip` и связи `info_node`.**
+   - Кнопка **`3D Skybox`** создаёт герметичную миниатюрную коробку 1/16 масштаба с `sky_camera`.
+   - Кнопка **`Свет` (`Lit`)** на панели включает превью реального света от `light`/`light_spot`/`light_environment`.
+   - **`Hint/Skip`** вставляет готовый срез видимости `TOOLSHINT`/`TOOLSSKIP`.
+   - При включённом `I/O` (`L`) дополнительно рисуются связи навигационной сетки `info_node`.
+6. **Умный разбор лога компиляции (`src/shared/compilelog.ts`).** После `F5` выводится сводка времени `vbsp`/`vvis`/`vrad`, `numportals`, `brushes`, `displacements`, а ошибки/предупреждения с координатами кликабельны и переносят камеру к проблемному месту.
+7. **Co-op v2 (`src/renderer/collab.ts`, `src/renderer/viewport.ts`).** 3D-лучи взгляда напарников, уведомления о входе/выходе и предупреждения, если двое одновременно редактируют один и тот же объект.
 
 ## Что нового в v0.7.0
 

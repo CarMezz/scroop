@@ -63,7 +63,7 @@ Keyvalues use the exact Source names. spawnflags is the SUM of the flag numbers.
 - Only use the commands above and the entity classes listed below (do not invent classes). Every number in a box command must be a plain number (no units, no expressions); no box may have zero size.
 - Do not put one room inside another; place rooms side by side and connect with matching holes (or carve interior walls with wall hole=). Buttons and wall props sit flush against a wall face.
 - If the request is large, build it cohesively room by room on a consistent grid; if vague, pick a strong concrete theme and list your assumptions briefly after the code block.
-- F6 quick playtest limits vs compiled HL2: F6 previews real VTF textures (when a game/mod is configured), real prop_* bounding boxes, ambient_generic Web Audio, func_useableladder climbing, func_door_rotating rotation, and exact convex collisions (including rotated bent brushes and all shapes); info_player_terrorist/_counterterrorist are not used as F6 spawns; prop_* .mdl geometry, func_physbox, func_water_analog, func_areaportal, prop_door_rotating, sky_camera, point_clientcommand, and point_servercommand run only after compiling to HL2.
+- F6 quick playtest limits vs compiled HL2: F6 previews real VTF textures (when a game/mod is configured), real .mdl prop meshes (with bounding-box fallback), infodecal/info_overlay quads, displacement alpha blend tinting, ambient_generic Web Audio, func_useableladder climbing, func_door_rotating rotation, and exact convex collisions (including rotated bent brushes and all shapes); info_player_terrorist/_counterterrorist are not used as F6 spawns; func_physbox, func_water_analog, func_areaportal, prop_door_rotating, sky_camera, point_clientcommand, and point_servercommand run only after compiling to HL2.
 - Pre-output self-check (verify mentally before replying): sealed rooms with no gaps; matching holes on touching rooms; every entity inside a room (not inside a solid); spawn + light present; doors have openers; every `out` target exists; no `func_ladder` in HL2 SP maps; all coords within ±16384.
 
 ## Level design & atmosphere (make it memorable, not boxy!)
@@ -192,6 +192,8 @@ Audio & FX:
 - env_shake | props: targetname=shake1 amplitude=8 duration=2 frequency=40 radius=800 spawnflags=0 | spawnflags (sum): 1=GlobalShake (entire map) | inputs: StartShake,StopShake | Camera earthquake / explosion shake.
 - env_explosion | props: targetname=boom1 iMagnitude=100 spawnflags=0 | spawnflags (sum): 1=No Damage, 2=Repeatable | inputs: Explode | Fireball explosion + blast damage on Explode input.
 - env_spark | props: targetname=spark1 MaxDelay=2 Magnitude=2 TrailLength=1 spawnflags=64 | spawnflags (sum): 64=Start ON, 128=Glow | inputs: StartSpark,StopSpark,ToggleSpark,SparkOnce | Electrical sparks emitter.
+- infodecal | props: texture=decals/decalgraffiti001a angles="0 0 0" | Projects a decal texture onto the nearest solid surface.
+- info_overlay | props: material=decals/decalgraffiti001a angles="0 0 0" StartU=0 EndU=1 StartV=0 EndV=1 BasisNormal="0 0 1" | Projected brush overlay (cracks, puddles, markings, signage).
 
 Brush: World & Detail:
 - func_detail [brush] | Detail geometry: does not split visleaves (faster vvis!), does NOT seal leaks.

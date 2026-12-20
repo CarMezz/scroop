@@ -2,8 +2,10 @@ import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import * as Y from 'yjs';
 import { uniqueVertices } from '../shared/collision';
-import { autoNodrawOccluded, generateInfoNodes } from '../shared/optimize';
+import { autoNodrawOccluded, build3DSkyboxShell, computeInfoNodeLinks, generateInfoNodes, makeHintSkipBrush } from '../shared/optimize';
 import { parseConnections } from '../shared/check';
+import type { ModelMeshData } from '../shared/assettypes';
+import { buildThreeModelGroup, computeBrushFaceUv, hasCustomUv, TEX, TexStyle } from './viewport/textures';
 import {
   clipWorldSolid,
   DispPreset,
@@ -110,6 +112,11 @@ interface Item {
   fill: THREE.Mesh;
   arrow?: THREE.LineSegments;
   ladderLine?: THREE.LineSegments;
+  mdlGroup?: THREE.Group;
+  mdlDispose?: () => void;
+  mdlKey?: string;
+  decalMesh?: THREE.Mesh;
+  decalKey?: string;
 }
 
 interface PaneRect {
@@ -141,45 +148,6 @@ const AX = ['x', 'y', 'z'] as const;
 const EDGE = 0x0e0e0e;
 const SEL = 0xffa726;
 const LOCK_COL = 0xef476f;
-
-type TexStyle = 'grid' | 'brick' | 'metal' | 'wood' | 'stripe' | 'flat';
-
-const TEX: Record<string, [string, number, TexStyle?]> = {
-  'DEV/DEV_MEASUREGENERIC01': ['#8c8c8c', 1, 'grid'],
-  'DEV/DEV_MEASUREGENERIC01B': ['#4d7396', 1, 'grid'],
-  'DEV/DEV_MEASUREWALL01A': ['#c0773a', 1, 'grid'],
-  'DEV/DEV_MEASURECRATE01': ['#a67c46', 1, 'wood'],
-  'DEV/GRAYGRID': ['#6a6a6a', 1, 'grid'],
-  'DEV/REFLECTIVITY_10': ['#2a2a2a', 1, 'grid'],
-  'DEV/REFLECTIVITY_30': ['#4a4a4a', 1, 'grid'],
-  'DEV/REFLECTIVITY_50': ['#7a7a7a', 1, 'grid'],
-  'DEV/REFLECTIVITY_70': ['#a8a8a8', 1, 'grid'],
-  'DEV/REFLECTIVITY_90': ['#d4d4d4', 1, 'grid'],
-  [NODRAW_MAT]: ['#2b2b2b', 0.62, 'stripe'],
-  [CLIP_MAT]: ['#9b59b6', 0.42, 'stripe'],
-  'TOOLS/TOOLSNPCCLIP': ['#7e3f98', 0.42, 'stripe'],
-  'TOOLS/TOOLSCLIP': ['#b53471', 0.42, 'stripe'],
-  'TOOLS/TOOLSINVISIBLE': ['#7f8c8d', 0.3, 'stripe'],
-  'TOOLS/TOOLSSKIP': ['#2980b9', 0.28, 'stripe'],
-  'TOOLS/TOOLSHINT': ['#27ae60', 0.35, 'stripe'],
-  'TOOLS/TOOLSAREAPORTAL': ['#00cec9', 0.45, 'stripe'],
-  'TOOLS/TOOLSBLACK': ['#0a0a0a', 1, 'flat'],
-  [SKY_MAT]: ['#3fb6e8', 0.78, 'flat'],
-  [TRIGGER_MAT]: ['#d8892b', 0.42, 'stripe'],
-  [LADDER_MAT]: ['#bf9b6f', 0.45, 'stripe'],
-  'CONCRETE/CONCRETEFLOOR001A': ['#767a7e', 1, 'grid'],
-  'CONCRETE/CONCRETEWALL001A': ['#898d91', 1, 'flat'],
-  'BRICK/BRICKWALL003A': ['#8f4739', 1, 'brick'],
-  'METAL/METALFLOOR001A': ['#55606e', 1, 'metal'],
-  'METAL/METALWALL001A': ['#627282', 1, 'metal'],
-  'WOOD/WOODFLOOR001A': ['#8a5c36', 1, 'wood'],
-  'PLASTER/PLASTERWALL001A': ['#c4bca8', 1, 'flat'],
-  'TILE/TILEFLOOR001A': ['#9fb1bc', 1, 'grid'],
-  'GLASS/GLASSWINDOW001A': ['#8be9fd', 0.38, 'flat'],
-  'NATURE/DIRTFLOOR001A': ['#634b35', 1, 'flat'],
-  'NATURE/GRASSFLOOR002A': ['#4b753c', 1, 'flat'],
-  'LIGHTS/WHITE001': ['#fff5d6', 1, 'flat']
-};
 
 const BASIS: Record<Exclude<PaneKind, 'persp'>, { right: V3; up: V3; depth: 0 | 1 | 2; planeAxes: [number, number] }> = {
   top: { right: [1, 0, 0], up: [0, 0, -1], depth: 1, planeAxes: [0, 2] },
@@ -219,16 +187,34 @@ const same = (a: V3, b: V3): boolean => a[0] === b[0] && a[1] === b[1] && a[2] =
 const hasNonZeroRot = (r?: V3): boolean => !!r && (Math.abs(r[0]) > 1e-3 || Math.abs(r[1]) > 1e-3 || Math.abs(r[2]) > 1e-3);
 const dimText = (size: V3): string => swapYZ(size).map((n) => Math.round(n)).join(' x ');
 
-function buildGeoFromSolid(s: Solid, edgeThreshold = 3): SolidGeoEntry {
+function buildGeoFromSolid(s: Solid, edgeThreshold = 3, uvBrush?: Brush): SolidGeoEntry {
   const pos: number[] = [];
+  const uvs: number[] = [];
+  const cols: number[] = [];
   const triToFace: number[] = [];
   const geo = new THREE.BufferGeometry();
   let cursor = 0;
   s.faces.forEach((f, fi) => {
     const start = cursor;
+    // Compute face normal for UV projection (Three space)
+    const a0 = s.verts[f[0]];
+    const b0 = s.verts[f[1]];
+    const c0 = s.verts[f[2]];
+    const ex1 = b0[0] - a0[0], ey1 = b0[1] - a0[1], ez1 = b0[2] - a0[2];
+    const ex2 = c0[0] - a0[0], ey2 = c0[1] - a0[1], ez2 = c0[2] - a0[2];
+    const fn: [number, number, number] = [ey1 * ez2 - ez1 * ey2, ez1 * ex2 - ex1 * ez2, ex1 * ey2 - ey1 * ex2];
     for (let i = 1; i < f.length - 1; i++) {
       for (const k of [0, i, i + 1]) {
-        pos.push(...s.verts[f[k]]);
+        const v = s.verts[f[k]];
+        pos.push(...v);
+        if (uvBrush) {
+          const wv: [number, number, number] = [uvBrush.pos[0] + v[0] * uvBrush.size[0], uvBrush.pos[1] + v[1] * uvBrush.size[1], uvBrush.pos[2] + v[2] * uvBrush.size[2]];
+          const [uu, vv] = computeBrushFaceUv(wv, fn, uvBrush);
+          uvs.push(uu, vv);
+        } else {
+          uvs.push(0, 0);
+        }
+        cols.push(1, 1, 1);
         cursor++;
       }
       triToFace.push(fi);
@@ -236,6 +222,8 @@ function buildGeoFromSolid(s: Solid, edgeThreshold = 3): SolidGeoEntry {
     geo.addGroup(start, cursor - start, fi);
   });
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
   geo.computeVertexNormals();
   geo.userData.triToFace = triToFace;
   return { geo, edges: new THREE.EdgesGeometry(geo, edgeThreshold), faceCount: s.faces.length };
@@ -246,18 +234,28 @@ function buildDispGeo(b: Brush): SolidGeoEntry {
   const n = dispSide(disp.power);
   const sy = Math.max(1, b.size[1]);
   const pos: number[] = [];
+  const uvs: number[] = [];
+  const cols: number[] = [];
   const triToFace: number[] = [];
   const geo = new THREE.BufferGeometry();
   let cursor = 0;
 
-  const pushTri = (a: V3, p2: V3, c: V3, fi: number): void => {
+  const pushTri = (a: V3, p2: V3, c: V3, fi: number, ca: V3 = [1, 1, 1], cp: V3 = [1, 1, 1], cc: V3 = [1, 1, 1]): void => {
     pos.push(...a, ...p2, ...c);
+    uvs.push(0, 0, 1, 0, 1, 1);
+    cols.push(...ca, ...cp, ...cc);
     cursor += 3;
     triToFace.push(fi);
   };
   const pushQuad = (a: V3, p2: V3, c: V3, d: V3, fi: number): void => {
     pushTri(a, p2, c, fi);
     pushTri(a, c, d, fi);
+  };
+
+  const alphaColor = (r: number, c: number): V3 => {
+    const a = disp.alphas ? Math.max(0, Math.min(255, disp.alphas[r * n + c] ?? 0)) / 255 : 0;
+    // Blend base texture color (white) smoothly toward warm dirt/earth tint as alpha increases
+    return [1 - 0.36 * a, 1 - 0.54 * a, 1 - 0.72 * a];
   };
 
   const gridPt = (r: number, c: number): V3 => {
@@ -305,14 +303,19 @@ function buildDispGeo(b: Brush): SolidGeoEntry {
       const p10 = gridPt(r, c + 1);
       const p11 = gridPt(r + 1, c + 1);
       const p01 = gridPt(r + 1, c);
-      // Outward normal +Y: CCW seen from above (+Y): p00 (z=+0.5, x=-0.5) -> p10 (x=+0.5) -> p11 (z=-0.5) -> p01
-      pushTri(p00, p10, p11, 3);
-      pushTri(p00, p11, p01, 3);
+      const c00 = alphaColor(r, c);
+      const c10 = alphaColor(r, c + 1);
+      const c11 = alphaColor(r + 1, c + 1);
+      const c01 = alphaColor(r + 1, c);
+      pushTri(p00, p10, p11, 3, c00, c10, c11);
+      pushTri(p00, p11, p01, 3, c00, c11, c01);
     }
   }
   geo.addGroup(topStart, cursor - topStart, 3);
 
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
   geo.computeVertexNormals();
   geo.userData.triToFace = triToFace;
   return { geo, edges: new THREE.EdgesGeometry(geo, 8), faceCount: 6 };
@@ -329,13 +332,16 @@ function shapeGeo(shape: Shape): SolidGeoEntry {
 }
 
 function brushGeoKey(b: Brush): string {
+  const uvKey = hasCustomUv(b)
+    ? `:uv:${b.uvScale ?? 0.25}:${b.uvShift?.[0] ?? 0}:${b.uvShift?.[1] ?? 0}:${b.uvRot ?? 0}:${b.size.join(',')}`
+    : '';
   if (b.polys && b.polys.length >= 4) {
-    return `poly:${b.polys.length}:${b.polys.map((f) => f.map((v) => v.join(',')).join(';')).join('|')}`;
+    return `poly:${b.polys.length}:${b.polys.map((f) => f.map((v) => v.join(',')).join(';')).join('|')}${uvKey}`;
   }
   if (b.disp && b.shape === 'box') {
-    return `disp:${b.disp.power}:${b.size[1]}:${b.disp.heights.join(',')}`;
+    return `disp:${b.disp.power}:${b.size[1]}:${b.disp.heights.join(',')}:${b.disp.alphas?.join(',') ?? ''}`;
   }
-  return `shape:${b.shape ?? 'box'}`;
+  return `shape:${b.shape ?? 'box'}${uvKey}`;
 }
 
 function tagTexture(name: string, color: string): THREE.CanvasTexture {
@@ -356,7 +362,7 @@ function tagTexture(name: string, color: string): THREE.CanvasTexture {
   return t;
 }
 
-function makeMaterial(base: string, alpha: number, style: TexStyle = 'grid'): THREE.ShaderMaterial {
+function makeMaterial(base: string, alpha: number, style: TexStyle = 'grid', useAttrUv = false): THREE.ShaderMaterial {
   const c = document.createElement('canvas');
   c.width = c.height = 256;
   const g = c.getContext('2d')!;
@@ -436,22 +442,27 @@ function makeMaterial(base: string, alpha: number, style: TexStyle = 'grid'): TH
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 8;
   const mat = new THREE.ShaderMaterial({
-    uniforms: { map: { value: tex }, alpha: { value: alpha } },
+    uniforms: { map: { value: tex }, alpha: { value: alpha }, useAttrUv: { value: useAttrUv ? 1 : 0 } },
     transparent: alpha < 1,
     depthWrite: alpha >= 1,
     vertexShader: `
-      varying vec3 vP; varying vec3 vN;
+      attribute vec3 color;
+      varying vec3 vP; varying vec3 vN; varying vec2 vUv; varying vec3 vCol;
       void main() {
         vec4 w = modelMatrix * vec4(position, 1.0);
         vP = w.xyz; vN = normalize(transpose(inverse(mat3(modelMatrix))) * normal);
+        vUv = uv;
+        vCol = (length(color) > 0.001) ? color : vec3(1.0);
         gl_Position = projectionMatrix * viewMatrix * w;
       }`,
     fragmentShader: `
-      uniform sampler2D map; uniform float alpha; varying vec3 vP; varying vec3 vN;
+      uniform sampler2D map; uniform float alpha; uniform float useAttrUv;
+      varying vec3 vP; varying vec3 vN; varying vec2 vUv; varying vec3 vCol;
       void main() {
         vec3 a = abs(vN);
-        vec2 uv = (a.y > a.x && a.y > a.z) ? vP.xz : (a.x > a.z ? vP.zy : vP.xy);
-        vec3 col = texture2D(map, uv / 128.0).rgb;
+        vec2 triUv = (a.y > a.x && a.y > a.z) ? vP.xz : (a.x > a.z ? vP.zy : vP.xy);
+        vec2 uv = (useAttrUv > 0.5) ? vUv : (triUv / 128.0);
+        vec3 col = texture2D(map, uv).rgb * vCol;
         float l = 0.55 + 0.45 * max(dot(normalize(vN), normalize(vec3(0.4, 0.8, 0.5))), 0.0);
         gl_FragColor = vec4(col * l, alpha);
         #include <colorspace_fragment>
@@ -487,7 +498,10 @@ export class Viewport {
   onPing: (pos: V3) => void = () => {};
   onPickMaterial: (mat: string) => void = () => {};
   textureLoader: ((mat: string) => Promise<{ w: number; h: number; data: Uint8Array } | null>) | null = null;
+  modelMeshLoader: ((mdl: string) => Promise<ModelMeshData | null>) | null = null;
   useRealTextures = true;
+  litPreview = false;
+  sculptMode: 'height' | 'blend' = 'height';
 
   doc!: Y.Doc;
   brushes!: Y.Map<Brush>;
@@ -560,9 +574,17 @@ export class Viewport {
   private sculpting: Map<string, Displacement> | null = null;
   private lastPointer = { x: 0, y: 0 };
 
-  // Real VTF Texture cache
+  // Real VTF Texture cache & Lit Preview lights
   private realTexMap = new Map<string, THREE.Texture | null>();
   private texPending = new Set<string>();
+  private uvMats = new Map<string, THREE.ShaderMaterial>();
+  private litMats = new Map<string, THREE.MeshLambertMaterial>();
+  private litGroup = new THREE.Group();
+  private litDirty = true;
+
+  // Real MDL cache
+  private mdlCache = new Map<string, ModelMeshData | null>();
+  private mdlPending = new Set<string>();
 
   // 3D Ladder Endpoint Handles (func_useableladder point0 / point1)
   private ladderHandleGroup = new THREE.Group();
@@ -596,7 +618,7 @@ export class Viewport {
   private drawing: { axis: number; level: number; a: THREE.Vector3; b: THREE.Vector3; box: THREE.LineSegments; pane: PaneRect } | null = null;
   private last = 0;
   private peerSel = new Map<string, number>();
-  private peers = new Map<string, { group: THREE.Group; cone: THREE.Mesh; tag: THREE.Sprite; key: string }>();
+  private peers = new Map<string, { group: THREE.Group; cone: THREE.Mesh; ray: THREE.Line; tag: THREE.Sprite; key: string }>();
   private pings: { group: THREE.Group; born: number }[] = [];
   private leakLine: THREE.Line | null = null;
   private hudText = '';
@@ -653,6 +675,10 @@ export class Viewport {
     // Vertex Edit handles container
     this.vertexGroup.visible = false;
     this.scene.add(this.vertexGroup);
+
+    // Lit Preview lighting group
+    this.litGroup.visible = false;
+    this.scene.add(this.litGroup);
 
     // Build 6 Face Push/Pull handles
     this.faceBox = new THREE.LineSegments(boxEdges, new THREE.LineBasicMaterial({ color: 0xffd166, depthTest: false }));
@@ -977,13 +1003,122 @@ export class Viewport {
         if (cached) {
           mat.uniforms.map.value = cached;
           mat.needsUpdate = true;
+          const uvM = this.uvMats.get(key);
+          if (uvM) {
+            uvM.uniforms.map.value = cached;
+            uvM.needsUpdate = true;
+          }
+          for (const [lk, litM] of this.litMats) {
+            if (lk === key || lk === `${key}::VC`) {
+              litM.map = cached;
+              litM.needsUpdate = true;
+            }
+          }
         } else this.requestRealTexture(name);
       } else if (mat.userData.fallbackMap) {
         mat.uniforms.map.value = mat.userData.fallbackMap;
         mat.needsUpdate = true;
+        const uvM = this.uvMats.get(name.toUpperCase());
+        if (uvM && uvM.userData.fallbackMap) {
+          uvM.uniforms.map.value = uvM.userData.fallbackMap;
+          uvM.needsUpdate = true;
+        }
+        const keyUp = name.toUpperCase();
+        for (const [lk, litM] of this.litMats) {
+          if ((lk === keyUp || lk === `${keyUp}::VC`) && mat.userData.fallbackMap) {
+            litM.map = mat.userData.fallbackMap;
+            litM.needsUpdate = true;
+          }
+        }
       }
     }
     this.onEvent();
+  }
+
+  setLitPreview(on: boolean): void {
+    this.litPreview = on;
+    this.litGroup.visible = on;
+    this.litDirty = true;
+    if (on) this.rebuildLitLights();
+    this.brushes.forEach((b) => this.applyBrush(b));
+    this.onEvent();
+  }
+
+  setSculptMode(mode: 'height' | 'blend'): void {
+    this.sculptMode = mode;
+    this.onEvent();
+  }
+
+  focusPoint(threePos: V3, dist = 256): void {
+    const dir = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
+    this.persp.position.set(threePos[0] - dir.x * dist, threePos[1] - dir.y * dist, threePos[2] - dir.z * dist);
+    this.applyLook();
+  }
+
+  add3DSkybox(): number {
+    const res = build3DSkyboxShell(this.getScene(), 16);
+    this.doc.transact(() => {
+      for (const b of res.brushes) this.brushes.set(b.id, b);
+      for (const e of res.entities) this.entities.set(e.id, e);
+    });
+    this.select(res.entities.map((e) => e.id), 'set', false);
+    this.frameSelected();
+    return res.brushes.length + res.entities.length;
+  }
+
+  addHintSkipCut(): string {
+    const pos = this.spawnPos([16, 128, 128], true);
+    const b = makeHintSkipBrush(pos, [16, 128, 128], 0);
+    this.doc.transact(() => this.brushes.set(b.id, b));
+    this.select(b.id, 'set', false);
+    return b.id;
+  }
+
+  private rebuildLitLights(): void {
+    this.litDirty = false;
+    while (this.litGroup.children.length) {
+      this.litGroup.remove(this.litGroup.children[0]);
+    }
+    if (!this.litPreview) return;
+    let count = 0;
+    this.litGroup.add(new THREE.HemisphereLight(0x8fa6c2, 0x262930, 0.42));
+    this.entities.forEach((e) => {
+      if (count > 24) return;
+      if (e.classname === 'light' || e.classname === 'light_spot') {
+        const nums = (e.props._light ?? '255 255 255 300').trim().split(/\s+/).map(Number);
+        const r = (Number.isFinite(nums[0]) ? nums[0] : 255) / 255;
+        const g = (Number.isFinite(nums[1]) ? nums[1] : 255) / 255;
+        const b = (Number.isFinite(nums[2]) ? nums[2] : 255) / 255;
+        const br = Number.isFinite(nums[3]) ? nums[3] : 300;
+        const intensity = Math.max(0.4, Math.min(8, br / 130));
+        const dist = Math.max(360, br * 3.5);
+        if (e.classname === 'light_spot') {
+          const sl = new THREE.SpotLight(new THREE.Color(r, g, b), intensity * 1.6, dist, Math.PI / 3, 0.38, 1.1);
+          sl.position.set(...e.pos);
+          const p = ((Number(e.props.pitch ?? '-90') || -90) * Math.PI) / 180;
+          const a = (e.props.angles ?? '0 0 0').trim().split(/\s+/).map(Number);
+          const y = ((Number.isFinite(a[1]) ? a[1] : 0) * Math.PI) / 180;
+          const tgt = new THREE.Object3D();
+          tgt.position.set(e.pos[0] + Math.cos(p) * Math.cos(y) * 120, e.pos[1] + Math.sin(p) * 120, e.pos[2] - Math.cos(p) * Math.sin(y) * 120);
+          sl.target = tgt;
+          this.litGroup.add(sl, tgt);
+        } else {
+          const pl = new THREE.PointLight(new THREE.Color(r, g, b), intensity, dist, 1.1);
+          pl.position.set(...e.pos);
+          this.litGroup.add(pl);
+        }
+        count++;
+      } else if (e.classname === 'light_environment') {
+        const nums = (e.props._light ?? '255 245 225 250').trim().split(/\s+/).map(Number);
+        const sun = new THREE.DirectionalLight(new THREE.Color((nums[0] || 255) / 255, (nums[1] || 245) / 255, (nums[2] || 225) / 255), Math.max(0.6, Math.min(2.2, (nums[3] || 250) / 160)));
+        const p = ((Number(e.props.pitch ?? '-45') || -45) * Math.PI) / 180;
+        const a = (e.props.angles ?? '0 30 0').trim().split(/\s+/).map(Number);
+        const y = ((Number.isFinite(a[1]) ? a[1] : 30) * Math.PI) / 180;
+        sun.position.set(-Math.cos(p) * Math.cos(y) * 600, Math.max(120, -Math.sin(p) * 600), Math.cos(p) * Math.sin(y) * 600);
+        this.litGroup.add(sun);
+        count++;
+      }
+    });
   }
 
   refreshRealTextures(): void {
@@ -1021,6 +1156,17 @@ export class Viewport {
             if (mName.toUpperCase() === key) {
               m.uniforms.map.value = tex;
               m.needsUpdate = true;
+            }
+          }
+          const uvM = this.uvMats.get(key);
+          if (uvM) {
+            uvM.uniforms.map.value = tex;
+            uvM.needsUpdate = true;
+          }
+          for (const [lk, litM] of this.litMats) {
+            if (lk === key || lk === `${key}::VC`) {
+              litM.map = tex;
+              litM.needsUpdate = true;
             }
           }
         }
@@ -1101,6 +1247,8 @@ export class Viewport {
   setWire(on: boolean): void {
     this.wire = on;
     for (const m of this.mats.values()) m.visible = !on;
+    for (const m of this.uvMats.values()) m.visible = !on;
+    for (const m of this.litMats.values()) m.visible = !on;
     this.onEvent();
   }
 
@@ -2317,6 +2465,8 @@ export class Viewport {
       if (alive.has(id)) continue;
       this.scene.remove(a.group);
       (a.cone.material as THREE.Material).dispose();
+      a.ray.geometry.dispose();
+      (a.ray.material as THREE.Material).dispose();
       a.tag.material.map?.dispose();
       a.tag.material.dispose();
       this.peers.delete(id);
@@ -2328,19 +2478,23 @@ export class Viewport {
         const group = new THREE.Group();
         const cone = new THREE.Mesh(coneGeo, new THREE.MeshBasicMaterial({ color: p.color, transparent: true, opacity: 0.85 }));
         cone.rotation.order = 'YXZ';
+        const rayGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -280)]);
+        const ray = new THREE.Line(rayGeo, new THREE.LineBasicMaterial({ color: p.color, transparent: true, opacity: 0.45 }));
+        cone.add(ray);
         const tag = new THREE.Sprite(new THREE.SpriteMaterial({ depthTest: false, transparent: true }));
         tag.scale.set(96, 24, 1);
         tag.position.y = 26;
         tag.renderOrder = 10;
         group.add(cone, tag);
         this.scene.add(group);
-        a = { group, cone, tag, key: '' };
+        a = { group, cone, ray, tag, key: '' };
         this.peers.set(p.id, a);
       }
       const key = p.name + p.color;
       if (a.key !== key) {
         a.key = key;
         (a.cone.material as THREE.MeshBasicMaterial).color.set(p.color);
+        (a.ray.material as THREE.LineBasicMaterial).color.set(p.color);
         a.tag.material.map?.dispose();
         a.tag.material.map = tagTexture(p.name, p.color);
         a.tag.material.needsUpdate = true;
@@ -2451,6 +2605,14 @@ export class Viewport {
         for (const t of findTargets(r.target)) drawLink(e.id, e.pos, t.id, t.pos);
       }
     });
+    // AI Navigation info_node connectivity preview
+    for (const [na, nb] of computeInfoNodeLinks(this.getScene())) {
+      const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...na), new THREE.Vector3(...nb)]);
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x90be6d, transparent: true, opacity: 0.4 }));
+      line.renderOrder = 4;
+      line.raycast = () => {};
+      this.linkGroup.add(line);
+    }
   }
 
   private clearRuler(): void {
@@ -2506,28 +2668,60 @@ export class Viewport {
     return it;
   }
 
-  private matFor(name: string): THREE.ShaderMaterial {
-    let m = this.mats.get(name) ?? this.mats.get(name.toUpperCase());
-    if (!m) {
+  private matFor(name: string, useAttrUv = false, vertexColors = false): THREE.Material {
+    const key = name.toUpperCase();
+    const base = this.mats.get(name) ?? this.mats.get(key) ?? (() => {
       let hash = 0;
       for (const ch of name.toLowerCase()) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
-      m = makeMaterial(`hsl(${hash % 360}, 32%, 46%)`, 1, 'grid');
+      const m = makeMaterial(`hsl(${hash % 360}, 32%, 46%)`, 1, 'grid', false);
       m.visible = !this.wire;
       this.mats.set(name, m);
-    }
+      return m;
+    })();
     this.requestRealTexture(name);
-    return m;
+    if (this.litPreview && !key.startsWith('TOOLS/')) {
+      const lk = vertexColors ? `${key}::VC` : key;
+      let lm = this.litMats.get(lk);
+      if (!lm) {
+        const tex = (this.useRealTextures ? this.realTexMap.get(key) : null) ?? (base.userData.fallbackMap as THREE.Texture);
+        const alpha = Number(base.uniforms.alpha?.value ?? 1);
+        lm = new THREE.MeshLambertMaterial({
+          map: tex,
+          transparent: alpha < 1,
+          opacity: alpha,
+          vertexColors
+        });
+        this.litMats.set(lk, lm);
+      }
+      lm.visible = !this.wire;
+      return lm;
+    }
+    if (useAttrUv) {
+      let um = this.uvMats.get(key);
+      if (!um) {
+        const spec = TEX[key];
+        um = makeMaterial(spec?.[0] ?? '#808080', spec?.[1] ?? 1, spec?.[2] ?? 'grid', true);
+        const real = this.useRealTextures ? this.realTexMap.get(key) : null;
+        if (real) um.uniforms.map.value = real;
+        this.uvMats.set(key, um);
+      }
+      um.visible = !this.wire;
+      return um;
+    }
+    base.visible = !this.wire;
+    return base;
   }
 
   private brushMaterials(b: Brush, faceCount: number): THREE.Material | THREE.Material[] {
     const defMat = effectiveMaterial(b);
+    const useAttrUv = hasCustomUv(b);
     const hasFaceMats = !!b.faceMats && Object.keys(b.faceMats).length > 0;
     const hasDisp = !!b.disp && b.shape === 'box' && !b.polys;
-    if (!hasFaceMats && !hasDisp) return this.matFor(defMat);
+    if (!hasFaceMats && !hasDisp) return this.matFor(defMat, useAttrUv, false);
     const arr: THREE.Material[] = [];
     for (let fi = 0; fi < faceCount; fi++) {
       const mName = b.faceMats?.[fi] ?? (hasDisp && fi !== 3 ? NODRAW_MAT : defMat);
-      arr.push(this.matFor(mName));
+      arr.push(this.matFor(mName, useAttrUv, hasDisp && fi === 3));
     }
     return arr;
   }
@@ -2542,11 +2736,15 @@ export class Viewport {
     if (!it) {
       let sg: SolidGeoEntry;
       let ownsGeo = false;
+      const uvArg = hasCustomUv(b) ? b : undefined;
       if (b.polys && b.polys.length >= 4) {
-        sg = buildGeoFromSolid(solidForBrush(b), 3);
+        sg = buildGeoFromSolid(solidForBrush(b), 3, uvArg);
         ownsGeo = true;
       } else if (b.disp && (b.shape ?? 'box') === 'box') {
         sg = buildDispGeo(b);
+        ownsGeo = true;
+      } else if (uvArg) {
+        sg = buildGeoFromSolid(solidFor(b.shape ?? 'box'), 5, uvArg);
         ownsGeo = true;
       } else {
         sg = shapeGeo(b.shape ?? 'box');
@@ -2629,6 +2827,88 @@ export class Viewport {
       attr.setXYZ(5, lb[0] + 0.75, lb[1], lb[2]);
       attr.needsUpdate = true;
     }
+    if (e.classname.startsWith('prop_') && e.props.model && this.modelMeshLoader) {
+      const mdlKey = e.props.model.trim().replace(/\\/g, '/').toLowerCase();
+      if (it.mdlKey !== mdlKey) {
+        if (it.mdlGroup) it.mesh.remove(it.mdlGroup);
+        it.mdlDispose?.();
+        it.mdlGroup = undefined;
+        it.mdlDispose = undefined;
+        it.mdlKey = mdlKey;
+        const attach = (data: ModelMeshData): void => {
+          const cur = this.items.get(e.id);
+          if (!cur || cur.mdlKey !== mdlKey) return;
+          const built = buildThreeModelGroup(data, (mp) => {
+            this.requestRealTexture(mp);
+            return this.useRealTextures ? this.realTexMap.get(mp.toUpperCase()) ?? null : null;
+          });
+          built.group.scale.set(1 / 16, 1 / 16, 1 / 16);
+          const a = (e.props.angles ?? '0 0 0').trim().split(/\s+/).map(Number);
+          built.group.rotation.order = 'YXZ';
+          built.group.rotation.set(
+            THREE.MathUtils.degToRad(Number.isFinite(a[0]) ? a[0] : 0),
+            THREE.MathUtils.degToRad(Number.isFinite(a[1]) ? a[1] : 0),
+            THREE.MathUtils.degToRad(Number.isFinite(a[2]) ? a[2] : 0)
+          );
+          cur.mdlGroup = built.group;
+          cur.mdlDispose = built.dispose;
+          cur.mesh.add(built.group);
+          (cur.mesh.material as THREE.MeshBasicMaterial).visible = false;
+        };
+        const cached = this.mdlCache.get(mdlKey);
+        if (cached) attach(cached);
+        else if (cached === undefined && !this.mdlPending.has(mdlKey)) {
+          this.mdlPending.add(mdlKey);
+          this.modelMeshLoader(mdlKey)
+            .then((data) => {
+              this.mdlPending.delete(mdlKey);
+              this.mdlCache.set(mdlKey, data);
+              if (data) {
+                this.entities.forEach((ent) => {
+                  if (ent.classname.startsWith('prop_') && ent.props.model?.trim().replace(/\\/g, '/').toLowerCase() === mdlKey) {
+                    this.applyEntity(ent);
+                  }
+                });
+              }
+            })
+            .catch(() => {
+              this.mdlPending.delete(mdlKey);
+              this.mdlCache.set(mdlKey, null);
+            });
+        }
+      } else if (it.mdlGroup) {
+        const a = (e.props.angles ?? '0 0 0').trim().split(/\s+/).map(Number);
+        it.mdlGroup.rotation.set(
+          THREE.MathUtils.degToRad(Number.isFinite(a[0]) ? a[0] : 0),
+          THREE.MathUtils.degToRad(Number.isFinite(a[1]) ? a[1] : 0),
+          THREE.MathUtils.degToRad(Number.isFinite(a[2]) ? a[2] : 0)
+        );
+      }
+    }
+    if (e.classname === 'infodecal' || e.classname === 'info_overlay') {
+      const texName = (e.props.texture ?? e.props.material ?? '').trim().toLowerCase();
+      if (!it.decalMesh) {
+        const qg = new THREE.PlaneGeometry(4, 4);
+        const qm = new THREE.MeshBasicMaterial({ color: e.classname === 'infodecal' ? 0xf28482 : 0xf6bd60, side: THREE.DoubleSide, transparent: true, opacity: 0.72, depthWrite: false });
+        it.decalMesh = new THREE.Mesh(qg, qm);
+        it.decalMesh.renderOrder = 3;
+        it.mesh.add(it.decalMesh);
+      }
+      if (it.decalKey !== texName && texName) {
+        it.decalKey = texName;
+        this.requestRealTexture(texName);
+        const real = this.realTexMap.get(texName.toUpperCase());
+        const qm = it.decalMesh.material as THREE.MeshBasicMaterial;
+        if (real) {
+          qm.map = real;
+          qm.color.setHex(0xffffff);
+          qm.needsUpdate = true;
+        }
+      }
+      const d = sourceAnglesToDir(e.props.angles ?? '0 0 0');
+      it.decalMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), d);
+    }
+    if (this.litPreview && e.classname.startsWith('light')) this.litDirty = true;
     it.mesh.rotation.set(0, 0, 0);
     it.mesh.position.set(...e.pos);
     it.mesh.scale.set(16, 16, 16);
@@ -2652,6 +2932,12 @@ export class Viewport {
     (it.arrow?.material as THREE.Material | undefined)?.dispose();
     it.ladderLine?.geometry.dispose();
     (it.ladderLine?.material as THREE.Material | undefined)?.dispose();
+    if (it.mdlGroup) it.mesh.remove(it.mdlGroup);
+    it.mdlDispose?.();
+    if (it.decalMesh) {
+      it.decalMesh.geometry.dispose();
+      (it.decalMesh.material as THREE.Material).dispose();
+    }
     if (it.mesh.material instanceof THREE.MeshBasicMaterial) it.mesh.material.dispose();
     this.items.delete(id);
   }
@@ -3537,12 +3823,14 @@ export class Viewport {
 
       const n = dispSide(curDisp.power);
       const heights = [...curDisp.heights];
+      const alphas = curDisp.alphas ? [...curDisp.alphas] : new Array(n * n).fill(0);
+      const paintAlpha = e.altKey || this.sculptMode === 'blend';
       let touched = false;
 
       // Local mean for smooth brush
       let mean = 0;
       let meanCnt = 0;
-      if (smooth) {
+      if (smooth && !paintAlpha) {
         for (let r = 0; r < n; r++) {
           const vz = bz1 - (r / (n - 1)) * (bz1 - bz0);
           for (let c = 0; c < n; c++) {
@@ -3564,7 +3852,9 @@ export class Viewport {
           if (d > rad) continue;
           const falloff = Math.cos((d / rad) * (Math.PI / 2)) ** 2;
           const idx = r * n + c;
-          if (smooth) {
+          if (paintAlpha) {
+            alphas[idx] = Math.max(0, Math.min(255, Math.round(alphas[idx] + sign * 48 * falloff)));
+          } else if (smooth) {
             heights[idx] = Math.round((heights[idx] + (mean - heights[idx]) * 0.25 * falloff) * 10) / 10;
           } else {
             heights[idx] = Math.round((heights[idx] + deltaBase * falloff) * 10) / 10;
@@ -3574,7 +3864,8 @@ export class Viewport {
       }
 
       if (touched) {
-        const nextDisp: Displacement = { power: curDisp.power, heights };
+        const hasAlpha = alphas.some((a) => a > 0);
+        const nextDisp: Displacement = hasAlpha ? { power: curDisp.power, heights, alphas } : { power: curDisp.power, heights };
         this.sculpting!.set(b.id, nextDisp);
         this.applyBrush({ ...b, disp: nextDisp });
       }
@@ -4201,6 +4492,7 @@ export class Viewport {
     this.last = t;
     if (this.look) this.fly(dt);
     if (this.linksDirty) this.rebuildLogicLinks();
+    if (this.litDirty && this.litPreview) this.rebuildLitLights();
     const now = performance.now();
     this.pings = this.pings.filter((p) => {
       const k = (now - p.born) / 2500;

@@ -21,8 +21,12 @@ import { VpkArchive } from '../src/main/vpk';
 import { parseKv, parseVmt } from '../src/shared/kv';
 import { Brush, ENTITY_DEFS, Entity, fromSource, MATERIALS, SHAPES, V3 } from '../src/shared/types';
 import { aabbIntersectsConvex, convexSurfaceY, uniqueVertices } from '../src/shared/collision';
-import { worldSolidForBrush } from '../src/shared/geometry';
-import { autoNodrawOccluded, checkAreaportalBrush, collectSceneAssetRefs, generateInfoNodes } from '../src/shared/optimize';
+import { parseCompileLog } from '../src/shared/compilelog';
+import { sampleDispAlpha, worldSolidForBrush } from '../src/shared/geometry';
+import { parseSourceModel } from '../src/shared/mdl';
+import { autoNodrawOccluded, build3DSkyboxShell, checkAreaportalBrush, collectSceneAssetRefs, computeInfoNodeLinks, generateInfoNodes, makeHintSkipBrush } from '../src/shared/optimize';
+import { exportVmf } from '../src/shared/vmfExporter';
+import { importVmf } from '../src/shared/vmfImporter';
 import { decodeVtf, encodeVtfRgba, imageSize } from '../src/shared/vtf';
 
 let failed = 0;
@@ -566,6 +570,152 @@ console.log('v0.7.0 modules');
   });
   ok(refs.materials.includes('srcoop/custom_wall') && refs.materials.includes('brick/brickwall003a') && !refs.materials.includes('tools/toolsnodraw'), 'collectSceneAssetRefs filters tools/* and keeps faceMats');
   ok(refs.models[0] === 'models/props_c17/oildrum001.mdl' && refs.sounds[0] === 'ambient/hum.wav', 'collectSceneAssetRefs collects models and sounds');
+}
+
+// ============================================================ v0.8.0: MDL parser, compile log, disp alphas, decals, 3D skybox, node links, hint/skip
+console.log('v0.8.0 modules');
+{
+  // Synthetic valid MDL + VVD + DX90.VTX triangle triplet
+  const mdl = Buffer.alloc(640);
+  mdl.write('IDST', 0, 'latin1');
+  const texBase = 320;
+  const dirBase = 400;
+  const bpBase = 420;
+  const modelBase = 440;
+  const meshBase = 590; // wait — make buffer big enough for 116B mesh!
+  const mdlBig = Buffer.alloc(760);
+  mdl.copy(mdlBig);
+  mdlBig.writeInt32LE(1, 204); // texture_count
+  mdlBig.writeInt32LE(texBase, 208); // texture_offset
+  mdlBig.writeInt32LE(1, 212); // texturedir_count
+  mdlBig.writeInt32LE(dirBase, 216); // texturedir_offset
+  mdlBig.writeInt32LE(1, 232); // bodypart_count
+  mdlBig.writeInt32LE(bpBase, 236); // bodypart_offset
+  const strBase = 710;
+  mdlBig.write('crate\0', strBase, 'latin1');
+  mdlBig.write('props_test/\0', strBase + 16, 'latin1');
+  mdlBig.writeInt32LE(strBase - texBase, texBase); // mstudiotexture_t.sznameindex (relative to texture)
+  mdlBig.writeInt32LE(strBase + 16, dirBase); // cdmaterials pointer (absolute from start)
+  mdlBig.writeInt32LE(1, bpBase + 4); // bodypart.nummodels
+  mdlBig.writeInt32LE(modelBase - bpBase, bpBase + 12); // bodypart.modelindex
+  mdlBig.writeInt32LE(1, modelBase + 72); // model.nummeshes
+  mdlBig.writeInt32LE(meshBase - modelBase, modelBase + 76); // model.meshindex
+  mdlBig.writeInt32LE(0, meshBase); // mesh.material
+  mdlBig.writeInt32LE(0, meshBase + 16); // mesh.vertexoffset
+
+  // VVD (3 vertices)
+  const vvd = Buffer.alloc(64 + 3 * 48);
+  vvd.write('IDSV', 0, 'latin1');
+  vvd.writeInt32LE(4, 4); // version
+  vvd.writeInt32LE(1, 12); // numLODs
+  vvd.writeInt32LE(3, 16); // numLODVertexes[0]
+  vvd.writeInt32LE(0, 48); // numFixups
+  vvd.writeInt32LE(64, 56); // vertexDataStart
+  const triSrc: [number, number, number][] = [[0, 0, 0], [32, 0, 0], [0, 0, 64]];
+  triSrc.forEach(([x, y, z], i) => {
+    const o = 64 + i * 48;
+    vvd.writeFloatLE(x, o + 16);
+    vvd.writeFloatLE(y, o + 20);
+    vvd.writeFloatLE(z, o + 24);
+    vvd.writeFloatLE(0, o + 28);
+    vvd.writeFloatLE(1, o + 32);
+    vvd.writeFloatLE(0, o + 36);
+    vvd.writeFloatLE(i === 1 ? 1 : 0, o + 40);
+    vvd.writeFloatLE(i === 2 ? 1 : 0, o + 44);
+  });
+
+  // DX90.VTX v7 (packed headers: 36 + 8 + 8 + 12 + 9 + 25 + 27 + 27 + 6 = 158)
+  const vtx = Buffer.alloc(256);
+  vtx.writeInt32LE(7, 0); // version
+  vtx.writeInt32LE(1, 28); // numBodyParts
+  vtx.writeInt32LE(36, 32); // bodyPartOffset
+  // BodyPart @ 36 (8B)
+  vtx.writeInt32LE(1, 36); // numModels
+  vtx.writeInt32LE(8, 40); // modelOffset -> 44
+  // Model @ 44 (8B)
+  vtx.writeInt32LE(1, 44); // numLODs
+  vtx.writeInt32LE(8, 48); // lodOffset -> 52
+  // LOD @ 52 (12B)
+  vtx.writeInt32LE(1, 52); // numMeshes
+  vtx.writeInt32LE(12, 56); // meshOffset -> 64
+  // Mesh @ 64 (9B)
+  vtx.writeInt32LE(1, 64); // numStripGroups
+  vtx.writeInt32LE(9, 68); // stripGroupHeaderOffset -> 73
+  // StripGroup @ 73 (25B)
+  vtx.writeInt32LE(3, 73); // numVerts
+  vtx.writeInt32LE(25, 77); // vertOffset -> 98 (3 * 9 = 27B -> ends at 125)
+  vtx.writeInt32LE(3, 81); // numIndices
+  vtx.writeInt32LE(52, 85); // indexOffset -> 125 (3 * 2 = 6B -> ends at 131)
+  vtx.writeInt32LE(1, 89); // numStrips
+  vtx.writeInt32LE(58, 93); // stripOffset -> 131 (27B -> ends at 158)
+  // 3x Vertex_t @ 98 (origMeshVertID uint16 @ +4)
+  for (let i = 0; i < 3; i++) vtx.writeUInt16LE(i, 98 + i * 9 + 4);
+  // 3x index @ 125
+  for (let i = 0; i < 3; i++) vtx.writeUInt16LE(i, 125 + i * 2);
+  // StripHeader_t @ 131 (tri list flag = 0x01 @ +16)
+  vtx.writeInt32LE(3, 131); // numIndices
+  vtx.writeInt32LE(0, 135); // indexOffset
+  vtx.writeInt32LE(3, 139); // numVerts
+  vtx.writeInt32LE(0, 143); // vertOffset
+  vtx[131 + 16] = 0x01; // STRIP_IS_TRILIST
+
+  const parsedMdl = parseSourceModel(new Uint8Array(mdlBig), new Uint8Array(vvd), new Uint8Array(vtx));
+  ok(!!parsedMdl && parsedMdl.triangles === 1 && parsedMdl.materials[0] === 'props_test/crate', `parseSourceModel decodes triangle & material (${parsedMdl?.triangles} tris, ${parsedMdl?.materials.join(',')})`);
+  ok(!!parsedMdl && near(parsedMdl.max[0], 32, 0.01) && near(parsedMdl.max[1], 64, 0.01), 'parseSourceModel converts Source Z-up to Three Y-up');
+
+  // Compile log parser
+  const fakeLog = [
+    '=== [1/3] vbsp (fast) ===',
+    'Entity info_player_start (128.00 -64.00 16.00) leaked!',
+    '**** leaked ****',
+    '0 seconds elapsed',
+    '=== [2/3] vvis (fast) ===',
+    'numportals 3200',
+    '1 minutes, 5 seconds elapsed',
+    '=== [3/3] vrad (fast) ===',
+    'brushes 120/8192',
+    'brushsides 720/65536',
+    'Warning: Bad surface extents on face at (10 20 30)',
+    '2.5 seconds elapsed'
+  ].join('\n');
+  const sum = parseCompileLog(fakeLog);
+  ok(sum.leaked && sum.leakEntity === 'info_player_start' && sum.vbspSec === 0 && sum.vvisSec === 65 && near(sum.vradSec ?? -1, 2.5, 0.01), 'parseCompileLog extracts timings & leak');
+  ok(sum.numPortals === 3200 && sum.brushes === '120/8192' && sum.issues.some((i) => i.level === 'error' && !!i.pos), 'parseCompileLog extracts budget metrics & clickable coords');
+
+  // Displacement alphas round-trip through VMF export/import
+  const dispHeights = new Array(25).fill(12);
+  const dispAlphas = new Array(25).fill(0);
+  dispAlphas[12] = 200;
+  const dispScene = normalizeScene({
+    meta: { skyname: 'sky_day01_04' },
+    brushes: [{ id: 'd1', pos: [0, 0, 0], size: [256, 32, 256], material: 'NATURE/GRASSFLOOR002A', shape: 'box', disp: { power: 2, heights: dispHeights, alphas: dispAlphas } }],
+    entities: [{ id: 'dl1', classname: 'infodecal', pos: [0, 16, 0], size: [16, 16, 16], props: { texture: 'decals/blood1' }, outputs: '' }]
+  });
+  const dispVmf = exportVmf(dispScene, { grid: 16 });
+  const dispRe = importVmf(dispVmf);
+  ok(dispRe.scene.brushes[0]?.disp?.alphas?.[12] === 200, `disp.alphas survives VMF round-trip (${dispRe.scene.brushes[0]?.disp?.alphas?.[12]})`);
+  ok(sampleDispAlpha(dispScene.brushes[0].disp!, 0.5, 0.5) === 200, 'sampleDispAlpha interpolates center vertex');
+
+  // Decals, overlays, skyname in collectSceneAssetRefs
+  const refs2 = collectSceneAssetRefs(dispScene);
+  ok(refs2.skyname === 'sky_day01_04' && refs2.materials.includes('decals/blood1'), 'collectSceneAssetRefs picks up skyname and infodecal texture');
+
+  // 3D Skybox shell, info_node links, Hint/Skip cut
+  const sky3 = build3DSkyboxShell(dispScene, 16);
+  ok(sky3.brushes.length >= 6 && sky3.entities.length === 1 && sky3.entities[0].classname === 'sky_camera' && sky3.entities[0].props.scale === '16', 'build3DSkyboxShell creates sealed shell + sky_camera');
+  const nodeLinks = computeInfoNodeLinks({
+    version: 2,
+    meta: { skyname: 'sky_day01_01' },
+    brushes: [],
+    entities: [
+      { id: 'n1', classname: 'info_node', pos: [0, 8, 0], size: [16, 16, 16], props: {}, outputs: '' },
+      { id: 'n2', classname: 'info_node', pos: [256, 8, 0], size: [16, 16, 16], props: {}, outputs: '' },
+      { id: 'n3', classname: 'info_node', pos: [2048, 8, 0], size: [16, 16, 16], props: {}, outputs: '' }
+    ]
+  });
+  ok(nodeLinks.length === 1, `computeInfoNodeLinks links close nodes only (${nodeLinks.length})`);
+  const hintBrush = makeHintSkipBrush([0, 64, 0], [16, 128, 128], 0);
+  ok(hintBrush.faceMats?.[0] === 'TOOLS/TOOLSHINT' && hintBrush.faceMats?.[1] === 'TOOLS/TOOLSSKIP', 'makeHintSkipBrush assigns 1 TOOLSHINT + 5 TOOLSSKIP');
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

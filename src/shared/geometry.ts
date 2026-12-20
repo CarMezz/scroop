@@ -404,3 +404,20 @@ export function sampleDisplacement(disp: Displacement, u01: number, v01: number)
   const h11 = disp.heights[(r0 + 1) * n + c0 + 1] ?? 0;
   return (1 - fv) * ((1 - fu) * h00 + fu * h10) + fv * ((1 - fu) * h01 + fu * h11);
 }
+
+/** Bilinearly samples displacement blend alpha (0..255) at normalized coordinates u, v in [0, 1]. */
+export function sampleDispAlpha(disp: Displacement, u01: number, v01: number): number {
+  if (!disp.alphas) return 0;
+  const n = dispSide(disp.power);
+  const u = Math.max(0, Math.min(1, u01)) * (n - 1);
+  const v = Math.max(0, Math.min(1, v01)) * (n - 1);
+  const c0 = Math.min(n - 2, Math.floor(u));
+  const r0 = Math.min(n - 2, Math.floor(v));
+  const fu = u - c0;
+  const fv = v - r0;
+  const a00 = disp.alphas[r0 * n + c0] ?? 0;
+  const a10 = disp.alphas[r0 * n + c0 + 1] ?? 0;
+  const a01 = disp.alphas[(r0 + 1) * n + c0] ?? 0;
+  const a11 = disp.alphas[(r0 + 1) * n + c0 + 1] ?? 0;
+  return (1 - fv) * ((1 - fu) * a00 + fu * a10) + fv * ((1 - fu) * a01 + fu * a11);
+}

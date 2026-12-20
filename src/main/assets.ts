@@ -1,9 +1,10 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { kvChildren, kvGet, parseKv, parseVmt } from '../shared/kv';
-import type { AssetIndex, AssetRec, AssetSource, ModelBounds } from '../shared/assettypes';
+import type { AssetIndex, AssetRec, AssetSource, ModelBounds, ModelMeshData } from '../shared/assettypes';
+import { parseSourceModel } from '../shared/mdl';
 import { decodeVtf, Thumb } from '../shared/vtf';
-export type { AssetIndex, AssetRec, AssetSource, ModelBounds };
+export type { AssetIndex, AssetRec, AssetSource, ModelBounds, ModelMeshData };
 import { VpkArchive } from './vpk';
 
 export interface FsLike {
@@ -95,7 +96,7 @@ interface FileRef {
   loose?: string;
 }
 
-const WANT = /^(materials\/.+\.(vmt|vtf)|models\/.+\.mdl|sound\/.+\.(wav|mp3|ogg))$/;
+const WANT = /^(materials\/.+\.(vmt|vtf)|models\/.+\.(mdl|vvd|dx90\.vtx)|sound\/.+\.(wav|mp3|ogg))$/;
 const MAX_FILES = 400_000;
 
 export class AssetStore {
@@ -104,6 +105,7 @@ export class AssetStore {
   private vpks: (VpkArchive | null)[] = [];
   private thumbs = new Map<string, Thumb | null>();
   private bounds = new Map<string, ModelBounds | null>();
+  private meshes = new Map<string, ModelMeshData | null>();
 
   /** Scans loose folders and opens every VPK of the game. */
   build(gameDir: string, engineRoots: string[], fsx: FsLike = realFs): AssetIndex {
@@ -111,6 +113,7 @@ export class AssetStore {
     this.vpks = [];
     this.thumbs.clear();
     this.bounds.clear();
+    this.meshes.clear();
     let text: string | null = null;
     try {
       text = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
@@ -199,12 +202,13 @@ export class AssetStore {
   }
 
   /** Preview image for a material (path as in the VMF, without materials/ and .vmt). */
-  thumb(matPath: string): Thumb | null {
-    const key = norm(matPath).toLowerCase();
+  thumb(matPath: string, maxDim = 128): Thumb | null {
+    const dim = Math.max(64, Math.min(512, Math.round(maxDim)));
+    const key = `${norm(matPath).toLowerCase()}::${dim}`;
     if (this.thumbs.has(key)) return this.thumbs.get(key)!;
     let result: Thumb | null = null;
     try {
-      let rel = `materials/${key}.vmt`;
+      let rel = `materials/${norm(matPath).toLowerCase()}.vmt`;
       let base: string | undefined;
       for (let depth = 0; depth < 4 && !base; depth++) {
         const vmt = this.readFile(rel, 256 * 1024);
@@ -217,7 +221,7 @@ export class AssetStore {
       }
       if (base) {
         const vtf = this.readFile(`materials/${norm(base).toLowerCase().replace(/\.vtf$/, '')}.vtf`);
-        if (vtf) result = decodeVtf(new Uint8Array(vtf.buffer, vtf.byteOffset, vtf.byteLength), 128);
+        if (vtf) result = decodeVtf(new Uint8Array(vtf.buffer, vtf.byteOffset, vtf.byteLength), dim);
       }
     } catch {
       result = null;
@@ -225,6 +229,20 @@ export class AssetStore {
     if (this.thumbs.size > 800) this.thumbs.delete(this.thumbs.keys().next().value as string);
     this.thumbs.set(key, result);
     return result;
+  }
+
+  /** Loads all 6 faces of a Source skybox (supports standard & HDR skybox names). */
+  skybox(skyname: string): Record<'ft' | 'bk' | 'up' | 'dn' | 'rt' | 'lf', Thumb> | null {
+    const sky = norm(skyname).replace(/[^\w-]/g, '').toLowerCase();
+    if (!sky) return null;
+    const faces = ['ft', 'bk', 'up', 'dn', 'rt', 'lf'] as const;
+    const out = {} as Record<(typeof faces)[number], Thumb>;
+    for (const f of faces) {
+      const th = this.thumb(`skybox/${sky}${f}`, 512) ?? this.thumb(`skybox/${sky}hdr${f}`, 512);
+      if (!th) return null;
+      out[f] = th;
+    }
+    return out;
   }
 
   /** Axis-aligned hull of a model (Source units), from the .mdl header. */
@@ -241,6 +259,31 @@ export class AssetStore {
       if (res.min.some((v) => !Number.isFinite(v)) || res.max.some((v) => !Number.isFinite(v))) res = null;
     }
     this.bounds.set(key, res);
+    return res;
+  }
+
+  /** Parses full LOD0 triangle geometry (.mdl + .vvd + .dx90.vtx) for 3D preview & F6 playtest. */
+  modelMesh(mdl: string): ModelMeshData | null {
+    const key = norm(mdl).toLowerCase();
+    if (this.meshes.has(key)) return this.meshes.get(key)!;
+    let res: ModelMeshData | null = null;
+    try {
+      const stem = key.replace(/\.mdl$/, '');
+      const mdlBuf = this.readFile(`${stem}.mdl`, 8 * 1024 * 1024);
+      const vvdBuf = this.readFile(`${stem}.vvd`, 16 * 1024 * 1024);
+      const vtxBuf = this.readFile(`${stem}.dx90.vtx`, 16 * 1024 * 1024);
+      if (mdlBuf && vvdBuf && vtxBuf) {
+        res = parseSourceModel(
+          new Uint8Array(mdlBuf.buffer, mdlBuf.byteOffset, mdlBuf.byteLength),
+          new Uint8Array(vvdBuf.buffer, vvdBuf.byteOffset, vvdBuf.byteLength),
+          new Uint8Array(vtxBuf.buffer, vtxBuf.byteOffset, vtxBuf.byteLength)
+        );
+      }
+    } catch {
+      res = null;
+    }
+    if (this.meshes.size > 160) this.meshes.delete(this.meshes.keys().next().value as string);
+    this.meshes.set(key, res);
     return res;
   }
 

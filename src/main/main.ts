@@ -462,7 +462,7 @@ let lastWorkshopDir = '';
 
 function collectModFilesForBspzip(
   gameDir: string,
-  refs: { materials: string[]; models: string[]; sounds: string[] }
+  refs: { materials: string[]; models: string[]; sounds: string[]; skyname?: string }
 ): [string, string][] {
   const found = new Map<string, string>();
   const tryAdd = (relRaw: string): boolean => {
@@ -503,6 +503,24 @@ function collectModFilesForBspzip(
   for (const snd of refs.sounds) {
     const rel = `sound/${snd.replace(/\\/g, '/').replace(/^sound\//i, '').toLowerCase()}`;
     tryAdd(rel);
+  }
+  if (refs.skyname) {
+    const sky = refs.skyname.replace(/[^\w-]/g, '').toLowerCase();
+    for (const face of ['up', 'dn', 'lf', 'rt', 'ft', 'bk']) {
+      visitVmt(`skybox/${sky}${face}`);
+      visitVmt(`skybox/${sky}hdr${face}`);
+    }
+  }
+  tryAdd('detail.vbsp');
+  try {
+    const scDir = join(gameDir, 'scripts');
+    if (existsSync(scDir)) {
+      for (const f of readdirSync(scDir)) {
+        if (/^soundscapes_.*\.txt$/i.test(f)) tryAdd(`scripts/${f}`);
+      }
+    }
+  } catch {
+    /* ignore */
   }
   return [...found.entries()];
 }
@@ -1049,6 +1067,53 @@ function launchGame(s: CompilerSettings, name: string | null, log: (t: string) =
   return true;
 }
 
+function buildCubemaps(mapName: string, log: (t: string) => void): boolean {
+  const s = loadSettings();
+  if (!s.gameExe || !existsSync(s.gameExe) || !s.gameDir) {
+    log('Configure Game dir & Game exe in Paths first.\n');
+    return false;
+  }
+  const slug = mapSlug(mapName);
+  if (!existsSync(join(s.gameDir, 'maps', `${slug}.bsp`))) {
+    log(`Compiled BSP not found: maps/${slug}.bsp. Run F5 compile first.\n`);
+    return false;
+  }
+  repairModIfNeeded(s.gameDir, log);
+  let exeDir = dirname(s.gameExe);
+  let engineRoot = exeDir;
+  if (basename(exeDir).toLowerCase() === 'win64' && basename(dirname(exeDir)).toLowerCase() === 'bin') {
+    engineRoot = dirname(dirname(exeDir));
+  }
+  let appId: number | null = null;
+  try {
+    appId = parseSteamAppId(readFileSync(join(s.gameDir, 'gameinfo.txt'), 'utf8'));
+  } catch {
+    /* ignore */
+  }
+  const extraPaths = [
+    join(engineRoot, 'bin', 'x64'),
+    join(engineRoot, 'bin', 'win64'),
+    join(engineRoot, 'bin'),
+    join(s.gameDir, 'bin', 'x64'),
+    join(s.gameDir, 'bin'),
+    s.binDir
+  ].filter(Boolean);
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: [...extraPaths, process.env.PATH ?? ''].join(delimiter),
+    ...(appId ? { SteamAppId: String(appId), SteamGameId: String(appId) } : {})
+  };
+  const args = [
+    '-steam', '-game', s.gameDir, '-novid', '-windowed', '-noborder',
+    '+sv_cheats', '1', '+mat_specular', '0', '+map', slug, '+buildcubemaps', '+wait', '60', '+quit'
+  ];
+  const g = spawn(s.gameExe, args, { cwd: engineRoot, env, detached: true, stdio: 'ignore' });
+  g.on('error', (err) => log(`Cubemap build failed: ${err.message}\n`));
+  g.unref();
+  log(`[cubemaps] Launched game to bake cubemaps into maps/${slug}.bsp (auto-quits when done).\n`);
+  return true;
+}
+
 async function compile(req: CompileRequest, log: (t: string) => void): Promise<CompileResult> {
   const fail: CompileResult = { ok: false, leak: null };
   const s = loadSettings();
@@ -1260,8 +1325,10 @@ function registerIpc(): void {
     const roots = [...new Set(detectSteam().map((g) => dirname(g.gameDir)))];
     return assetStore.build(s.gameDir, roots);
   });
-  ipcMain.handle('assets:thumb', (_e, p: string) => assetStore.thumb(String(p)));
+  ipcMain.handle('assets:thumb', (_e, p: string, maxDim?: number) => assetStore.thumb(String(p), maxDim));
+  ipcMain.handle('assets:skybox', (_e, skyname: string) => assetStore.skybox(String(skyname)));
   ipcMain.handle('assets:model', (_e, p: string) => assetStore.modelBounds(String(p)));
+  ipcMain.handle('assets:model-mesh', (_e, p: string) => assetStore.modelMesh(String(p)));
   ipcMain.handle('assets:sound', (_e, p: string) => {
     const b = assetStore.sound(String(p));
     return b ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null;
@@ -1367,6 +1434,11 @@ function registerIpc(): void {
     cancelled = true;
     current?.kill();
   });
+  ipcMain.handle('compile:cubemaps', (e, mapName: string) =>
+    buildCubemaps(String(mapName), (t) => {
+      if (!e.sender.isDestroyed()) e.sender.send('compile-log', t);
+    })
+  );
 
   ipcMain.handle('autosave:write', (_e, content: string) => writeFile(autosavePath(), content, 'utf8'));
   ipcMain.handle('autosave:read', async () => {

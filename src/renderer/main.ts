@@ -1,5 +1,6 @@
 import * as Y from 'yjs';
 import { checkScene, ConnectionRow, formatConnections, Issue, parseConnections } from '../shared/check';
+import { parseCompileLog } from '../shared/compilelog';
 import { registerFgdEntities } from '../shared/fgdParser';
 import { DispPreset } from '../shared/geometry';
 import { getLang, setLang, tr } from '../shared/i18n';
@@ -64,8 +65,13 @@ const playtest = new PlaytestSession({
   hudBanner: $('pt-banner'),
   fadeEl: $('pt-fade'),
   dmgEl: $('pt-dmg'),
-  exitBtn: $('pt-exit')
+  exitBtn: $('pt-exit'),
+  launchRealBtn: $('pt-real-hl2')
 });
+playtest.onLaunchReal = () => {
+  playtest.stop();
+  actions.compile();
+};
 let assetsIndexPromise: Promise<unknown> | null = null;
 function ensureAssetsIndex(): Promise<unknown> {
   if (!api?.assetsIndex) return Promise.resolve(null);
@@ -84,14 +90,26 @@ function resetAssetsIndex(): Promise<unknown> {
 function makePlaytestAssets(): PlaytestAssets | undefined {
   if (!api) return undefined;
   return {
-    loadThumb: async (mat) => {
+    loadThumb: async (mat, maxDim) => {
       await ensureAssetsIndex();
-      return api.assetThumb(mat);
+      return api.assetThumb(mat, maxDim ?? 256);
     },
+    loadSkybox: api.assetSkybox
+      ? async (sky) => {
+          await ensureAssetsIndex();
+          return api.assetSkybox!(sky);
+        }
+      : undefined,
     loadModelBounds: async (mdl) => {
       await ensureAssetsIndex();
       return api.assetModelBounds(mdl);
     },
+    loadModelMesh: api.assetModelMesh
+      ? async (mdl) => {
+          await ensureAssetsIndex();
+          return api.assetModelMesh!(mdl);
+        }
+      : undefined,
     loadSound: async (snd) => {
       await ensureAssetsIndex();
       return api.assetSound(snd);
@@ -102,6 +120,11 @@ vp.textureLoader = async (mat) => {
   if (!api?.assetThumb) return null;
   await ensureAssetsIndex();
   return api.assetThumb(mat);
+};
+vp.modelMeshLoader = async (mdl) => {
+  if (!api?.assetModelMesh) return null;
+  await ensureAssetsIndex();
+  return api.assetModelMesh(mdl);
 };
 
 playtest.onChangeLevel = async (nextMap) => {
@@ -551,11 +574,41 @@ vp.onDocChange = () => {
 
 // ---------- compile ----------
 
+let compileLogBuf = '';
+let lastConflictKey = '';
+function renderCompileSummary(raw: string): void {
+  const sum = parseCompileLog(raw);
+  const parts: string[] = [];
+  if (sum.vbspSec !== undefined) parts.push(`vbsp ${sum.vbspSec.toFixed(1)}s`);
+  if (sum.vvisSec !== undefined) parts.push(`vvis ${sum.vvisSec.toFixed(1)}s`);
+  if (sum.vradSec !== undefined) parts.push(`vrad ${sum.vradSec.toFixed(1)}s`);
+  if (sum.numPortals !== undefined) parts.push(`portals=${sum.numPortals}`);
+  if (sum.brushes) parts.push(`brushes=${sum.brushes}`);
+  if (sum.displacements !== undefined) parts.push(`disp=${sum.displacements}`);
+  if (!parts.length && !sum.issues.length) return;
+  const box = $('log');
+  const head = h('div', 'step', `\n=== Summary: ${parts.join(' | ') || 'done'} (${sum.issues.length} note(s)) ===\n`);
+  box.appendChild(head);
+  for (const it of sum.issues.slice(0, 16)) {
+    const row = h('div', it.level === 'error' ? 'err' : it.level === 'warn' ? 'warn' : '');
+    row.textContent = `  [${it.level}] ${it.text}${it.pos ? '  [jump]' : ''}`;
+    if (it.pos) {
+      row.style.cursor = 'pointer';
+      row.style.textDecoration = 'underline';
+      const target = fromSource(it.pos);
+      row.addEventListener('click', () => vp.focusPoint(target, 256));
+    }
+    box.appendChild(row);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
 async function compile(runOnly = false): Promise<void> {
   if (!api) return uiAlert('Compiling is available in the desktop build.');
   if (compiling) return;
   if (!(await ensureGame(() => void compile(runOnly)))) return;
   compiling = true;
+  compileLogBuf = '';
   const btn = $<HTMLButtonElement>('btn-compile');
   const cancelBtn = $<HTMLButtonElement>('btn-cancel-compile');
   btn.disabled = true;
@@ -585,6 +638,7 @@ async function compile(runOnly = false): Promise<void> {
       vp.setLeak(res.leak.map(fromSource));
       chat('vbsp', 'Leak detected — red pointfile drawn in viewport.', '#e05a5a');
     }
+    if (!runOnly) renderCompileSummary(compileLogBuf);
   } finally {
     compiling = false;
     btn.disabled = false;
@@ -652,6 +706,28 @@ const actions: Record<string, () => void> = {
   realtex: () => {
     vp.setUseRealTextures(!vp.useRealTextures);
     if (vp.useRealTextures) void ensureAssetsIndex();
+  },
+  lit: () => vp.setLitPreview(!vp.litPreview),
+  skybox3d: () => {
+    const n = vp.add3DSkybox();
+    log(`[skybox] Created 3D Skybox shell + sky_camera (${n} objects).\n`);
+    showConsole();
+    refresh(true);
+  },
+  hintskip: () => {
+    vp.addHintSkipCut();
+    log('[optimize] Inserted TOOLSHINT/TOOLSSKIP portal cut brush.\n');
+    showConsole();
+    refresh(true);
+  },
+  sculptblend: () => {
+    vp.setSculptMode(vp.sculptMode === 'blend' ? 'height' : 'blend');
+    if (vp.tool !== 'sculpt') vp.setTool('sculpt');
+  },
+  cubemaps: () => {
+    if (!api?.buildCubemaps) return;
+    showConsole();
+    void api.buildCubemaps(mapName());
   },
   autonodraw: () => {
     const n = vp.autoNodraw();
@@ -883,7 +959,12 @@ $('preset').addEventListener('change', async () => {
 
 $('cons-toggle').addEventListener('click', () => $('console').classList.toggle('collapsed'));
 $('cons-clear').addEventListener('click', () => ($('log').textContent = ''));
-if (api) api.onLog(log);
+if (api) {
+  api.onLog((t) => {
+    if (compiling) compileLogBuf = (compileLogBuf + t).slice(-250000);
+    log(t);
+  });
+}
 
 document.querySelectorAll<HTMLElement>('.modal').forEach((m) => {
   m.addEventListener('mousedown', (e) => {
@@ -923,6 +1004,7 @@ window.addEventListener('keydown', (e) => {
     void exportFile();
   } else if (e.code === 'F5') {
     e.preventDefault();
+    if (playtest.active) playtest.stop();
     void compile(false);
   } else if (e.code === 'F7') {
     e.preventDefault();
@@ -962,6 +1044,11 @@ function buildPaletteCommands(): PaletteCmd[] {
     { title: ru ? 'Скульптинг рельефа (Displacement G)' : 'Terrain Displacement Sculpt (G)', cat: 'Tool', run: () => vp.setTool('sculpt') },
     { title: ru ? 'Редактор вершин (Vertex Edit Shift+V)' : 'Vertex Edit Tool (Shift+V)', cat: 'Tool', run: () => vp.setTool('vertex') },
     { title: ru ? 'Реальные VTF-текстуры (вкл/выкл)' : 'Toggle Real VTF Textures', cat: 'View', run: actions.realtex },
+    { title: ru ? 'Превью света 3D (Lit / Fullbright)' : 'Toggle 3D Lit Preview', cat: 'View', run: actions.lit },
+    { title: ru ? 'Покраска слоя земли (Disp Alpha Blend)' : 'Terrain Blend Alpha Paint Mode', cat: 'Tool', run: actions.sculptblend },
+    { title: ru ? 'Создать 3D Skybox (sky_camera 1/16)' : 'Add 3D Skybox Shell (sky_camera)', cat: 'Build', run: actions.skybox3d },
+    { title: ru ? 'Вставить Hint/Skip срез видимости' : 'Insert Hint/Skip Visibility Cut', cat: 'Optimize', run: actions.hintskip },
+    { title: ru ? 'Собрать кубмапы (buildcubemaps)' : 'Bake Cubemaps (buildcubemaps)', cat: 'Build', run: actions.cubemaps },
     { title: ru ? 'Авто-Nodraw скрытых граней' : 'Auto-Nodraw Occluded Faces', cat: 'Optimize', run: actions.autonodraw },
     { title: ru ? 'Авто-сетка info_node (навигация NPC)' : 'Auto-Generate info_node Grid', cat: 'AI / Nav', run: actions.autonav },
     { title: ru ? 'Скриншот превью Workshop (512×512 PNG)' : 'Capture Workshop Preview (512x512 PNG)', cat: 'Project', run: () => void $('st-capture-preview').click() },
@@ -1494,6 +1581,12 @@ $('st-capture-preview').addEventListener('click', async () => {
   }
 });
 
+$('st-cubemaps').addEventListener('click', () => {
+  if (!api?.buildCubemaps) return;
+  showConsole();
+  void api.buildCubemaps(mapName());
+});
+
 $('st-check-links').addEventListener('click', async () => {
   if (!api?.checkChangelevels) return;
   const list = await api.checkChangelevels();
@@ -1637,9 +1730,23 @@ collab.onStatus = (s) => {
   refresh();
 };
 collab.onChat = (from, text) => chat(from, text);
+collab.onPresence = (kind, peer) => {
+  chat('*', kind === 'join' ? `${peer.name} joined` : `${peer.name} left`, peer.color);
+};
 collab.onPeers = (p) => {
   vp.setPeers(p);
   renderPeers();
+  const mine = vp.selectedId;
+  if (mine) {
+    const clash = p.find((peer) => peer.sel === mine);
+    if (clash) {
+      const ck = `${clash.id}:${mine}`;
+      if (lastConflictKey !== ck) {
+        lastConflictKey = ck;
+        chat('*', `${clash.name} is also editing ${mine}`, clash.color);
+      }
+    } else lastConflictKey = '';
+  }
 };
 collab.onPing = (p) => {
   vp.ping(p.pos, p.color);
@@ -2208,7 +2315,11 @@ function renderMapPanel(box: HTMLElement): void {
   nodrawBtn.addEventListener('click', actions.autonodraw);
   const navBtn = h('button', '', tr('in.autonav'));
   navBtn.addEventListener('click', actions.autonav);
-  wrap.append(checkBtn, skyBtn, repBtn, fgdBtn, nodrawBtn, navBtn);
+  const sky3Btn = h('button', '', tr('in.skybox3d'));
+  sky3Btn.addEventListener('click', actions.skybox3d);
+  const hintBtn = h('button', '', tr('in.hintskip'));
+  hintBtn.addEventListener('click', actions.hintskip);
+  wrap.append(checkBtn, skyBtn, repBtn, fgdBtn, nodrawBtn, navBtn, sky3Btn, hintBtn);
   box.appendChild(wrap);
 
   box.appendChild(h('div', 'sub', tr('in.cordon')));
@@ -2743,6 +2854,7 @@ function sync(): void {
   on('scale', vp.tool === 'select' && vp.mode === 'scale');
   on('wire', vp.wire);
   on('realtex', vp.useRealTextures);
+  on('lit', vp.litPreview);
   on('links', vp.showLinks);
   on('player', vp.showPlayer);
   on('roofs', vp.hideRoofs);

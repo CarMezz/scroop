@@ -40,6 +40,7 @@ export class Collab {
   onChat: (from: string, text: string) => void = () => {};
   onPeers: (p: Peer[]) => void = () => {};
   onPing: (p: PingWire) => void = () => {};
+  onPresence: (kind: 'join' | 'leave', peer: Peer) => void = () => {};
   /**
    * Called right before the initial host snapshot is applied when joining or reconnecting.
    * Must return a brand-new `Y.Doc` wired to the viewport (never `.clear()` an existing synced doc!).
@@ -220,7 +221,8 @@ export class Collab {
       } else if (kind === 1) {
         const w = JSON.parse(dec.decode(payload)) as Wire;
         if (typeof w.id !== 'string' || w.id === this.id || !validV3(w.pos)) return;
-        this.peers.set(w.id, {
+        const isNew = !this.peers.has(w.id);
+        const peerObj: Peer = {
           id: w.id,
           name: String(w.name).slice(0, 16),
           color: safeColor(w.color),
@@ -229,7 +231,9 @@ export class Collab {
           pitch: Number(w.pitch) || 0,
           sel: typeof w.sel === 'string' ? w.sel : null,
           seen: Date.now()
-        });
+        };
+        this.peers.set(w.id, peerObj);
+        if (isNew) this.onPresence('join', peerObj);
         this.onPeers([...this.peers.values()]);
       } else if (kind === 2) {
         const c = JSON.parse(dec.decode(payload)) as { name: string; text: string };
@@ -256,6 +260,7 @@ export class Collab {
     for (const [id, p] of this.peers)
       if (now - p.seen > 5000) {
         this.peers.delete(id);
+        this.onPresence('leave', p);
         pruned = true;
       }
     if (pruned) this.onPeers([...this.peers.values()]);

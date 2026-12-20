@@ -1,5 +1,5 @@
 import { newell, solidFor } from './geometry';
-import { toRange } from './ops';
+import { boundsOf, fromRange, hollowParts, toRange } from './ops';
 import {
   Brush,
   defOf,
@@ -218,8 +218,8 @@ export function generateInfoNodes(scene: SceneData, spacing = 256): Entity[] {
   return made;
 }
 
-/** Collects all unique material, model, and sound paths referenced by a scene (for bspzip packing). */
-export function collectSceneAssetRefs(scene: SceneData): { materials: string[]; models: string[]; sounds: string[] } {
+/** Collects all unique material, model, sound, decal/overlay, and skybox paths referenced by a scene (for bspzip packing). */
+export function collectSceneAssetRefs(scene: SceneData): { materials: string[]; models: string[]; sounds: string[]; skyname?: string } {
   const materials = new Set<string>();
   const models = new Set<string>();
   const sounds = new Set<string>();
@@ -238,7 +238,83 @@ export function collectSceneAssetRefs(scene: SceneData): { materials: string[]; 
     if (e.classname === 'ambient_generic') {
       const snd = e.props.message?.trim();
       if (snd && /\.(wav|mp3|ogg)$/i.test(snd)) sounds.add(snd.replace(/\\/g, '/').replace(/^sound\//i, '').toLowerCase());
+    } else if (e.classname === 'infodecal') {
+      addMat(e.props.texture);
+    } else if (e.classname === 'info_overlay') {
+      addMat(e.props.material);
     }
   }
-  return { materials: [...materials], models: [...models], sounds: [...sounds] };
+  const skyname = scene.meta?.skyname?.trim().toLowerCase();
+  return { materials: [...materials], models: [...models], sounds: [...sounds], ...(skyname ? { skyname } : {}) };
+}
+
+/**
+ * Generates a sealed miniature 3D Skybox shell (1/16th scale) well away from the main map
+ * with a `sky_camera` right at its center, plus distant terrain rings.
+ */
+export function build3DSkyboxShell(scene: SceneData, scale = 16): { brushes: Brush[]; entities: Entity[] } {
+  const bb = boundsOf(scene.brushes);
+  const cx = bb ? Math.round((bb.hi[0] + 2048) / 64) * 64 : 2048;
+  const cz = bb ? Math.round((bb.lo[2] + bb.hi[2]) / 128) * 64 : 0;
+  const cy = 0;
+  const shellSize: V3 = [1024, 512, 1024];
+  const shellParts = hollowParts([cx, cy + 128, cz], shellSize, 16, 'closed') ?? [];
+  const uid = (p: string, i: number): string => `${p}${Date.now().toString(36)}${i.toString(36)}`;
+  const brushes: Brush[] = shellParts.map((p, i) => ({
+    id: uid('sky', i),
+    pos: p.pos,
+    size: p.size,
+    material: i === 0 ? 'NATURE/GRASSFLOOR002A' : SKY_MAT,
+    shape: 'box'
+  }));
+  // Subtle distant ridge ring so the horizon has silhouette depth
+  const ring = fromRange([cx - 496, cy - 112, cz - 496], [cx + 496, cy - 64, cz - 320]);
+  brushes.push({ id: uid('skyh', 1), pos: ring.pos, size: ring.size, material: 'NATURE/DIRTFLOOR001A', shape: 'wedge3' });
+  const entities: Entity[] = [
+    {
+      id: uid('skycam', 0),
+      classname: 'sky_camera',
+      pos: [cx, cy, cz],
+      size: [16, 16, 16],
+      props: { ...defOf('sky_camera').props, scale: String(Math.max(1, Math.round(scale))) },
+      outputs: ''
+    }
+  ];
+  return { brushes, entities };
+}
+
+/** Computes pairwise links between neighboring `info_node` entities (matching HL2's ~512u hull link distance). */
+export function computeInfoNodeLinks(scene: SceneData, maxDist = 512, maxDeltaY = 96): [V3, V3][] {
+  const nodes = scene.entities.filter((e) => e.classname === 'info_node');
+  const maxSq = maxDist * maxDist;
+  const links: [V3, V3][] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i].pos;
+      const b = nodes[j].pos;
+      if (Math.abs(a[1] - b[1]) > maxDeltaY) continue;
+      const d2 = (a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2;
+      if (d2 > 1 && d2 <= maxSq) links.push([a, b]);
+    }
+  }
+  return links;
+}
+
+/**
+ * Creates a clean Hint/Skip visibility optimization brush (1 face TOOLSHINT, 5 faces TOOLSSKIP),
+ * aligned along the specified axis plane at `pos`.
+ */
+export function makeHintSkipBrush(pos: V3, size: V3, hintFaceIdx = 0): Brush {
+  const faceMats: Record<number, string> = {};
+  for (let i = 0; i < 6; i++) {
+    faceMats[i] = i === hintFaceIdx ? 'TOOLS/TOOLSHINT' : 'TOOLS/TOOLSSKIP';
+  }
+  return {
+    id: `hnt${Date.now().toString(36)}`,
+    pos,
+    size,
+    material: 'TOOLS/TOOLSSKIP',
+    shape: 'box',
+    faceMats
+  };
 }

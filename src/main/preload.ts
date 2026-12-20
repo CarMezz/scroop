@@ -25,6 +25,7 @@ const api: ElectronApi = {
   createCustomMaterial: (req) => ipcRenderer.invoke('project:create-mat', req),
   launchModMenu: () => ipcRenderer.invoke('project:launch-menu'),
   compile: (req) => ipcRenderer.invoke('compile', req),
+  buildCubemaps: (mapName) => ipcRenderer.invoke('compile:cubemaps', mapName),
   cancelCompile: () => ipcRenderer.invoke('compile:cancel'),
   onLog: (cb) => {
     ipcRenderer.on('compile-log', (_e, text: string) => cb(text));
@@ -37,8 +38,10 @@ const api: ElectronApi = {
   focusWindow: () => ipcRenderer.invoke('win:focus'),
   loadGameFgds: () => ipcRenderer.invoke('fgd:load'),
   assetsIndex: () => ipcRenderer.invoke('assets:index'),
-  assetThumb: (p) => ipcRenderer.invoke('assets:thumb', p),
+  assetThumb: (p, maxDim) => ipcRenderer.invoke('assets:thumb', p, maxDim),
+  assetSkybox: (skyname) => ipcRenderer.invoke('assets:skybox', skyname),
   assetModelBounds: (p) => ipcRenderer.invoke('assets:model', p),
+  assetModelMesh: (p) => ipcRenderer.invoke('assets:model-mesh', p),
   assetSound: (p) => ipcRenderer.invoke('assets:sound', p)
 };
 

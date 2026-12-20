@@ -538,12 +538,25 @@ code { background: #1b1b1b; padding: 0 4px; font: 11px Consolas, monospace; colo
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 6px;
-  height: 6px;
-  margin: -3px 0 0 -3px;
-  border: 1px solid rgba(255, 220, 120, 0.9);
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
   pointer-events: none;
+  background:
+    radial-gradient(circle, rgba(255, 224, 102, 0.95) 0 1.4px, transparent 1.6px) center / 100% 100% no-repeat;
 }
+#pt-cross::before,
+#pt-cross::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 4px;
+  border-top: 2px solid rgba(255, 200, 60, 0.72);
+  border-bottom: 2px solid rgba(255, 200, 60, 0.72);
+}
+#pt-cross::before { left: 0; border-left: 2px solid rgba(255, 200, 60, 0.72); border-radius: 3px 0 0 3px; }
+#pt-cross::after { right: 0; border-right: 2px solid rgba(255, 200, 60, 0.72); border-radius: 0 3px 3px 0; }
 #pt-banner {
   position: absolute;
   left: 50%;
@@ -580,15 +593,24 @@ code { background: #1b1b1b; padding: 0 4px; font: 11px Consolas, monospace; colo
   font: 11px Consolas, monospace;
   color: #b5b5b5;
 }
+#pt-bar .pt-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 #pt-stats {
   position: absolute;
-  left: 14px;
-  bottom: 14px;
-  padding: 5px 10px;
-  background: rgba(16, 16, 16, 0.72);
-  border: 1px solid rgba(220, 150, 45, 0.4);
-  color: #f0b846;
-  font: 600 13px Consolas, monospace;
+  left: 18px;
+  bottom: 18px;
+  padding: 7px 14px;
+  background: rgba(12, 12, 10, 0.56);
+  border: 1px solid rgba(255, 196, 48, 0.25);
+  border-radius: 6px;
+  color: #ffcc33;
+  font: 700 14px/1.2 "Bahnschrift", "DIN Alternate", "Segoe UI", sans-serif;
+  letter-spacing: 0.06em;
+  text-shadow: 0 0 8px rgba(255, 180, 20, 0.35);
+  backdrop-filter: blur(2px);
   pointer-events: none;
 }
 

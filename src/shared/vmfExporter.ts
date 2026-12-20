@@ -105,7 +105,14 @@ function writeDispInfo(w: Writer, disp: Displacement, startPos: P): void {
   w.close();
 
   w.open('alphas');
-  for (let r = 0; r < n; r++) w.kv(`row${r}`, Array(n).fill('0').join(' '));
+  for (let r = 0; r < n; r++) {
+    const row: string[] = [];
+    for (let c = 0; c < n; c++) {
+      const a = disp.alphas ? Math.max(0, Math.min(255, Math.round(disp.alphas[r * n + c] ?? 0))) : 0;
+      row.push(String(a));
+    }
+    w.kv(`row${r}`, row.join(' '));
+  }
   w.close();
 
   const quads = n - 1;

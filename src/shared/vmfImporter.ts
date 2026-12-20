@@ -173,17 +173,24 @@ function parseDispInfo(solid: Node): Displacement | undefined {
     const n = dispSide(power);
     const distNode = di.kids.find((k) => k.name === 'distances');
     const normNode = di.kids.find((k) => k.name === 'normals');
+    const alphaNode = di.kids.find((k) => k.name === 'alphas');
     const heights: number[] = [];
+    const alphas: number[] = [];
+    let hasAlpha = false;
     for (let r = 0; r < n; r++) {
       const dVals = (distNode ? get(distNode, `row${r}`) ?? '' : '').trim().split(/\s+/).map(Number);
       const nVals = (normNode ? get(normNode, `row${r}`) ?? '' : '').trim().split(/\s+/).map(Number);
+      const aVals = (alphaNode ? get(alphaNode, `row${r}`) ?? '' : '').trim().split(/\s+/).map(Number);
       for (let c = 0; c < n; c++) {
         const dist = Number.isFinite(dVals[c]) ? dVals[c] : 0;
         const nz = Number.isFinite(nVals[c * 3 + 2]) ? nVals[c * 3 + 2] : 1;
         heights.push(Math.round(dist * (nz < 0 ? -1 : 1) * 100) / 100);
+        const a = Number.isFinite(aVals[c]) ? Math.max(0, Math.min(255, Math.round(aVals[c]))) : 0;
+        if (a > 0) hasAlpha = true;
+        alphas.push(a);
       }
     }
-    if (heights.length === n * n) return { power, heights };
+    if (heights.length === n * n) return hasAlpha ? { power, heights, alphas } : { power, heights };
   }
   return undefined;
 }

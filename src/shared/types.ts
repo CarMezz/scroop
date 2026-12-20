@@ -1,4 +1,4 @@
-import type { AssetIndex, AssetThumb, ModelBounds } from './assettypes';
+import type { AssetIndex, AssetThumb, ModelBounds, ModelMeshData } from './assettypes';
 export type V3 = [number, number, number];
 
 export const GRID_SIZES = [1, 2, 4, 8, 16, 32, 64, 128, 256] as const;
@@ -521,6 +521,16 @@ export const ENTITY_DEFS: Record<string, EntityDef> = {
     inputs: ['StartSpark', 'StopSpark', 'ToggleSpark', 'SparkOnce'],
     flags: [[64, 'Start ON'], [128, 'Glow']]
   },
+  infodecal: {
+    brush: false, shape: 'box', color: 0xf28482,
+    props: { texture: 'decals/decalgraffiti001a', angles: '0 0 0' },
+    arrow: true, category: 'Audio & FX', desc: 'Projects a decal texture onto the nearest solid surface.'
+  },
+  info_overlay: {
+    brush: false, shape: 'box', color: 0xf6bd60,
+    props: { material: 'decals/decalgraffiti001a', angles: '0 0 0', StartU: '0', EndU: '1', StartV: '0', EndV: '1', BasisNormal: '0 0 1' },
+    arrow: true, category: 'Audio & FX', desc: 'Projected brush overlay (cracks, puddles, markings, signage).'
+  },
 
   // --- Brush: World & Detail ---
   func_detail: {
@@ -682,6 +692,8 @@ export interface Displacement {
   power: 2 | 3;
   /** Row-major height offsets ((2^power + 1)^2 values: 25 for power 2, 81 for power 3). */
   heights: number[];
+  /** Optional blend alpha values per vertex (0..255, same length as heights) for two-layer texture blending. */
+  alphas?: number[];
 }
 
 export interface CordonBox {
@@ -874,8 +886,8 @@ export interface CompileRequest {
   run: boolean;
   /** Skip compilation and only launch the game with the last built map. */
   runOnly?: boolean;
-  /** Referenced asset paths (materials/models/sounds) so bspzip can embed mod-local custom files. */
-  assetRefs?: { materials: string[]; models: string[]; sounds: string[] };
+  /** Referenced asset paths (materials/models/sounds/skyname) so bspzip can embed mod-local custom files. */
+  assetRefs?: { materials: string[]; models: string[]; sounds: string[]; skyname?: string };
   /** Embed custom loose mod files into the compiled .bsp using bspzip.exe when available. */
   packBsp?: boolean;
 }
@@ -927,6 +939,7 @@ export interface ElectronApi {
   createCustomMaterial(req: CustomMatRequest): Promise<CustomMatInfo>;
   launchModMenu(): Promise<boolean>;
   compile(req: CompileRequest): Promise<CompileResult>;
+  buildCubemaps?(mapName: string): Promise<boolean>;
   cancelCompile(): Promise<void>;
   onLog(cb: (text: string) => void): void;
   autosaveWrite(content: string): Promise<void>;
@@ -938,8 +951,10 @@ export interface ElectronApi {
   loadGameFgds?(): Promise<{ files: string[]; texts: string[] }>;
   /** Scans the active game/mod (loose folders and VPKs) for materials, models and sounds. */
   assetsIndex(): Promise<AssetIndex | null>;
-  assetThumb(materialPath: string): Promise<AssetThumb | null>;
+  assetThumb(materialPath: string, maxDim?: number): Promise<AssetThumb | null>;
+  assetSkybox?(skyname: string): Promise<Record<'ft' | 'bk' | 'up' | 'dn' | 'rt' | 'lf', AssetThumb> | null>;
   assetModelBounds(modelPath: string): Promise<ModelBounds | null>;
+  assetModelMesh?(modelPath: string): Promise<ModelMeshData | null>;
   assetSound(soundPath: string): Promise<Uint8Array | null>;
 }
 

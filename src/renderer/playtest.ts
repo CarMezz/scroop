@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import type { ModelMeshData } from '../shared/assettypes';
+import { buildThreeModelGroup, computeBrushFaceUv } from './viewport/textures';
 import { parseConnections } from '../shared/check';
 import { aabbIntersectsConvex, convexSurfaceY } from '../shared/collision';
 import { dispSide, sampleDisplacement, Solid, solidFor, solidForBrush, worldSolidForBrush } from '../shared/geometry';
@@ -6,6 +8,7 @@ import { parseSourceVec } from '../shared/ops';
 import {
   Brush,
   CLIP_MAT,
+  DEFAULT_SKY,
   effectiveMaterial,
   Entity,
   fromSource,
@@ -50,11 +53,16 @@ interface SimBrush {
   props: Record<string, string>;
   worldSolid?: Solid;
   solidDirty?: boolean;
+  inSkyScene?: boolean;
 }
 
+export type SkyboxFaces = Record<'ft' | 'bk' | 'up' | 'dn' | 'rt' | 'lf', { w: number; h: number; data: Uint8Array }>;
+
 export interface PlaytestAssets {
-  loadThumb?: (mat: string) => Promise<{ w: number; h: number; data: Uint8Array } | null>;
+  loadThumb?: (mat: string, maxDim?: number) => Promise<{ w: number; h: number; data: Uint8Array } | null>;
+  loadSkybox?: (skyname: string) => Promise<SkyboxFaces | null>;
   loadModelBounds?: (mdl: string) => Promise<{ min: V3; max: V3 } | null>;
+  loadModelMesh?: (mdl: string) => Promise<ModelMeshData | null>;
   loadSound?: (snd: string) => Promise<Uint8Array | null>;
 }
 
@@ -163,23 +171,70 @@ function sourceLightDir(angles: string | undefined, pitchProp: string | undefine
   return [Math.cos(p) * Math.cos(y), Math.sin(p), -Math.cos(p) * Math.sin(y)];
 }
 
-function buildSolidGeo(s: Solid): THREE.BufferGeometry {
+function buildSolidGeo(s: Solid, b?: Brush): THREE.BufferGeometry {
   const pos: number[] = [];
+  const uvs: number[] = [];
   const geo = new THREE.BufferGeometry();
   let cursor = 0;
   s.faces.forEach((f, fi) => {
+    if (f.length < 3) {
+      geo.addGroup(cursor, 0, fi);
+      return;
+    }
     const start = cursor;
+    const toWorld = (v: V3): V3 =>
+      b ? [b.pos[0] + v[0] * b.size[0], b.pos[1] + v[1] * b.size[1], b.pos[2] + v[2] * b.size[2]] : v;
+    const w0 = toWorld(s.verts[f[0]]);
+    const w1 = toWorld(s.verts[f[1]]);
+    const w2 = toWorld(s.verts[f[2]]);
+    const ex1 = w1[0] - w0[0], ey1 = w1[1] - w0[1], ez1 = w1[2] - w0[2];
+    const ex2 = w2[0] - w0[0], ey2 = w2[1] - w0[1], ez2 = w2[2] - w0[2];
+    const fn: V3 = [ey1 * ez2 - ez1 * ey2, ez1 * ex2 - ex1 * ez2, ex1 * ey2 - ey1 * ex2];
     for (let i = 1; i < f.length - 1; i++) {
       for (const k of [0, i, i + 1]) {
-        pos.push(...s.verts[f[k]]);
+        const v = s.verts[f[k]];
+        pos.push(...v);
+        if (b) {
+          const [uu, vv] = computeBrushFaceUv(toWorld(v), fn, b);
+          uvs.push(uu, vv);
+        } else {
+          uvs.push(0, 0);
+        }
         cursor++;
       }
     }
     geo.addGroup(start, cursor - start, fi);
   });
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.computeVertexNormals();
   return geo;
+}
+
+function matPbrProps(key: string): { roughness: number; metalness: number; envMapIntensity: number } {
+  if (/^METAL\//i.test(key) || /METAL|STEEL|IRON|PIPE|GRATE|BARREL|COMBINE/i.test(key)) {
+    return { roughness: 0.36, metalness: 0.78, envMapIntensity: 1.05 };
+  }
+  if (/^GLASS\//i.test(key)) {
+    return { roughness: 0.08, metalness: 0.1, envMapIntensity: 1.4 };
+  }
+  if (/^(TILE|CERAMIC|MARBLE|PLASTIC)\//i.test(key)) {
+    return { roughness: 0.38, metalness: 0.05, envMapIntensity: 0.85 };
+  }
+  if (/^(CONCRETE|STONE|BRICK|PLASTER|WALL)\//i.test(key)) {
+    return { roughness: 0.88, metalness: 0.0, envMapIntensity: 0.45 };
+  }
+  return { roughness: 0.82, metalness: 0.0, envMapIntensity: 0.4 };
+}
+
+function rgbaToCanvas(th: { w: number; h: number; data: Uint8Array }): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = th.w;
+  c.height = th.h;
+  const ctx = c.getContext('2d')!;
+  const img = new ImageData(new Uint8ClampedArray(th.data), th.w, th.h);
+  ctx.putImageData(img, 0, 0);
+  return c;
 }
 
 function buildDispPlayGeo(b: Brush): THREE.BufferGeometry {
@@ -188,11 +243,16 @@ function buildDispPlayGeo(b: Brush): THREE.BufferGeometry {
   const sy = Math.max(1, b.size[1]);
   const pos: number[] = [];
   const uvs: number[] = [];
+  const cols: number[] = [];
   const pt = (r: number, c: number): V3 => {
     const u = c / (n - 1);
     const v = r / (n - 1);
     const h = disp.heights[r * n + c] ?? 0;
     return [-0.5 + u, 0.5 + h / sy, 0.5 - v];
+  };
+  const alphaCol = (r: number, c: number): V3 => {
+    const a = disp.alphas ? Math.max(0, Math.min(255, disp.alphas[r * n + c] ?? 0)) / 255 : 0;
+    return [1 - 0.36 * a, 1 - 0.54 * a, 1 - 0.72 * a];
   };
   for (let r = 0; r < n - 1; r++) {
     for (let c = 0; c < n - 1; c++) {
@@ -200,7 +260,12 @@ function buildDispPlayGeo(b: Brush): THREE.BufferGeometry {
       const p10 = pt(r, c + 1);
       const p11 = pt(r + 1, c + 1);
       const p01 = pt(r + 1, c);
+      const c00 = alphaCol(r, c);
+      const c10 = alphaCol(r, c + 1);
+      const c11 = alphaCol(r + 1, c + 1);
+      const c01 = alphaCol(r + 1, c);
       pos.push(...p00, ...p10, ...p11, ...p00, ...p11, ...p01);
+      cols.push(...c00, ...c10, ...c11, ...c00, ...c11, ...c01);
       const u0 = (c / (n - 1)) * (b.size[0] / 128);
       const u1 = ((c + 1) / (n - 1)) * (b.size[0] / 128);
       const v0 = (r / (n - 1)) * (b.size[2] / 128);
@@ -211,6 +276,7 @@ function buildDispPlayGeo(b: Brush): THREE.BufferGeometry {
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cols, 3));
   geo.computeVertexNormals();
   return geo;
 }
@@ -257,18 +323,27 @@ export interface PlaytestDom {
   fadeEl: HTMLElement;
   dmgEl: HTMLElement;
   exitBtn: HTMLElement;
+  launchRealBtn?: HTMLElement;
 }
 
 export class PlaytestSession {
   onExit: () => void = () => {};
   onChangeLevel: (nextMap: string) => void = () => {};
+  onLaunchReal: () => void = () => {};
   active = false;
 
   private dom: PlaytestDom;
   private renderer: THREE.WebGLRenderer | null = null;
   private scene = new THREE.Scene();
+  private skyScene: THREE.Scene | null = null;
+  private skyCam: THREE.PerspectiveCamera | null = null;
+  private skyCamOrigin = new THREE.Vector3();
+  private skyScale = 16;
+  private skyCube: THREE.CubeTexture | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+  private hasSkyCube = false;
   private cam = new THREE.PerspectiveCamera(78, 1, 2, 16000);
-  private flashlight = new THREE.SpotLight(0xfff6e0, 2.5, 950, Math.PI / 5.5, 0.35, 1.2);
+  private flashlight = new THREE.SpotLight(0xfff6e0, 320, 1100, Math.PI / 5.5, 0.42, 1.1);
   private flashTarget = new THREE.Object3D();
   private tracers: { line: THREE.Line; born: number }[] = [];
   private sparks: { mesh: THREE.Points; vel: Float32Array; age: number; life: number }[] = [];
@@ -284,6 +359,7 @@ export class PlaytestSession {
   private geos: THREE.BufferGeometry[] = [];
   private mats: THREE.Material[] = [];
   private textures: THREE.Texture[] = [];
+  private mdlDisposers: (() => void)[] = [];
   private audioCtx: AudioContext | null = null;
   private runToken = 0;
 
@@ -316,6 +392,7 @@ export class PlaytestSession {
     this.dom = dom;
     this.cam.rotation.order = 'YXZ';
     this.dom.exitBtn.addEventListener('click', () => this.stop());
+    this.dom.launchRealBtn?.addEventListener('click', () => this.onLaunchReal());
   }
 
   start(data: SceneData, customMatColors?: Map<string, string>, assets?: PlaytestAssets): void {
@@ -335,12 +412,90 @@ export class PlaytestSession {
     this.dom.dmgEl.style.opacity = '0';
 
     this.scene = new THREE.Scene();
+    this.skyScene = null;
+    this.skyCam = null;
+    this.skyCube = null;
+    this.envRT = null;
+    this.hasSkyCube = false;
     const hasSky = data.brushes.some((b) => effectiveMaterial(b) === SKY_MAT);
     this.scene.background = new THREE.Color(hasSky ? 0x6c8ea8 : 0x16181c);
 
     this.renderer = new THREE.WebGLRenderer({ canvas: this.dom.canvas, antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.resize();
+    const maxAniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy() || 1);
+    const configureTex = (t: THREE.Texture, flipY: boolean, repeat = true): void => {
+      t.flipY = flipY;
+      t.wrapS = t.wrapT = repeat ? THREE.RepeatWrapping : THREE.ClampToEdgeWrapping;
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.generateMipmaps = true;
+      t.minFilter = THREE.LinearMipmapLinearFilter;
+      t.magFilter = THREE.LinearFilter;
+      t.anisotropy = maxAniso;
+      t.needsUpdate = true;
+    };
+
+    // Detect player spawn & optional 3D skybox camera before placing brushes into scene vs skyScene.
+    const spawnEnt = data.entities.find(
+      (e) => e.classname === 'info_player_start' || e.classname === 'info_player_coop' || e.classname === 'info_player_deathmatch'
+    );
+    const spawnApprox = new THREE.Vector3(...(spawnEnt?.pos ?? [0, 32, 0]));
+    const skyCamEnt = data.entities.find((e) => e.classname === 'sky_camera');
+    let hasSkyCam = false;
+    let skyFogEnable = true;
+    if (skyCamEnt) {
+      const origin = new THREE.Vector3(...skyCamEnt.pos);
+      if (origin.distanceTo(spawnApprox) > 1024) {
+        hasSkyCam = true;
+        this.skyScale = Math.max(1, Number(skyCamEnt.props.scale ?? '16') || 16);
+        this.skyCamOrigin.copy(origin);
+        skyFogEnable = skyCamEnt.props.fogenable !== '0';
+        this.skyScene = new THREE.Scene();
+        this.skyCam = new THREE.PerspectiveCamera(this.cam.fov, this.cam.aspect, 1, 16000);
+      }
+    }
+    const isInSky = (p: V3): boolean =>
+      hasSkyCam && Math.hypot(p[0] - this.skyCamOrigin.x, p[1] - this.skyCamOrigin.y, p[2] - this.skyCamOrigin.z) < 1024;
+
+    if ((hasSky || hasSkyCam) && assets?.loadSkybox) {
+      const skyName = (data.meta?.skyname || DEFAULT_SKY).trim();
+      assets
+        .loadSkybox(skyName)
+        .then((faces) => {
+          if (!faces || token !== this.runToken || !this.active || !this.renderer) return;
+          // Source (+X=rt, -X=lf, +Z=up, -Z=dn, -Y=bk, +Y=ft) -> Three (+X, -X, +Y, -Y, +Z, -Z)
+          const canvases = [
+            rgbaToCanvas(faces.rt),
+            rgbaToCanvas(faces.lf),
+            rgbaToCanvas(faces.up),
+            rgbaToCanvas(faces.dn),
+            rgbaToCanvas(faces.bk),
+            rgbaToCanvas(faces.ft)
+          ];
+          const cube = new THREE.CubeTexture(canvases);
+          cube.colorSpace = THREE.SRGBColorSpace;
+          cube.needsUpdate = true;
+          const pmrem = new THREE.PMREMGenerator(this.renderer);
+          pmrem.compileCubemapShader();
+          const env = pmrem.fromCubemap(cube);
+          pmrem.dispose();
+          this.skyCube = cube;
+          this.envRT = env;
+          this.hasSkyCube = true;
+          this.scene.background = cube;
+          this.scene.environment = env.texture;
+          if (this.skyScene) {
+            this.skyScene.background = cube;
+            this.skyScene.environment = env.texture;
+          }
+        })
+        .catch(() => {});
+    }
 
     this.brushes = [];
     this.entities = [];
@@ -365,17 +520,24 @@ export class PlaytestSession {
     this.hurtFlash = 0;
 
     const hasLights = data.entities.some((e) => e.classname.startsWith('light'));
+    const hasLightEnv = data.entities.some((e) => e.classname === 'light_environment');
     this.fullbright = !hasLights;
     if (this.fullbright) {
-      this.scene.add(new THREE.AmbientLight(0xffffff, 1.35));
-      const dir = new THREE.DirectionalLight(0xffffff, 0.45);
+      this.scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+      this.scene.add(new THREE.HemisphereLight(0xdce8f5, 0x5c5852, 1.25));
+      const dir = new THREE.DirectionalLight(0xfff8eb, 1.25);
       dir.position.set(1, 2, 1);
       this.scene.add(dir);
-    } else {
-      this.scene.add(new THREE.HemisphereLight(0x8899aa, 0x33353a, 0.35));
+      if (this.skyScene) this.skyScene.add(new THREE.AmbientLight(0xffffff, 1.2));
+    } else if (!hasLightEnv) {
+      this.scene.add(new THREE.HemisphereLight(0x9ab0c8, 0x3b3d42, 0.65));
+      if (this.skyScene) this.skyScene.add(new THREE.HemisphereLight(0x9ab0c8, 0x3b3d42, 0.65));
     }
 
     this.flashlight.visible = false;
+    this.flashlight.castShadow = true;
+    this.flashlight.shadow.mapSize.set(512, 512);
+    this.flashlight.shadow.bias = -0.0008;
     this.scene.add(this.flashlight);
     this.scene.add(this.flashTarget);
     this.flashlight.target = this.flashTarget;
@@ -383,16 +545,6 @@ export class PlaytestSession {
     const matCache = new Map<string, THREE.Material>();
     const invisibleMat = new THREE.MeshBasicMaterial({ visible: false });
     this.mats.push(invisibleMat);
-    const geoCache = new Map<Shape, THREE.BufferGeometry>();
-    const getGeo = (sh: Shape): THREE.BufferGeometry => {
-      let g = geoCache.get(sh);
-      if (!g) {
-        g = buildSolidGeo(solidFor(sh));
-        geoCache.set(sh, g);
-        this.geos.push(g);
-      }
-      return g;
-    };
     const getMat = (name: string): THREE.Material => {
       const key = name.toUpperCase();
       if (INVISIBLE_PLAY_MATS.has(key)) return invisibleMat;
@@ -411,47 +563,56 @@ export class PlaytestSession {
         hex = new THREE.Color(`hsl(${hash % 360}, 28%, 48%)`).getHex();
       }
       const tex = makeGridTexture(hex, key);
+      tex.anisotropy = maxAniso;
       this.textures.push(tex);
       const isUnlit = key === 'LIGHTS/WHITE001';
-      m = isUnlit
-        ? new THREE.MeshBasicMaterial({ color: hex })
-        : new THREE.MeshLambertMaterial({
-            map: tex,
-            transparent: alpha < 1,
-            opacity: alpha
-          });
+      if (isUnlit) {
+        m = new THREE.MeshBasicMaterial({ color: hex });
+      } else {
+        const pbr = matPbrProps(key);
+        m = new THREE.MeshStandardMaterial({
+          map: tex,
+          roughness: pbr.roughness,
+          metalness: pbr.metalness,
+          envMapIntensity: pbr.envMapIntensity,
+          transparent: alpha < 1,
+          opacity: alpha
+        });
+      }
       matCache.set(key, m);
       this.mats.push(m);
-      if (assets?.loadThumb && !isUnlit && m instanceof THREE.MeshLambertMaterial) {
-        const lam = m;
+      if (assets?.loadThumb && !isUnlit && m instanceof THREE.MeshStandardMaterial) {
+        const std = m;
         assets
-          .loadThumb(key.toLowerCase())
+          .loadThumb(key.toLowerCase(), 256)
           .then((th) => {
             if (token !== this.runToken || !this.active || !th || !th.w || !th.h || !th.data?.length) return;
             const realTex = new THREE.DataTexture(new Uint8Array(th.data), th.w, th.h, THREE.RGBAFormat);
-            realTex.flipY = true;
-            realTex.wrapS = realTex.wrapT = THREE.RepeatWrapping;
-            realTex.colorSpace = THREE.SRGBColorSpace;
-            realTex.needsUpdate = true;
+            configureTex(realTex, true, true);
             this.textures.push(realTex);
-            lam.map = realTex;
-            lam.color.setHex(0xffffff);
-            lam.needsUpdate = true;
+            std.map = realTex;
+            std.color.setHex(0xffffff);
+            std.needsUpdate = true;
           })
           .catch(() => {});
       }
       return m;
     };
 
+    const mapMin = new THREE.Vector3(Infinity, Infinity, Infinity);
+    const mapMax = new THREE.Vector3(-Infinity, -Infinity, -Infinity);
+
     for (const b of data.brushes) {
       const matName = effectiveMaterial(b).toUpperCase();
       const cls = b.ent?.classname ?? '';
-      const isTrigger = cls.startsWith('trigger_');
-      const isLadder = cls === 'func_ladder';
+      const inSky = isInSky(b.pos);
+      const isTrigger = !inSky && cls.startsWith('trigger_');
+      const isLadder = !inSky && cls === 'func_ladder';
       const hasVisibleFaceMat = !!b.faceMats && Object.values(b.faceMats).some((fm) => !INVISIBLE_PLAY_MATS.has(fm.toUpperCase()));
       const isHiddenTool = INVISIBLE_PLAY_MATS.has(matName) && !hasVisibleFaceMat && !b.disp;
-      const solid =
-        !isTrigger && !isLadder && cls !== 'func_illusionary' && (!NON_SEALING.has(matName) || hasVisibleFaceMat)
+      const solid = inSky
+        ? false
+        : !isTrigger && !isLadder && cls !== 'func_illusionary' && (!NON_SEALING.has(matName) || hasVisibleFaceMat)
           ? true
           : matName === CLIP_MAT || matName === 'TOOLS/TOOLSCLIP' || matName === 'GLASS/GLASSWINDOW001A';
 
@@ -461,17 +622,26 @@ export class PlaytestSession {
         geo = buildDispPlayGeo(b);
         this.geos.push(geo);
         const topMat = (b.faceMats?.[3] ?? effectiveMaterial(b)).toUpperCase();
-        meshMat = getMat(INVISIBLE_PLAY_MATS.has(topMat) ? 'NATURE/GRASSFLOOR002A' : topMat);
+        const baseM = getMat(INVISIBLE_PLAY_MATS.has(topMat) ? 'NATURE/GRASSFLOOR002A' : topMat);
+        if (b.disp.alphas?.some((a) => a > 0) && baseM instanceof THREE.MeshStandardMaterial) {
+          const vc = baseM.clone();
+          vc.vertexColors = true;
+          this.mats.push(vc);
+          meshMat = vc;
+        } else {
+          meshMat = baseM;
+        }
       } else if (b.polys && b.polys.length >= 4) {
         const s = solidForBrush(b);
-        geo = buildSolidGeo(s);
+        geo = buildSolidGeo(s, b);
         this.geos.push(geo);
         meshMat = b.faceMats
           ? s.faces.map((_, fi) => getMat(b.faceMats?.[fi] ?? matName))
           : getMat(matName);
       } else {
         const s = solidFor(b.shape);
-        geo = getGeo(b.shape);
+        geo = buildSolidGeo(s, b);
+        this.geos.push(geo);
         meshMat = b.faceMats
           ? s.faces.map((_, fi) => getMat(b.faceMats?.[fi] ?? matName))
           : getMat(matName);
@@ -489,7 +659,17 @@ export class PlaytestSession {
       mesh.position.set(...b.pos);
       mesh.scale.set(...b.size);
       mesh.visible = !isHiddenTool;
-      if (!isHiddenTool) this.scene.add(mesh);
+      const isTranslucentMat = matName === 'GLASS/GLASSWINDOW001A' || matName === 'LIGHTS/WHITE001';
+      mesh.castShadow = !inSky && !isHiddenTool && !isTranslucentMat && !isTrigger;
+      mesh.receiveShadow = !inSky && !isHiddenTool && matName !== 'LIGHTS/WHITE001';
+      if (!isHiddenTool) {
+        if (inSky && this.skyScene) this.skyScene.add(mesh);
+        else {
+          this.scene.add(mesh);
+          mapMin.min(new THREE.Vector3(b.pos[0] - b.size[0] / 2, b.pos[1] - b.size[1] / 2, b.pos[2] - b.size[2] / 2));
+          mapMax.max(new THREE.Vector3(b.pos[0] + b.size[0] / 2, b.pos[1] + b.size[1] / 2, b.pos[2] + b.size[2] / 2));
+        }
+      }
 
       const props = b.ent?.props ?? {};
       const flags = Number(props.spawnflags ?? '0') || 0;
@@ -545,19 +725,30 @@ export class PlaytestSession {
         health: Math.max(1, Number(props.health ?? '35') || 35),
         outputs: b.ent?.outputs ?? '',
         props,
-        solidDirty: needsConvex
+        solidDirty: !inSky && needsConvex,
+        inSkyScene: inSky
       };
       if (cls === 'func_door_rotating') {
         mesh.rotation.y = THREE.MathUtils.degToRad((b.rot?.[1] ?? 0) + initRotDeg);
       }
       mesh.position.set(...sb.curPos);
       mesh.userData.simBrush = sb;
-      this.brushes.push(sb);
+      if (!inSky) this.brushes.push(sb);
     }
+
+    const mapCenter = Number.isFinite(mapMin.x)
+      ? mapMin.clone().add(mapMax).multiplyScalar(0.5)
+      : new THREE.Vector3(0, 0, 0);
+    const mapRadius = Number.isFinite(mapMin.x)
+      ? Math.max(256, Math.min(4096, mapMax.clone().sub(mapMin).length() * 0.55))
+      : 1024;
+    let shadowSpotsUsed = 0;
 
     let foundSpawn = false;
     for (const e of data.entities) {
       const cls = e.classname;
+      const inSkyEnt = cls !== 'sky_camera' && cls !== 'light_environment' && cls !== 'env_fog_controller' && isInSky(e.pos);
+      const targetScene = inSkyEnt && this.skyScene ? this.skyScene : this.scene;
       const se: SimEntity = {
         id: e.id,
         data: e,
@@ -588,41 +779,86 @@ export class PlaytestSession {
       if (cls === 'light' || cls === 'light_spot') {
         const [r, g, b, br] = parseRgb(e.props._light, [255, 255, 255, 300]);
         const col = new THREE.Color(r / 255, g / 255, b / 255);
-        const intensity = Math.max(0.4, Math.min(8, br / 140));
-        const dist = Math.max(320, br * 3.5);
         const startDark = ((Number(e.props.spawnflags ?? '0') || 0) & 1) !== 0;
         if (cls === 'light_spot') {
-          const sl = new THREE.SpotLight(col, intensity * 1.5, dist, Math.PI / 3.2, 0.4, 1.1);
+          const outerDeg = Math.max(4, Math.min(178, Number(e.props._cone ?? '45') || 45));
+          const innerDeg = Math.max(0, Math.min(outerDeg, Number(e.props._inner_cone ?? '30') || 30));
+          const angle = THREE.MathUtils.degToRad(Math.min(89, outerDeg / 2));
+          const penumbra = Math.max(0.05, Math.min(1, 1 - innerDeg / Math.max(1, outerDeg)));
+          const intensity = Math.max(60, Math.min(3600, br * 1.45));
+          const dist = Math.max(420, br * 4.2);
+          const sl = new THREE.SpotLight(col, intensity, dist, angle, penumbra, 1.15);
           sl.position.set(...e.pos);
           const dir = sourceLightDir(e.props.angles, e.props.pitch);
           const tgt = new THREE.Object3D();
           tgt.position.set(e.pos[0] + dir[0] * 100, e.pos[1] + dir[1] * 100, e.pos[2] + dir[2] * 100);
           sl.target = tgt;
           sl.visible = !startDark;
-          this.scene.add(sl, tgt);
+          if (!startDark && !inSkyEnt && shadowSpotsUsed < 4) {
+            sl.castShadow = true;
+            sl.shadow.mapSize.set(512, 512);
+            sl.shadow.bias = -0.0005;
+            shadowSpotsUsed++;
+          }
+          targetScene.add(sl, tgt);
           se.light = sl;
         } else {
-          const pl = new THREE.PointLight(col, intensity, dist, 1.1);
+          const intensity = Math.max(40, Math.min(2400, br * 0.85));
+          const dist = Math.max(384, br * 4);
+          const pl = new THREE.PointLight(col, intensity, dist, 1.15);
           pl.position.set(...e.pos);
           pl.visible = !startDark;
-          this.scene.add(pl);
+          targetScene.add(pl);
           se.light = pl;
         }
       } else if (cls === 'light_environment') {
         const [r, g, b, br] = parseRgb(e.props._light, [255, 245, 225, 250]);
-        const [ar, ag, ab] = parseRgb(e.props._ambient, [175, 200, 235, 60]);
-        const sun = new THREE.DirectionalLight(new THREE.Color(r / 255, g / 255, b / 255), Math.max(0.6, Math.min(2.4, br / 160)));
+        const [ar, ag, ab, abr] = parseRgb(e.props._ambient, [175, 200, 235, 90]);
+        const sunCol = new THREE.Color(r / 255, g / 255, b / 255);
+        const ambCol = new THREE.Color(ar / 255, ag / 255, ab / 255);
+        const sunInt = Math.max(0.8, Math.min(3.8, br / 115));
         const dir = sourceLightDir(e.props.angles, e.props.pitch ?? '-45');
-        sun.position.set(-dir[0] * 500, Math.max(100, -dir[1] * 500), -dir[2] * 500);
-        this.scene.add(sun);
-        this.scene.add(new THREE.HemisphereLight(new THREE.Color(ar / 255, ag / 255, ab / 255), 0x333333, 0.6));
+        const sun = new THREE.DirectionalLight(sunCol, sunInt);
+        sun.position.set(
+          mapCenter.x - dir[0] * mapRadius * 1.4,
+          mapCenter.y + Math.max(128, -dir[1] * mapRadius * 1.4),
+          mapCenter.z - dir[2] * mapRadius * 1.4
+        );
+        sun.target.position.copy(mapCenter);
+        sun.castShadow = true;
+        sun.shadow.mapSize.set(2048, 2048);
+        sun.shadow.camera.near = 16;
+        sun.shadow.camera.far = mapRadius * 4.5;
+        sun.shadow.camera.left = -mapRadius;
+        sun.shadow.camera.right = mapRadius;
+        sun.shadow.camera.top = mapRadius;
+        sun.shadow.camera.bottom = -mapRadius;
+        sun.shadow.bias = -0.0005;
+        sun.shadow.normalBias = 0.75;
+        this.scene.add(sun, sun.target);
+        const ambInt = Math.max(0.35, Math.min(1.4, abr / 120));
+        this.scene.add(new THREE.HemisphereLight(ambCol, 0x3a3834, ambInt));
+        if (this.skyScene) {
+          const skySun = new THREE.DirectionalLight(sunCol, sunInt);
+          skySun.position.set(-dir[0] * 1000, Math.max(100, -dir[1] * 1000), -dir[2] * 1000);
+          this.skyScene.add(skySun);
+          this.skyScene.add(new THREE.HemisphereLight(ambCol, 0x3a3834, ambInt));
+        }
       } else if (cls === 'env_fog_controller' && e.props.fogenable !== '0') {
         const [r, g, b] = parseRgb(e.props.fogcolor, [160, 175, 190, 255]);
-        const near = Math.max(16, Number(e.props.fogstart ?? '256') || 256);
-        const far = Math.max(near + 64, Number(e.props.fogend ?? '2400') || 2400);
-        const col = new THREE.Color(r / 255, g / 255, b / 255);
-        this.scene.fog = new THREE.Fog(col, near, far);
-        this.scene.background = col;
+        const maxDens = e.props.fogmaxdensity !== undefined && e.props.fogmaxdensity !== '' ? Number(e.props.fogmaxdensity) : 1;
+        const dens = Number.isFinite(maxDens) ? Math.max(0, Math.min(1, maxDens)) : 1;
+        if (dens > 0.01) {
+          const near = Math.max(16, Number(e.props.fogstart ?? '256') || 256);
+          const rawFar = Math.max(near + 64, Number(e.props.fogend ?? '2400') || 2400);
+          const far = dens < 0.99 ? near + (rawFar - near) / Math.max(0.15, dens) : rawFar;
+          const col = new THREE.Color(r / 255, g / 255, b / 255);
+          this.scene.fog = new THREE.Fog(col, near, far);
+          if (this.skyScene && skyFogEnable) {
+            this.skyScene.fog = new THREE.Fog(col, near / this.skyScale, far / this.skyScale);
+          }
+          if (!this.hasSkyCube) this.scene.background = col;
+        }
       } else if (cls === 'point_spotlight') {
         const [r, g, b] = parseRgb(e.props.rendercolor, [255, 255, 255, 255]);
         const len = Math.max(32, Math.min(2048, Number(e.props.spotlightlength ?? '500') || 500));
@@ -702,35 +938,127 @@ export class PlaytestSession {
                 : 0x6283a8;
         const size: V3 = cls.startsWith('prop_') ? [26, 44, 26] : [18, 12, 18];
         const geo = new THREE.BoxGeometry(1, 1, 1);
-        const mat = new THREE.MeshLambertMaterial({ color: col });
+        const mat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.72, metalness: 0.15, envMapIntensity: 0.6 });
         this.geos.push(geo);
         this.mats.push(mat);
         const m = new THREE.Mesh(geo, mat);
         m.scale.set(...size);
         m.position.set(e.pos[0], e.pos[1] + size[1] / 2, e.pos[2]);
-        this.scene.add(m);
+        m.castShadow = !inSkyEnt;
+        m.receiveShadow = !inSkyEnt;
+        targetScene.add(m);
         se.mesh = m;
-        if (cls.startsWith('prop_') && assets?.loadModelBounds && e.props.model) {
+        if (cls.startsWith('prop_') && e.props.model) {
           const mdl = e.props.model.replace(/\\/g, '/').toLowerCase();
+          const applyBoundsFallback = (): void => {
+            if (!assets?.loadModelBounds) return;
+            assets
+              .loadModelBounds(mdl)
+              .then((bb) => {
+                if (!bb || token !== this.runToken || !this.active || !se.mesh) return;
+                const sx = Math.max(4, bb.max[0] - bb.min[0]);
+                const sz = Math.max(4, bb.max[1] - bb.min[1]);
+                const sy = Math.max(4, bb.max[2] - bb.min[2]);
+                se.mesh.scale.set(sx, sy, sz);
+                se.mesh.position.set(
+                  e.pos[0] + (bb.min[0] + bb.max[0]) / 2,
+                  e.pos[1] + (bb.min[2] + bb.max[2]) / 2,
+                  e.pos[2] - (bb.min[1] + bb.max[1]) / 2
+                );
+              })
+              .catch(() => {});
+          };
+          if (assets?.loadModelMesh) {
+            assets
+              .loadModelMesh(mdl)
+              .then((mdlData) => {
+                if (token !== this.runToken || !this.active || !se.mesh) return;
+                if (!mdlData) {
+                  applyBoundsFallback();
+                  return;
+                }
+                const built = buildThreeModelGroup(mdlData);
+                built.group.traverse((obj) => {
+                  if (!(obj instanceof THREE.Mesh)) return;
+                  obj.castShadow = !inSkyEnt;
+                  obj.receiveShadow = !inSkyEnt;
+                  const groups = mdlData.groups.length ? mdlData.groups : [{ start: 0, count: 0, material: '' }];
+                  const stdMats = groups.map((g) => {
+                    const pbr = matPbrProps(g.material || '');
+                    const sm = new THREE.MeshStandardMaterial({
+                      color: 0xb0bac4,
+                      roughness: pbr.roughness,
+                      metalness: pbr.metalness,
+                      envMapIntensity: pbr.envMapIntensity
+                    });
+                    this.mats.push(sm);
+                    if (g.material && assets?.loadThumb) {
+                      assets
+                        .loadThumb(g.material.replace(/\\/g, '/').toLowerCase(), 256)
+                        .then((th) => {
+                          if (!th || token !== this.runToken || !this.active || !th.w || !th.h || !th.data?.length) return;
+                          const mt = new THREE.DataTexture(new Uint8Array(th.data), th.w, th.h, THREE.RGBAFormat);
+                          // mdl.ts already converts V -> (1 - V), so MDL DataTextures MUST keep flipY = false.
+                          configureTex(mt, false, true);
+                          this.textures.push(mt);
+                          sm.map = mt;
+                          sm.color.setHex(0xffffff);
+                          sm.needsUpdate = true;
+                        })
+                        .catch(() => {});
+                    }
+                    return sm;
+                  });
+                  obj.material = stdMats.length === 1 ? stdMats[0] : stdMats;
+                });
+                built.group.position.set(...e.pos);
+                const a = (e.props.angles ?? '0 0 0').trim().split(/\s+/).map(Number);
+                built.group.rotation.order = 'YXZ';
+                built.group.rotation.set(
+                  THREE.MathUtils.degToRad(Number.isFinite(a[0]) ? a[0] : 0),
+                  THREE.MathUtils.degToRad(Number.isFinite(a[1]) ? a[1] : 0),
+                  THREE.MathUtils.degToRad(Number.isFinite(a[2]) ? a[2] : 0)
+                );
+                targetScene.remove(se.mesh);
+                targetScene.add(built.group);
+                se.mesh = built.group;
+                this.mdlDisposers.push(built.dispose);
+              })
+              .catch(() => applyBoundsFallback());
+          } else {
+            applyBoundsFallback();
+          }
+        }
+      } else if (cls === 'infodecal' || cls === 'info_overlay') {
+        const qg = new THREE.PlaneGeometry(64, 64);
+        const qm = new THREE.MeshBasicMaterial({ color: cls === 'infodecal' ? 0xf28482 : 0xf6bd60, side: THREE.DoubleSide, transparent: true, opacity: 0.72, depthWrite: false });
+        this.geos.push(qg);
+        this.mats.push(qm);
+        const q = new THREE.Mesh(qg, qm);
+        q.position.set(...e.pos);
+        const d = sourceAnglesToThreeDir(e.props.angles ?? '0 0 0');
+        q.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(d[0], d[1], d[2]).normalize());
+        targetScene.add(q);
+        se.mesh = q;
+        const texName = (e.props.texture ?? e.props.material ?? '').trim().toLowerCase();
+        if (assets?.loadThumb && texName) {
           assets
-            .loadModelBounds(mdl)
-            .then((bb) => {
-              if (!bb || token !== this.runToken || !this.active || !se.mesh) return;
-              const sx = Math.max(4, bb.max[0] - bb.min[0]);
-              const sz = Math.max(4, bb.max[1] - bb.min[1]);
-              const sy = Math.max(4, bb.max[2] - bb.min[2]);
-              se.mesh.scale.set(sx, sy, sz);
-              se.mesh.position.set(
-                e.pos[0] + (bb.min[0] + bb.max[0]) / 2,
-                e.pos[1] + (bb.min[2] + bb.max[2]) / 2,
-                e.pos[2] - (bb.min[1] + bb.max[1]) / 2
-              );
+            .loadThumb(texName, 256)
+            .then((th) => {
+              if (!th || token !== this.runToken || !this.active) return;
+              const dt = new THREE.DataTexture(new Uint8Array(th.data), th.w, th.h, THREE.RGBAFormat);
+              configureTex(dt, true, false);
+              this.textures.push(dt);
+              qm.map = dt;
+              qm.color.setHex(0xffffff);
+              qm.opacity = 1;
+              qm.needsUpdate = true;
             })
             .catch(() => {});
         }
       }
 
-      this.entities.push(se);
+      if (!inSkyEnt) this.entities.push(se);
     }
 
     if (!foundSpawn) {
@@ -766,6 +1094,15 @@ export class PlaytestSession {
     for (const g of this.geos) g.dispose();
     for (const m of this.mats) m.dispose();
     for (const t of this.textures) t.dispose();
+    for (const d of this.mdlDisposers) d();
+    this.mdlDisposers = [];
+    this.skyCube?.dispose();
+    this.skyCube = null;
+    this.envRT?.dispose();
+    this.envRT = null;
+    this.skyScene = null;
+    this.skyCam = null;
+    this.hasSkyCube = false;
     for (const s of this.sparks) {
       s.mesh.geometry.dispose();
       (s.mesh.material as THREE.Material).dispose();
@@ -780,8 +1117,11 @@ export class PlaytestSession {
     this.geos = [];
     this.mats = [];
     this.textures = [];
-    this.renderer?.dispose();
-    this.renderer = null;
+    if (this.renderer) {
+      this.renderer.autoClear = true;
+      this.renderer.dispose();
+      this.renderer = null;
+    }
     this.dom.overlay.hidden = true;
     this.onExit();
   }
@@ -791,14 +1131,18 @@ export class PlaytestSession {
     const col = cls.includes('combine') ? 0x456b96 : cls.includes('citizen') ? 0x4ca68a : 0xb84646;
     const bodyGeo = new THREE.BoxGeometry(26, 48, 20);
     const headGeo = new THREE.BoxGeometry(14, 14, 14);
-    const mat = new THREE.MeshLambertMaterial({ color: col });
-    const headMat = new THREE.MeshLambertMaterial({ color: 0xd8b496 });
+    const mat = new THREE.MeshStandardMaterial({ color: col, roughness: 0.72, metalness: 0.1, envMapIntensity: 0.55 });
+    const headMat = new THREE.MeshStandardMaterial({ color: 0xd8b496, roughness: 0.85, metalness: 0, envMapIntensity: 0.45 });
     this.geos.push(bodyGeo, headGeo);
     this.mats.push(mat, headMat);
     const body = new THREE.Mesh(bodyGeo, mat);
     body.position.y = 24;
+    body.castShadow = true;
+    body.receiveShadow = true;
     const head = new THREE.Mesh(headGeo, headMat);
     head.position.y = 56;
+    head.castShadow = true;
+    head.receiveShadow = true;
     grp.add(body, head);
     return grp;
   }
@@ -1754,7 +2098,27 @@ export class PlaytestSession {
       if (b.light) b.light.intensity = 6 * (1 - k);
       return true;
     });
-    this.renderer?.render(this.scene, this.cam);
+    if (this.renderer) {
+      if (this.skyScene && this.skyCam) {
+        this.renderer.autoClear = false;
+        this.renderer.clear(true, true, true);
+        this.skyCam.fov = this.cam.fov;
+        this.skyCam.aspect = this.cam.aspect;
+        this.skyCam.quaternion.copy(this.cam.quaternion);
+        this.skyCam.position.set(
+          this.skyCamOrigin.x + this.cam.position.x / this.skyScale,
+          this.skyCamOrigin.y + this.cam.position.y / this.skyScale,
+          this.skyCamOrigin.z + this.cam.position.z / this.skyScale
+        );
+        this.skyCam.updateProjectionMatrix();
+        this.renderer.render(this.skyScene, this.skyCam);
+        this.renderer.clearDepth();
+        this.renderer.render(this.scene, this.cam);
+      } else {
+        this.renderer.autoClear = true;
+        this.renderer.render(this.scene, this.cam);
+      }
+    }
     this.raf = requestAnimationFrame(this.loop);
   };
 }
