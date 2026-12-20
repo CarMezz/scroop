@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { parseConnections } from '../shared/check';
 import { dispSide, sampleDisplacement, Solid, solidFor, solidForBrush } from '../shared/geometry';
+import { parseSourceVec } from '../shared/ops';
 import {
   Brush,
   CLIP_MAT,
   effectiveMaterial,
   Entity,
+  fromSource,
   LADDER_MAT,
   NODRAW_MAT,
   NON_SEALING,
@@ -64,6 +66,8 @@ interface SimEntity {
   hp: number;
   isNpc: boolean;
   isPickup: boolean;
+  ladderA?: V3;
+  ladderB?: V3;
   props: Record<string, string>;
   outputs: string;
 }
@@ -269,6 +273,8 @@ export class PlaytestSession {
   private yaw = 0;
   private pitch = 0;
   private grounded = false;
+  private onLadderNow = false;
+  private ladderJumpLock = 0;
   private crouched = false;
   private noclip = false;
   private flashOn = false;
@@ -323,6 +329,8 @@ export class PlaytestSession {
     this.suit = 0;
     this.kills = 0;
     this.noclip = false;
+    this.onLadderNow = false;
+    this.ladderJumpLock = 0;
     this.flashOn = false;
     this.gravityScale = 1;
     this.bannerTimer = 0;
@@ -586,6 +594,11 @@ export class PlaytestSession {
         se.sparkAcc = Math.random() * Math.max(0.2, Number(e.props.MaxDelay ?? '2') || 2);
       } else if (cls === 'logic_branch') {
         se.value = e.props.InitialValue === '1' ? 1 : 0;
+      } else if (cls === 'func_useableladder') {
+        const p0s = parseSourceVec(e.props.point0);
+        const p1s = parseSourceVec(e.props.point1);
+        se.ladderA = p0s ? fromSource(p0s) : ([e.pos[0], e.pos[1] - 64, e.pos[2]] as V3);
+        se.ladderB = p1s ? fromSource(p1s) : ([e.pos[0], e.pos[1] + 64, e.pos[2]] as V3);
       } else if (se.isNpc) {
         se.mesh = this.makeNpcMesh(cls);
         se.mesh.position.set(e.pos[0], e.pos[1], e.pos[2]);
@@ -690,6 +703,8 @@ export class PlaytestSession {
     this.health = 100;
     this.crouched = false;
     this.grounded = false;
+    this.onLadderNow = false;
+    this.ladderJumpLock = 0;
   }
 
   private showBanner(text: string, seconds = 3): void {
@@ -744,9 +759,13 @@ export class PlaytestSession {
       } else if (e.code === 'KeyR') {
         this.respawn();
         this.showBanner('RESPAWNED', 1);
-      } else if (e.code === 'Space' && this.grounded && !this.noclip) {
+      } else if (e.code === 'Space' && (this.grounded || this.onLadderNow) && !this.noclip) {
         this.vel.y = 242;
         this.grounded = false;
+        if (this.onLadderNow) {
+          this.onLadderNow = false;
+          this.ladderJumpLock = 0.22;
+        }
       }
     }) as EventListener);
     this.on(window, 'keyup', ((e: KeyboardEvent) => {
@@ -1159,6 +1178,22 @@ export class PlaytestSession {
     return by0 + t * (by1 - by0);
   }
 
+  private overlapsUseableLadder(px: number, py: number, pz: number, h: number, se: SimEntity): boolean {
+    if (!se.ladderA || !se.ladderB) return false;
+    const [ax, ay, az] = se.ladderA;
+    const [bx, by, bz] = se.ladderB;
+    const loY = Math.min(ay, by);
+    const hiY = Math.max(ay, by);
+    if (py + h <= loY || py >= hiY) return false;
+    const abx = bx - ax;
+    const abz = bz - az;
+    const lenSq = abx * abx + abz * abz;
+    const t = lenSq > 1e-4 ? Math.max(0, Math.min(1, ((px - ax) * abx + (pz - az) * abz) / lenSq)) : 0;
+    const dx = px - (ax + abx * t);
+    const dz = pz - (az + abz * t);
+    return dx * dx + dz * dz <= 26 * 26;
+  }
+
   private collidesAt(px: number, py: number, pz: number, h: number): SimBrush | null {
     for (const b of this.brushes) {
       if (b.killed || !b.solid || !b.enabled) continue;
@@ -1237,7 +1272,13 @@ export class PlaytestSession {
       if (this.keys.has('ControlLeft')) fly.y -= 1;
       if (fly.lengthSq() > 0) this.pos.addScaledVector(fly.normalize(), (this.keys.has('ShiftLeft') ? 750 : 380) * dt);
     } else {
-      const onLadder = this.brushes.some((b) => !b.killed && b.isLadder && this.overlapsBrush(this.pos.x, this.pos.y, this.pos.z, h, b));
+      if (this.ladderJumpLock > 0) this.ladderJumpLock = Math.max(0, this.ladderJumpLock - dt);
+      const wasOnLadder = this.onLadderNow;
+      const onLadder =
+        this.ladderJumpLock <= 0 &&
+        (this.brushes.some((b) => !b.killed && b.enabled && b.isLadder && this.overlapsBrush(this.pos.x, this.pos.y, this.pos.z, h, b)) ||
+          this.entities.some((se) => !se.killed && se.enabled && se.classname === 'func_useableladder' && this.overlapsUseableLadder(this.pos.x, this.pos.y, this.pos.z, h, se)));
+      this.onLadderNow = onLadder;
       const maxSpeed = this.crouched ? 72 : this.keys.has('ShiftLeft') ? 320 : 190;
 
       if (onLadder) {
@@ -1246,6 +1287,7 @@ export class PlaytestSession {
         this.vel.y = this.keys.has('KeyW') ? 170 : this.keys.has('KeyS') ? -170 : 0;
         this.grounded = true;
       } else {
+        if (wasOnLadder && this.keys.has('KeyW') && this.vel.y > 0) this.vel.y = Math.max(this.vel.y, 120);
         const accel = this.grounded ? 12 : 3.2;
         this.vel.x += (wish.x * maxSpeed - this.vel.x) * Math.min(1, accel * dt);
         this.vel.z += (wish.z * maxSpeed - this.vel.z) * Math.min(1, accel * dt);

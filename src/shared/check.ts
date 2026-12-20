@@ -1,3 +1,4 @@
+import { parseSourceVec } from './ops';
 import { NON_SEALING, SceneData, V3 } from './types';
 
 export interface Issue {
@@ -150,10 +151,26 @@ export function checkScene(s: SceneData): Issue[] {
     if (b.ent.classname === 'trigger_changelevel' && !b.ent.props.map?.trim()) {
       out.push({ level: 'warn', text: 'trigger_changelevel has no "map" property set.', ids: [b.id] });
     }
+    if (b.ent.classname === 'func_ladder') {
+      out.push({
+        level: 'warn',
+        text: 'func_ladder (brush) does not work for climbing in Half-Life 2 SP / SDK 2013 SP (acts like an invisible wall). Use func_useableladder instead (or keep only for CS:S / HL2:DM / TF2 / L4D2 / GMod).',
+        ids: [b.id]
+      });
+    }
   }
 
   for (const e of s.entities) {
     checkIo(e.id, e.classname, e.outputs);
+    if (e.classname === 'func_useableladder') {
+      const p0 = parseSourceVec(e.props.point0);
+      const p1 = parseSourceVec(e.props.point1);
+      if (!p0 || !p1) {
+        out.push({ level: 'warn', text: 'func_useableladder is missing valid "point0" or "point1" Source coordinates ("x y z").', ids: [e.id] });
+      } else if (Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]) < 8) {
+        out.push({ level: 'warn', text: 'func_useableladder point0 and point1 are too close together to climb.', ids: [e.id] });
+      }
+    }
     if (e.classname.startsWith('prop_') && !e.props.model?.trim()) {
       out.push({ level: 'warn', text: `${e.classname} has an empty "model" path.`, ids: [e.id] });
     }

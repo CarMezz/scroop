@@ -23,14 +23,17 @@ import {
   HollowMode,
   hollowParts,
   Part,
+  parseSourceVec,
   rotateBox90,
+  shiftEntPoints,
   snapPartToGrid,
   snapTo,
   splitBox,
   stairsParts,
   stairsRampShape,
   subtractBox,
-  toRange
+  toRange,
+  transformEntPoints
 } from '../shared/ops';
 import { buildStarterScene, PREFABS, StarterMapKind } from '../shared/prefabs';
 import { normalizeScene } from '../shared/scene';
@@ -45,6 +48,7 @@ import {
   Displacement,
   effectiveMaterial,
   Entity,
+  fromSource,
   LADDER_MAT,
   MATERIALS,
   NODRAW_MAT,
@@ -102,6 +106,7 @@ interface Item {
   edges: THREE.LineSegments;
   fill: THREE.Mesh;
   arrow?: THREE.LineSegments;
+  ladderLine?: THREE.LineSegments;
 }
 
 interface PaneRect {
@@ -1127,13 +1132,18 @@ export class Viewport {
     const def = defOf(classname);
     const size: V3 = [16, 16, 16];
     const id = uid();
+    const pos = this.spawnPos(size, true);
+    const baseProps = { ...def.props, ...(extraProps ?? {}) };
+    const props = classname === 'func_useableladder' && !extraProps?.point0 && !extraProps?.point1
+      ? shiftEntPoints(baseProps, pos[0], pos[1], pos[2])
+      : baseProps;
     this.doc.transact(() =>
       this.entities.set(id, {
         id,
         classname,
         size,
-        pos: this.spawnPos(size, true),
-        props: { ...def.props, ...(extraProps ?? {}) },
+        pos,
+        props,
         outputs: ''
       })
     );
@@ -1182,7 +1192,13 @@ export class Viewport {
       for (const e of built!.entities) {
         const id = uid();
         const group = mapGroup(e.group);
-        this.entities.set(id, { ...e, id, pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz], ...(group ? { group } : {}) });
+        this.entities.set(id, {
+          ...e,
+          id,
+          pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz],
+          props: shiftEntPoints(e.props, dx, dy, dz),
+          ...(group ? { group } : {})
+        });
         made.push(id);
       }
     });
@@ -1557,7 +1573,7 @@ export class Viewport {
         if (e.locked) continue;
         const pos: V3 = [...e.pos];
         pos[axis] = 2 * center - pos[axis];
-        const props = { ...e.props };
+        let props = { ...e.props };
         if (props.angles && axis !== 1) {
           const a = props.angles.trim().split(/\s+/).map(Number);
           if (a.length === 3 && a.every(Number.isFinite)) {
@@ -1565,6 +1581,11 @@ export class Viewport {
             props.angles = a.join(' ');
           }
         }
+        props = transformEntPoints(props, (p) => {
+          const np: V3 = [...p];
+          np[axis] = 2 * center - np[axis];
+          return np;
+        });
         this.entities.set(e.id, { ...e, pos, props });
       }
     });
@@ -1585,7 +1606,9 @@ export class Viewport {
       }
       for (const e of this.selectedEntities) {
         if (e.locked) continue;
-        this.entities.set(e.id, { ...e, pos: e.pos.map((v) => snapTo(v, g)) as V3 });
+        const nPos = e.pos.map((v) => snapTo(v, g)) as V3;
+        const props = shiftEntPoints(e.props, nPos[0] - e.pos[0], nPos[1] - e.pos[1], nPos[2] - e.pos[2]);
+        this.entities.set(e.id, { ...e, pos: nPos, props });
       }
     });
     this.refreshGizmo();
@@ -1626,12 +1649,15 @@ export class Viewport {
         for (const e of selEnts) {
           const nid = uid();
           const group = mapGroup(e.group);
+          const dx = step[0] * k;
+          const dy = step[1] * k;
+          const dz = step[2] * k;
           this.entities.set(nid, {
             ...e,
             id: nid,
-            pos: [e.pos[0] + step[0] * k, e.pos[1] + step[1] * k, e.pos[2] + step[2] * k],
+            pos: [e.pos[0] + dx, e.pos[1] + dy, e.pos[2] + dz],
             ...(group ? { group } : {}),
-            props: { ...e.props }
+            props: shiftEntPoints({ ...e.props }, dx, dy, dz)
           });
           made.push(nid);
         }
@@ -1710,7 +1736,7 @@ export class Viewport {
             id: nid,
             pos: [e.pos[0] + off, e.pos[1], e.pos[2] + off],
             ...(group ? { group } : {}),
-            props: { ...e.props }
+            props: shiftEntPoints({ ...e.props }, off, 0, off)
           });
         } else continue;
         made.push(nid);
@@ -1800,7 +1826,13 @@ export class Viewport {
       for (const e of entities) {
         const id = uid();
         const group = mapGroup(e.group);
-        this.entities.set(id, { ...e, id, pos: [e.pos[0] + dx, e.pos[1], e.pos[2] + dz], ...(group ? { group } : {}) });
+        this.entities.set(id, {
+          ...e,
+          id,
+          pos: [e.pos[0] + dx, e.pos[1], e.pos[2] + dz],
+          props: shiftEntPoints(e.props, dx, 0, dz),
+          ...(group ? { group } : {})
+        });
         made.push(id);
       }
     });
@@ -1902,7 +1934,7 @@ export class Viewport {
       for (const e of this.selectedEntities) {
         if (e.locked) continue;
         const r = rotateBox90(e.pos, e.size, pivot, steps);
-        const props = { ...e.props };
+        let props = { ...e.props };
         if (props.angles) {
           const a = props.angles.trim().split(/\s+/).map(Number);
           if (a.length === 3 && a.every(Number.isFinite)) {
@@ -1910,6 +1942,7 @@ export class Viewport {
             props.angles = a.join(' ');
           }
         }
+        props = transformEntPoints(props, (p) => rotateBox90(p, [0, 0, 0], pivot, steps).pos);
         this.entities.set(e.id, { ...e, pos: r.pos, props });
       }
     });
@@ -1925,7 +1958,10 @@ export class Viewport {
         const e = this.entities.get(id);
         const mv = (p: V3): V3 => [p[0] + d[0] * g, p[1] + d[1] * g, p[2] + d[2] * g];
         if (b) this.brushes.set(id, { ...b, pos: mv(b.pos) });
-        else if (e) this.entities.set(id, { ...e, pos: mv(e.pos) });
+        else if (e) {
+          const props = shiftEntPoints(e.props, d[0] * g, d[1] * g, d[2] * g);
+          this.entities.set(id, { ...e, pos: mv(e.pos), props });
+        }
       }
     });
   }
@@ -2388,11 +2424,35 @@ export class Viewport {
         it.arrow.renderOrder = 5;
         it.mesh.add(it.arrow);
       }
+      if (e.classname === 'func_useableladder') {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(18), 3));
+        it.ladderLine = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xffd166, depthTest: false }));
+        it.ladderLine.renderOrder = 5;
+        it.mesh.add(it.ladderLine);
+      }
     }
     if (it.arrow) {
       const d = sourceAnglesToDir(e.props.angles);
       const attr = it.arrow.geometry.getAttribute('position') as THREE.BufferAttribute;
       attr.setXYZ(1, d.x * 3, d.y * 3, d.z * 3);
+      attr.needsUpdate = true;
+    }
+    if (it.ladderLine) {
+      const p0s = parseSourceVec(e.props.point0);
+      const p1s = parseSourceVec(e.props.point1);
+      const a = p0s ? fromSource(p0s) : ([e.pos[0], e.pos[1] - 64, e.pos[2]] as V3);
+      const b = p1s ? fromSource(p1s) : ([e.pos[0], e.pos[1] + 64, e.pos[2]] as V3);
+      const toLocal = (w: V3): V3 => [(w[0] - e.pos[0]) / 16, (w[1] - e.pos[1]) / 16, (w[2] - e.pos[2]) / 16];
+      const la = toLocal(a);
+      const lb = toLocal(b);
+      const attr = it.ladderLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+      attr.setXYZ(0, ...la);
+      attr.setXYZ(1, ...lb);
+      attr.setXYZ(2, la[0] - 0.75, la[1], la[2]);
+      attr.setXYZ(3, la[0] + 0.75, la[1], la[2]);
+      attr.setXYZ(4, lb[0] - 0.75, lb[1], lb[2]);
+      attr.setXYZ(5, lb[0] + 0.75, lb[1], lb[2]);
       attr.needsUpdate = true;
     }
     it.mesh.rotation.set(0, 0, 0);
@@ -2416,6 +2476,8 @@ export class Viewport {
     (it.edges.material as THREE.Material).dispose();
     it.arrow?.geometry.dispose();
     (it.arrow?.material as THREE.Material | undefined)?.dispose();
+    it.ladderLine?.geometry.dispose();
+    (it.ladderLine?.material as THREE.Material | undefined)?.dispose();
     if (it.mesh.material instanceof THREE.MeshBasicMaterial) it.mesh.material.dispose();
     this.items.delete(id);
   }
@@ -2751,9 +2813,14 @@ export class Viewport {
             if (isRot) {
               const dir = sourceAnglesToDir(st.angles).applyQuaternion(dq);
               m.rotation.set(0, 0, 0);
-              this.entities.set(id, { ...e, pos, props: { ...e.props, angles: dirToSourceAngles(dir) } });
+              const rotated = transformEntPoints(e.props, (p) => {
+                const v = new THREE.Vector3(p[0] - st.pos[0], p[1] - st.pos[1], p[2] - st.pos[2]).applyQuaternion(dq);
+                return [pos[0] + v.x, pos[1] + v.y, pos[2] + v.z];
+              });
+              this.entities.set(id, { ...e, pos, props: { ...rotated, angles: dirToSourceAngles(dir) } });
             } else if (!same(pos, st.pos)) {
-              this.entities.set(id, { ...e, pos });
+              const props = shiftEntPoints(e.props, pos[0] - st.pos[0], pos[1] - st.pos[1], pos[2] - st.pos[2]);
+              this.entities.set(id, { ...e, pos, props });
             }
           }
         }
@@ -2780,9 +2847,14 @@ export class Viewport {
       } else {
         const e = this.entities.get(id);
         if (!e) return;
-        const dir = sourceAnglesToDir(e.props.angles).applyQuaternion(it.mesh.quaternion);
+        const dq = it.mesh.quaternion.clone();
+        const dir = sourceAnglesToDir(e.props.angles).applyQuaternion(dq);
         it.mesh.rotation.set(0, 0, 0);
-        this.updateEntity(id, { props: { ...e.props, angles: dirToSourceAngles(dir) } });
+        const rotated = transformEntPoints(e.props, (p) => {
+          const v = new THREE.Vector3(p[0] - e.pos[0], p[1] - e.pos[1], p[2] - e.pos[2]).applyQuaternion(dq);
+          return [e.pos[0] + v.x, e.pos[1] + v.y, e.pos[2] + v.z];
+        });
+        this.updateEntity(id, { props: { ...rotated, angles: dirToSourceAngles(dir) } });
       }
       this.refreshGizmo();
       return;
@@ -2793,7 +2865,11 @@ export class Viewport {
     const cur = this.brushes.get(id) ?? this.entities.get(id);
     if (!cur || (same(cur.pos, pos) && same(cur.size, size))) return;
     if (it.kind === 'brush') this.updateBrush(id, { pos, size });
-    else this.updateEntity(id, { pos, size });
+    else {
+      const prev = this.entities.get(id);
+      const props = prev && !same(prev.pos, pos) ? shiftEntPoints(prev.props, pos[0] - prev.pos[0], pos[1] - prev.pos[1], pos[2] - prev.pos[2]) : undefined;
+      this.updateEntity(id, props ? { pos, size, props } : { pos, size });
+    }
   }
 
   // ---------- bounds ----------

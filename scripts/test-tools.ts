@@ -169,6 +169,26 @@ console.log('Text map format + instruction file');
   ok(chkBad.some((i) => i.level === 'info' && /dup/.test(i.text)), 'checkScene notes duplicate targetname');
   ok(chkBad.some((i) => i.level === 'info' && /func_detail/.test(i.text)), 'checkScene notes func_detail targetname/IO ignored');
 
+  // HL2 SP ladder prefab & checks
+  const lad = parseTextMap('prefab ladder 100 200 16 rot=90');
+  const ladUse = lad.entities.find((e) => e.classname === 'func_useableladder');
+  const ladDismount = lad.entities.filter((e) => e.classname === 'info_ladder_dismount');
+  ok(lad.errors.length === 0 && lad.brushes.length === 17 && !lad.brushes.some((b) => b.ent?.classname === 'func_ladder'), `ladder prefab has 2 rails + 15 rungs and no func_ladder (${lad.brushes.length})`);
+  ok(!!ladUse && ladDismount.length === 2, 'ladder prefab includes func_useableladder and 2 info_ladder_dismount points');
+  const lp0 = (ladUse?.props.point0 ?? '').split(/\s+/).map(Number);
+  const lp1 = (ladUse?.props.point1 ?? '').split(/\s+/).map(Number);
+  ok(lp0.length === 3 && lp1.length === 3 && near(lp0[2], 16, 0.5) && near(lp1[2], 272, 0.5) && near(lp0[0], lp1[0], 0.01) && near(lp0[1], lp1[1], 0.01) && lp0[0] > 100, `prefab ladder rot=90 shifts and rotates point0/point1 (${ladUse?.props.point0} -> ${ladUse?.props.point1})`);
+  const ladChk = checkScene(normalizeScene({
+    brushes: [
+      { id: 'fl1', pos: [0, 64, 0], size: [16, 128, 32], material: 'TOOLS/TOOLSINVISIBLELADDER', shape: 'box', ent: { classname: 'func_ladder', props: {}, outputs: '' } }
+    ],
+    entities: [
+      { id: 'ul1', classname: 'func_useableladder', pos: [0, 64, 0], size: [16, 16, 16], props: { point0: '0 0 0', point1: '0 0 0' }, outputs: '' }
+    ]
+  }));
+  ok(ladChk.some((i) => i.level === 'warn' && /func_ladder/.test(i.text)), 'checkScene warns on brush func_ladder for HL2 SP');
+  ok(ladChk.some((i) => i.level === 'warn' && /point0 and point1/.test(i.text)), 'checkScene warns on degenerate func_useableladder endpoints');
+
   // the single instruction file must describe everything the parser and the editor really have
   const line = (re: string): boolean => new RegExp(`^- ${re}( \\[brush\\])?( \\||$)`, 'm').test(doc);
   const missingClasses = Object.keys(ENTITY_DEFS).filter((c) => !line(c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));

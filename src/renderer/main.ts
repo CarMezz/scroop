@@ -1233,6 +1233,7 @@ async function refreshStudioInfo(): Promise<void> {
     const row = h('div', 'map-row');
     row.appendChild(h('b', '', m.name));
     if (m.isStart) row.appendChild(h('span', 'tag acc', 'start'));
+    if (m.chapter && m.chapter > 1) row.appendChild(h('span', 'tag acc', `ch${m.chapter}`));
     if (m.hasJson) row.appendChild(h('span', 'tag ok', 'src'));
     if (m.hasBsp) row.appendChild(h('span', 'tag ok', 'bsp'));
 
@@ -1249,7 +1250,33 @@ async function refreshStudioInfo(): Promise<void> {
       row.appendChild(openBtn);
     }
 
-    if (!m.isStart) {
+    if (api.setProjectChapter) {
+      const chBtn = h('button', 'small', m.chapter ? `Ch ${m.chapter}` : getLang() === 'ru' ? 'Глава...' : 'Chapter...');
+      chBtn.title = getLang() === 'ru' ? 'Назначить номер главы (chapterN.cfg + titles.txt + resource/*.txt)' : 'Assign chapter slot (chapterN.cfg + titles.txt + resource/*.txt)';
+      chBtn.addEventListener('click', async () => {
+        const raw = await uiPrompt(
+          getLang() === 'ru' ? 'Номер главы (1..15, или 0 чтобы убрать):' : 'Chapter number (1..15, or 0 to remove):',
+          String(m.chapter ?? (info.chapters.length + 1)),
+          m.name
+        );
+        if (raw === null) return;
+        const num = Math.floor(Number(raw));
+        if (!Number.isInteger(num) || num < 0 || num > 15) return;
+        let chTitle = '';
+        if (num > 0) {
+          const tRes = await uiPrompt(
+            getLang() === 'ru' ? `Название главы ${num}:` : `Chapter ${num} title:`,
+            m.chapterTitle ?? (num === 1 ? info.title : `Chapter ${num}`),
+            `chapter${num}.cfg`
+          );
+          if (tRes === null) return;
+          chTitle = tRes.trim();
+        }
+        await api.setProjectChapter!(m.name, num, chTitle, num === 1);
+        await refreshStudioInfo();
+      });
+      row.appendChild(chBtn);
+    } else if (!m.isStart) {
       const startBtn = h('button', 'small', 'chapter1');
       startBtn.title = 'Set as chapter1.cfg & menu background map';
       startBtn.addEventListener('click', async () => {
@@ -1356,6 +1383,18 @@ $('st-launch-menu').addEventListener('click', async () => {
   showConsole();
   const ok = await api.launchModMenu();
   if (!ok) await uiAlert(getLang() === 'ru' ? 'Исполняемый файл игры не найден. Проверьте «Пути».' : 'Game executable not found.');
+});
+
+$('st-workshop-pack').addEventListener('click', async () => {
+  if (!api?.prepareWorkshopPackage) return;
+  const r = await api.prepareWorkshopPackage();
+  if (!r.ok) {
+    if (r.notes[0] !== 'Cancelled.') await uiAlert(r.notes.join('\n'));
+    return;
+  }
+  showConsole();
+  log(`\n=== Workshop / Release Package ===\n${r.notes.join('\n')}\n`);
+  await uiAlert(r.notes.join('\n'));
 });
 
 $('st-pick-other').addEventListener('click', () => {

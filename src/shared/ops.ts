@@ -223,3 +223,41 @@ export function boundsOf(items: Part[]): { lo: V3; hi: V3 } | null {
     }
   return { lo, hi };
 }
+
+/** Keys on point entities that store absolute Source-space world positions (e.g. func_useableladder). */
+export const SOURCE_POINT_KEYS = ['point0', 'point1'] as const;
+
+export function parseSourceVec(str: string | undefined): V3 | null {
+  if (!str) return null;
+  const p = str.trim().split(/\s+/).map(Number);
+  if (p.length !== 3 || p.some((n) => !Number.isFinite(n))) return null;
+  return [p[0], p[1], p[2]];
+}
+
+export function formatSourceVec(v: V3): string {
+  const f = (n: number): number => {
+    const r = Math.round(n * 100) / 100;
+    return Object.is(r, -0) ? 0 : r;
+  };
+  return `${f(v[0])} ${f(v[1])} ${f(v[2])}`;
+}
+
+/** Transforms any Source-space endpoint properties (point0, point1) using a Three-space (Y-up) callback. */
+export function transformEntPoints(props: Record<string, string>, fn: (threePos: V3) => V3): Record<string, string> {
+  let out: Record<string, string> | null = null;
+  for (const k of SOURCE_POINT_KEYS) {
+    const sv = parseSourceVec(props[k]);
+    if (!sv) continue;
+    const tp = fn([sv[0], sv[2], -sv[1]]);
+    const ns: V3 = [tp[0], -tp[2], tp[1]];
+    if (!out) out = { ...props };
+    out[k] = formatSourceVec(ns);
+  }
+  return out ?? props;
+}
+
+/** Translates any Source-space endpoint properties (point0, point1) by a Three-space (Y-up) delta. */
+export function shiftEntPoints(props: Record<string, string>, dx: number, dy: number, dz: number): Record<string, string> {
+  if (dx === 0 && dy === 0 && dz === 0) return props;
+  return transformEntPoints(props, (p) => [p[0] + dx, p[1] + dy, p[2] + dz]);
+}

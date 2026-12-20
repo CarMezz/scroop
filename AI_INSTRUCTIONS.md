@@ -11,7 +11,7 @@ brush  x1 y1 z1 x2 y2 z2 [MATERIAL] [shape=box] [yaw=0] [rot="rx ry rz"] [group=
        solid block. shapes: box, wedge0..3 (low-to-high ramp toward +X,+Y,-X,-Y), wedge_top0..3 (inverted wedge with vertical face at +X,+Y,-X,-Y — arches, soffits, overhangs),
        prism0..3 (45-deg corner bevels at +X+Y,-X+Y,-X-Y,+X-Y — chamfered pillars, octagonal rooms, diagonal cover),
        cyl8/12/16/24, cone8/12/16, pyramid, gable0/1 (pitched roof ridge along X/Y).
-       yaw=deg rotates around Source vertical Z (great for angled cover/crates); rot="rx ry rz" sets full Euler rotation in degrees.
+       yaw=deg rotates around Source vertical Z (great for angled cover/crates); rot="rx ry rz" sets full Euler rotation in degrees using Three.js YXZ order (ry is vertical yaw around Source Z, NOT rz!).
 room   x1 y1 z1 x2 y2 z2 [thick=16] [mode=closed|open_top|corridor_x|corridor_y] [hole=side:offset:width:height[:sill]] [floor=MAT] [wall=MAT] [ceil=MAT] [MATERIAL]
        hollow room built from the OUTER box. Floor and ceiling slabs are inside that box: for a floor top at z=0 start the box at z=-16.
        floor=/wall=/ceil= override each surface independently (otherwise all 6 slabs share mat=/MATERIAL).
@@ -25,16 +25,16 @@ stairs x1 y1 z1 x2 y2 z2 dir=+x|+y|-x|-y step=8 [clip=1] [MATERIAL]
 ramp   x1 y1 z1 x2 y2 z2 dir=+x|+y|-x|-y [MATERIAL]        dir = the high side.
 arch   x1 y1 z1 x2 y2 z2 [pillar=32] [bevel=32] [group=name] [MATERIAL]
        builds a 5-brush archway (2 pillars + lintel + 2 angled wedge_top haunches) along the box's wider horizontal axis.
-terrain x1 y1 z1 x2 y2 z2 [preset=hills|crater|ridge|flat] [amp=48] [power=2|3] [MATERIAL]
-       box brush with Source dispinfo displacement terrain on its top face (default NATURE/GRASSFLOOR002A).
+terrain x1 y1 z1 x2 y2 z2 [preset=hills|crater|ridge|flat] [amp=48] [power=2|3] [group=name] [MATERIAL]
+       box brush with Source dispinfo displacement terrain on its top face only (sides/bottom get TOOLSNODRAW in VMF; default NATURE/GRASSFLOOR002A; cannot be round-tripped back to SrcText).
 ent    classname x y z [key=value ...]
        point entity. Quote values with spaces: angles="0 90 0". name=foo means targetname=foo.
-bent   classname x1 y1 z1 x2 y2 z2 [mat=MATERIAL] [yaw=0] [group=name] [key=value ...]
-       brush entity (doors, buttons, triggers, func_detail ...). Accepts mat= (or bare material after classname); trigger_* forces TOOLSTRIGGER and func_ladder forces TOOLSINVISIBLELADDER.
+bent   classname x1 y1 z1 x2 y2 z2 [mat=MATERIAL] [yaw=0] [rot="rx ry rz"] [group=name] [key=value ...]
+       brush entity (doors, buttons, triggers, func_detail ...). Accepts mat= (or bare material after classname); trigger_* forces TOOLSTRIGGER, func_areaportal forces TOOLSAREAPORTAL, func_ladder forces TOOLSINVISIBLELADDER.
        Several bent lines sharing group= form ONE entity (the first member's keyvalues and outputs apply to the whole group).
 out    Output,target,Input,param,delay,refires
        connection FROM the entity on the previous ent/bent line, e.g. out OnPressed,door_a,Open,,0,-1
-       (refires -1 = unlimited, 1 = once; target may be a name, name*, !activator, !self, !player).
+       (any non-out command except # or // comments clears the previous entity target; refires -1 = unlimited, 1 = once; target may be a name, name*, !activator, !self, !player).
 prefab id x y z [rot=0|90|180|270]
        insert a built-in prefab (x y = centre of its entire footprint bbox, z = bottom of prefab). rot= turns it CCW in 90-deg steps around Z.
 
@@ -42,20 +42,29 @@ Keyvalues use the exact Source names. spawnflags is the SUM of the flag numbers.
 
 ## Technical rules (they decide whether the map compiles and plays)
 - Scale: the player is 32x32x72 (eyes 64, crouch 48). Doorways 64 wide x 112 high (double doors 128x112). Corridors at least 128 wide, rooms 128-384 high. Auto step-up is 18, so stairs use step=8..16. Wall thickness 16.
-- Put the floor top at z=0 unless told otherwise (a room's outer box then starts at z=-16). Align structural brushes to multiples of 16 (8 at the finest, 4 for thin trims/buttons/glass).
+- Put the floor top at z=0 unless told otherwise (a room's outer box then starts at z=-16). Align structural brushes to multiples of 16 (8 at the finest, 4 for thin trims/buttons/glass). Stay within Source bounds (±16384) and 5000 commands max.
+- Room inner-wall math: inner_min = outer_min + thick, inner_max = outer_max - thick, hole center = outer_min + offset + width/2. Place wall buttons/props against the INNER face (e.g. for room x2=256 thick=16, button sits at x=232..240, not 248..256).
 - The level MUST be sealed from the void: build rooms with "room"; never leave gaps between walls. Make doorways/windows with room hole= (or wall hole=), never by overlapping brushes.
   Two rooms that touch need a matching hole in both walls. A corridor or room with an open end leaks unless that end meets another sealed room.
-- Every entity must be inside the sealed volume and not inside a solid brush (place spawns/NPCs/pickups at z=floor+8..16).
-- Each map needs at least one info_player_start (or _coop / _deathmatch) and proper lighting. Outdoor areas need a TOOLS/TOOLSSKYBOX shell, light_environment, shadow_control, and a fitting meta skyname=...
-- A func_door must fill its doorway exactly (64x112 at the hole, thin 8u). movedir: "-90 0 0" = up, "90 0 0" = down, "0 0 0" = +X, "0 90 0" = +Y, "0 180 0" = -X, "0 270 0" = -Y. Use wait=-1 (or spawnflags=32) if a door should stay open; default wait=3 closes it automatically.
+- Every entity must be inside the sealed volume and not inside a solid brush (place spawns/NPCs/pickups at z=floor+8..16). Place info_node every 256-512u in combat areas so NPCs navigate instead of standing still in HL2.
+- Each map needs at least one info_player_start (or _coop / _deathmatch) and proper lighting. Story maps should include item_suit (enables HUD, armor, sprint, flashlight). Outdoor areas need a TOOLS/TOOLSSKYBOX shell, light_environment, shadow_control, and a fitting meta skyname=...
+- Ladders in Half-Life 2 SP / SDK 2013 SP: NEVER use brush func_ladder (TOOLS/TOOLSINVISIBLELADDER acts as a solid invisible wall in HL2 SP!). Always use point entity func_useableladder (absolute Source world coords point0=bottom, point1=top, placed ~18-22u in front of the visual rails/rungs so the 32u player hull clears them) + info_ladder_dismount, or just `prefab ladder`. Only use brush func_ladder for CS:S / HL2:DM / TF2 / L4D2 / GMod.
+- A func_door must fill its doorway exactly (64x112 at the hole, thin 8u). movedir: "-90 0 0" = up, "90 0 0" = down, "0 0 0" = +X, "0 90 0" = +Y, "0 180 0" = -X, "0 270 0" = -Y. Use wait=-1 (or spawnflags=32) if a door should stay open; default wait=3 closes it automatically. For hinged doors, prefer prop_door_rotating (func_door_rotating pivots around its brush center, not an edge hinge).
 - Doors need something to open them: a func_button (spawnflags=1025, or +512 so shooting also works) with OnPressed, or an automatic trigger_multiple.
-- light_spot and light_environment: negative pitch points DOWN (-90 = straight down, -45 = 45-deg downward). Set BOTH angles and pitch on light_spot (e.g. angles="-90 0 0" pitch=-90) so it matches both HL2 and the editor's F6 playtest.
-- Triggers (bent trigger_*) cover the walkable volume, at least 8 units inside the room. Use unique snake_case targetnames and make every connection target an existing targetname.
+- Pitch sign trap: light_spot and light_environment use negative pitch for DOWN (-90 = straight down, -45 = 45-deg downward; set BOTH angles and pitch on light_spot). By contrast, Source angles/movedir/pushdir (point_spotlight, func_door, func_movelinear, trigger_push) use "-90 0 0" = UP and "90 0 0" = DOWN!
+- Triggers (bent trigger_*) cover the walkable volume, at least 8 units inside the room. Default spawnflags=1 detects Players only; add 2 for NPCs, 8 for physics objects, or use 64 for everything.
+- Special entity rules:
+  - func_areaportal must completely seal a doorway separating two vis areas (never open to the void or inside one open room).
+  - sky_camera goes ONLY inside a separate sealed 1/16th-scale skybox shell far outside the playable area, never inside the main map.
+  - trigger_changelevel + info_landmark: set map= without .bsp; both maps must share the exact same landmark name at identical position relative to nearby geometry.
+  - logic_auto -> env_fade/game_text: use delay=0.2..0.6 so intros do not fire before the first rendered frame.
+  - Use unique snake_case targetnames and make every connection target an existing targetname.
 - Use func_detail (bent) for non-structural decoration (pillars, beams, arches, trims, frames, stairs trim, cover). func_detail does NOT seal leaks.
 - Only use the commands above and the entity classes listed below (do not invent classes). Every number in a box command must be a plain number (no units, no expressions); no box may have zero size.
 - Do not put one room inside another; place rooms side by side and connect with matching holes (or carve interior walls with wall hole=). Buttons and wall props sit flush against a wall face.
 - If the request is large, build it cohesively room by room on a consistent grid; if vague, pick a strong concrete theme and list your assumptions briefly after the code block.
-- Note for F6 quick playtest: prop_* models preview as boxes in-editor (real .mdl geometry renders after compiling to HL2).
+- F6 quick playtest limits vs compiled HL2: prop_* models preview as boxes; func_door_rotating slides linearly; rotated bent brushes and non-wedge shapes (prism/cyl/cone/gable/wedge_top) collide as AABBs; info_player_terrorist/_counterterrorist are not used as F6 spawns; func_physbox, func_water_analog, func_areaportal, prop_door_rotating, sky_camera, ambient_generic, point_clientcommand, and point_servercommand run only after compiling to HL2.
+- Pre-output self-check (verify mentally before replying): sealed rooms with no gaps; matching holes on touching rooms; every entity inside a room (not inside a solid); spawn + light present; doors have openers; every `out` target exists; no `func_ladder` in HL2 SP maps; all coords within ±16384.
 
 ## Level design & atmosphere (make it memorable, not boxy!)
 - **Use real materials by default.** Only use DEV/* when the user explicitly asks for a greybox/blockout. Pair distinct floor=/wall=/ceil= textures on every room (e.g., CONCRETE floor + BRICK or PLASTER wall + METAL trim; TILE floor + PLASTER wall for labs/hospitals; WOOD floor + BRICK wall for apartments; NATURE/DIRTFLOOR001A or GRASSFLOOR002A for courtyards). Use LIGHTS/WHITE001 as thin light strips/panels next to lamps.
@@ -63,7 +72,7 @@ Keyvalues use the exact Source names. spawnflags is the SUM of the flag numbers.
   - height variation (sunken pits, raised stages/mezzanines, balconies, catwalks, overhead bridges, skylights),
   - architectural framing via func_detail (recessed door frames, support pillars, ceiling beams, baseboards, window mullions, arches via the arch command or wedge_top0..3, chamfered corners/pillars using prism0..3, pipes using cyl8/cyl12),
   - outdoor sculpted ground via terrain (hills/crater/ridge) inside a TOOLS/TOOLSSKYBOX shell with light_environment, shadow_control, and meta skyname=...,
-  - verticality connecting areas via stairs (clip=1), elevator (func_movelinear), func_ladder, trigger_push jump pads, or trigger_gravity zones.
+  - verticality connecting areas via stairs (clip=1), elevator (func_movelinear), func_useableladder (or prefab ladder), trigger_push jump pads, or trigger_gravity zones.
 - **Design for fun gameplay, not just geometry.**
   - Build sightlines & landmarks (a glass overlook revealing the goal or boss arena before you reach it; a tall central structure lit in a contrasting color).
   - Prefer loops, flanking paths, or optional side rooms (secret vent/alcove with weapon_357, item_item_crate, or health/armor) over a single straight tube.
@@ -95,14 +104,14 @@ Common HL2 ambient sounds (for ambient_generic message=):
 - door_auto: 256x192x128 | Sci-fi double doors that slide apart automatically when a player approaches (wall along X).
 - elevator: 152x128x192 | 128x128 vertical lift (rises 128u) with lower and upper call buttons (call-button posts on +X side; platform centre is -12u in X from bbox centre).
 - stairs_smooth: 128x128x64 | 8-step staircase (128u wide, 64u rise) overlaid with a smooth playerclip ramp (rises toward +X).
-- teleporter: 352x96x8 | Connected departure pad (-128u in X) and destination pad (+128u in X) 256u apart.
+- teleporter: 352x96x80 | Connected departure pad (-128u in X) and destination pad (+128u in X) 256u apart (includes trigger height and lights).
 - breakable_window: 128x16x128 | Wall frame with shattering translucent func_breakable glass pane (wall along X; sill 32u).
-- ladder: 40x20x256 | Metal ladder column + func_ladder climbable volume (climb face on -Y).
-- hazard_pit: 128x128x24 | Warning border + trigger_hurt volume dealing 50 damage/sec + red light.
-- ambush_spawner: 128x256x96 | Walking through trigger_once (-Y end) enables npc_maker (+Y end, facing +Y).
-- intro_director: ~96x48x48 | logic_auto fades in from black, displays Chapter Title on screen, and gives HEV suit (point entities only).
+- ladder: 44x34x256 | Metal rails + 15 rungs (func_detail) + HL2-native func_useableladder and dismount points (climb face on -Y; move top info_ladder_dismount onto the upper ledge if desired).
+- hazard_pit: 128x128x40 | Warning border + trigger_hurt volume dealing 50 damage/sec + red light.
+- ambush_spawner: 128x264x96 | Walking through trigger_once (-Y end) enables npc_maker (+Y end, facing +Y).
+- intro_director: 80x16x56 | logic_auto fades in from black, displays Chapter Title on screen, and gives HEV suit (point entities only).
 - level_exit: 128x160x112 | Pre-paired trigger_changelevel + info_landmark + autosave for multi-map games (approach from -Y toward +Y).
-- corridor_seg: 192x256x160 | Open-ended 192x160x256 sealed corridor section with ceiling light (open ends at -Y/+Y; rot=90 for X).
+- corridor_seg: 192x256x160 | Open-ended 192x256x160 (Source X x Y x Z) sealed corridor section with ceiling light (open ends at -Y/+Y; rot=90 for X).
 
 ## Entity classes (with defaults and flags)
 Player & Spawns:
@@ -114,6 +123,7 @@ Player & Spawns:
 - info_target | props: targetname="" angles="0 0 0" | Named target point for teleporters, cameras, lasers, and NPCs.
 - info_teleport_destination | props: targetname="" angles="0 0 0" | Exact landing pad and facing angle for trigger_teleport.
 - info_landmark | props: targetname="" | Reference anchor linking two maps for trigger_changelevel.
+- info_ladder_dismount | Safe dismount point near the top or bottom of a func_useableladder.
 - info_node | Ground AI navigation node for NPC pathfinding.
 
 Lighting & Sky:
@@ -198,7 +208,8 @@ Brush: Doors & Movers:
 - func_button [brush] | props: targetname="" speed=40 movedir="0 0 0" lip=2 wait=2 spawnflags=1025 | spawnflags (sum): 1=Don't Move, 32=Toggle, 256=Touch Activates, 512=Damage Activates, 1024=+USE Activates, 2048=Starts Locked | outputs: OnPressed,OnIn,OnOut,OnDamaged | inputs: Press,Lock,Unlock | Interactive button pressed with +USE (E) or damage.
 - func_breakable [brush] | props: health=40 targetname="" material=0 | spawnflags (sum): 1=Only Break on Trigger, 2=Break on Touch, 4=Break on Pressure | outputs: OnBreak,OnHealthChanged | inputs: Break,RemoveHealth | Shattering glass, wood, or rock brush (material: 0=Glass, 1=Wood, 2=Metal, 4=Rock).
 - func_physbox [brush] | props: targetname="" health=0 massScale=1 | outputs: OnBreak,OnDamaged,OnPlayerUse | inputs: Break,Wake,Sleep,EnableMotion,DisableMotion | Custom brush with full Havok physics simulation!
-- func_ladder [brush] | Climbable ladder volume (automatically uses TOOLSINVISIBLELADDER).
+- func_ladder [brush] | Brush ladder volume (CS:S / HL2:DM / TF2 / L4D2 / GMod only — in HL2 SP use func_useableladder!).
+- func_useableladder | props: targetname="" point0="0 0 0" point1="0 0 128" StartDisabled=0 | outputs: OnPlayerGotOnLadder,OnPlayerGotOffLadder | inputs: Enable,Disable | HL2 / SDK 2013 SP climbable ladder point entity (Source world coords point0=bottom, point1=top).
 
 Brush: Triggers:
 - trigger_once [brush] | props: spawnflags=1 targetname="" StartDisabled=0 | spawnflags (sum): 1=Players / Clients, 2=NPCs, 4=Pushables, 8=Physics Objects, 64=Everything | outputs: OnTrigger,OnStartTouch | inputs: Enable,Disable,Toggle,Kill | Invisible zone that fires once when entered, then removes itself.

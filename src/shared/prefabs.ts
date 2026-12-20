@@ -6,7 +6,6 @@ import {
   defOf,
   Entity,
   GameTemplate,
-  LADDER_MAT,
   MATERIALS,
   SceneData,
   Shape,
@@ -201,18 +200,37 @@ export const PREFABS: PrefabDef[] = [
   },
   {
     id: 'ladder',
-    label: 'Climbable Ladder (256u)',
-    labelRu: 'Лестница для лазания (256u)',
-    desc: 'Metal ladder column + func_ladder climbable volume.',
-    descRu: 'Стойка лестницы + объём func_ladder для вертикального подъёма.',
-    build: () => ({
-      brushes: [
-        mkBrush([-20, 0, -4], [-16, 256, 4], 'METAL/METALWALL001A', 'box', { ent: { classname: 'func_detail', props: {}, outputs: '' } }),
-        mkBrush([16, 0, -4], [20, 256, 4], 'METAL/METALWALL001A', 'box', { ent: { classname: 'func_detail', props: {}, outputs: '' } }),
-        mkBrush([-20, 0, 4], [20, 256, 16], LADDER_MAT, 'box', { ent: { classname: 'func_ladder', props: {}, outputs: '' } })
-      ],
-      entities: []
-    })
+    label: 'Climbable Ladder (256u, HL2)',
+    labelRu: 'Лестница для лазания (256u, HL2)',
+    desc: 'Metal rails + rungs (func_detail) with HL2-native func_useableladder and dismount points.',
+    descRu: 'Стойки и перекладины (func_detail) + func_useableladder и точки схода (работает и в HL2 SP, и в F6).',
+    build: () => {
+      const grp = makeId('lad');
+      const mat = 'METAL/METALWALL001A';
+      const mkDetail = () => ({ classname: 'func_detail', props: {}, outputs: '' });
+      const brushes: Brush[] = [
+        // 36u inner gap so the 32u player hull never snags on the rails.
+        mkBrush([-22, 0, -4], [-18, 256, 4], mat, 'box', { group: grp, ent: mkDetail() }),
+        mkBrush([18, 0, -4], [22, 256, 4], mat, 'box', { group: grp, ent: mkDetail() })
+      ];
+      for (let y = 16; y <= 240; y += 16) {
+        brushes.push(mkBrush([-18, y - 1, -2], [18, y + 1, 2], mat, 'box', { group: grp, ent: mkDetail() }));
+      }
+      return {
+        brushes,
+        entities: [
+          // Climb axis sits 18u in front of the rails (Source -Y / Three +Z) so a 32u player hull clears the rungs cleanly.
+          mkEnt('func_useableladder', [0, 128, 22], {
+            targetname: grp,
+            point0: '0 -22 0',
+            point1: '0 -22 256',
+            StartDisabled: '0'
+          }),
+          mkEnt('info_ladder_dismount', [0, 8, 22]),
+          mkEnt('info_ladder_dismount', [0, 248, 22])
+        ]
+      };
+    }
   },
   {
     id: 'hazard_pit',

@@ -1,4 +1,4 @@
-# SrcCoop Blockout (v0.6.0)
+# SrcCoop Blockout (v0.6.4)
 
 Кооперативный редактор уровней и модов на **Source Engine** с поддержкой совместного маппинга в реальном времени, встроенным FPS-тестером без Steam (`F6`), инструментом среза плоскостью (`Clip Tool`), свободным 3D-вращением брашей, покраской отдельных граней, скульптингом ландшафта Source (`dispinfo`), загрузкой `.fgd` и созданием собственных модов в `steamapps/sourcemods`.
 
@@ -14,6 +14,18 @@ npm run start        # сборка + запуск Electron
 npm run dist         # portable .exe в release/ (с валидной Win32-иконкой assets/icon.ico)
 npm run dist:zip     # чистый .zip архив в release/
 ```
+
+## Что нового в v0.6.4
+
+1. **Рабочие лестницы для Half-Life 2 SP (`func_useableladder` + `info_ladder_dismount`).**
+   - Префаб `ladder` пересобран: две разнесённые металлические стойки (зазор 36u под габарит игрока 32u) + 15 перекладин в единой группе `func_detail`, нативная точечная энтити `func_useableladder` (`point0`/`point1`) и две точки схода `info_ladder_dismount`.
+   - В редакторе ([viewport.ts](src/renderer/viewport.ts)) ось `point0`–`point1` рисуется жёлтой линией с перемычками и автоматически сдвигается/поворачивается/зеркалится вместе с энтити (в том числе при `prefab ladder ... rot=90`).
+   - В `F6` Playtest ([playtest.ts](src/renderer/playtest.ts)) поддержан подъём по `func_useableladder` с любой стороны, прыжок с лестницы на `Space` и плавный выход на верхнюю площадку.
+   - `Check Map` предупреждает о неработающем в HL2 SP браше `func_ladder` и проверяет `point0`/`point1` у `func_useableladder`.
+2. **Несколько глав в моде и подготовка пакета для Workshop (`src/main/main.ts`, `Mod / Game → Maps`).**
+   - Кнопка назначения главы (`Ch 1..15`) для каждой карты: автоматически генерируются `cfg/chapterN.cfg`, `scripts/chapterbackgrounds.txt`, `scripts/titles.txt` и `resource/<slug>_english.txt` / `<slug>_russian.txt` в UTF-16LE с BOM (кириллица в меню Source).
+   - Кнопка **«Пакет Workshop...»** собирает чистую копию мода вне `steamapps/sourcemods` (без `maps_src/`, `.vmf` и логов), создаёт черновик `workshopitem.vdf` (`visibility "2"`) и инструкцию `README_WORKSHOP.txt` для публикации через HL2 Workshop Manager или `steamcmd` (без хранения пароля Steam в редакторе).
+3. **Уточнённый `AI_INSTRUCTIONS.md`.** Исправлены габариты префабов (`teleporter`, `hazard_pit`, `ambush_spawner`, `intro_director`, `corridor_seg`, `ladder`), добавлены `func_useableladder` и `info_ladder_dismount`, уточнены порядок углов `rot="rx ry rz"` (Three.js YXZ), знак `pitch` у света vs `angles`/`movedir`/`pushdir`, формула внутренних стен `room`, правила `func_areaportal`/`sky_camera`/`changelevel`/`info_node`, ограничения `F6` Playtest и чеклист самопроверки. В `scripts/test-tools.ts` добавлены автотесты на лестницу и проверки `checkScene`.
 
 ## Что нового в v0.6.0
 

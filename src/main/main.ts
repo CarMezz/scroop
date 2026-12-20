@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron';
 import { ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir, networkInterfaces } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -33,11 +33,13 @@ import type {
   GameTemplate,
   HostInfo,
   Preset,
+  ProjectChapterEntry,
   ProjectInfo,
   ProjectMapEntry,
   ResolveResult,
   SteamGame,
-  V3
+  V3,
+  WorkshopPackageResult
 } from '../shared/types';
 
 // ---------- window ----------
@@ -176,19 +178,279 @@ async function pickGameFolder(win: BrowserWindow | null): Promise<ResolveResult 
 
 const mapSlug = (n: string): string => n.toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/^_+|_+$/g, '') || 'srcoop_map';
 
-function writeChapterConfigs(gameDir: string, startMap: string, menuBgMap?: string): void {
+function writeUtf16LeBom(filePath: string, text: string): void {
+  const bom = Buffer.from([0xff, 0xfe]);
+  writeFileSync(filePath, Buffer.concat([bom, Buffer.from(text, 'utf16le')]));
+}
+
+function readModMeta(gameDir: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(readFileSync(join(gameDir, 'srcoop.project.json'), 'utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function readModChapters(gameDir: string): ProjectChapterEntry[] {
+  const meta = readModMeta(gameDir);
+  const titleMap =
+    meta.chapterTitles && typeof meta.chapterTitles === 'object'
+      ? (meta.chapterTitles as Record<string, string>)
+      : {};
+  const cfgDir = join(gameDir, 'cfg');
+  const out: ProjectChapterEntry[] = [];
+  try {
+    for (const f of readdirSync(cfgDir)) {
+      const m = /^chapter(\d+)\.cfg$/i.exec(f);
+      if (!m) continue;
+      const num = Number(m[1]);
+      if (!Number.isInteger(num) || num < 1 || num > 32) continue;
+      const txt = readFileSync(join(cfgDir, f), 'utf8');
+      const mm = txt.match(/^\s*map\s+([a-z0-9_\-]+)/im);
+      if (!mm?.[1]) continue;
+      const title = typeof titleMap[String(num)] === 'string' ? titleMap[String(num)] : undefined;
+      out.push({ num, map: mm[1].toLowerCase(), ...(title ? { title } : {}) });
+    }
+  } catch {
+    /* no cfg dir yet */
+  }
+  return out.sort((a, b) => a.num - b.num);
+}
+
+function escKv(s: string): string {
+  return s.replace(/["\r\n]/g, '').trim();
+}
+
+function writeModChapterFiles(
+  gameDir: string,
+  modTitle: string,
+  slug: string,
+  chapters: ProjectChapterEntry[],
+  menuBgMap?: string
+): void {
   const cfgDir = join(gameDir, 'cfg');
   const scriptsDir = join(gameDir, 'scripts');
+  const resDir = join(gameDir, 'resource');
   mkdirSync(cfgDir, { recursive: true });
   mkdirSync(scriptsDir, { recursive: true });
-  writeFileSync(join(cfgDir, 'chapter1.cfg'), `map ${startMap}\n`, 'utf8');
-  if (menuBgMap) {
+  mkdirSync(resDir, { recursive: true });
+
+  const sorted = [...chapters].sort((a, b) => a.num - b.num);
+  for (const ch of sorted) {
+    writeFileSync(join(cfgDir, `chapter${ch.num}.cfg`), `map ${ch.map}\n`, 'utf8');
+  }
+
+  const bgFallback = menuBgMap || sorted[0]?.map || '';
+  if (bgFallback) {
+    const bgRows = sorted.length
+      ? sorted.map((c) => `\t${c.num}\t"${c.num === 1 && menuBgMap ? menuBgMap : c.map}"`).join('\n')
+      : `\t1\t"${bgFallback}"`;
+    const menuRows = `\t1\t"${bgFallback}"`;
     writeFileSync(
       join(scriptsDir, 'chapterbackgrounds.txt'),
-      `"chapters"\n{\n\t1\t"${menuBgMap}"\n}\n"BackgroundMaps"\n{\n\t1\t"${menuBgMap}"\n}\n`,
+      `"chapters"\n{\n${bgRows}\n}\n"BackgroundMaps"\n{\n${menuRows}\n}\n`,
       'utf8'
     );
   }
+
+  const cleanSlug = mapSlug(slug);
+  const titleLines = sorted
+    .map(
+      (c) =>
+        `CHAPTER${c.num}_TITLE\n{\n\t#${cleanSlug}_Chapter${c.num}_Title\n}\n`
+    )
+    .join('\n');
+  if (titleLines) {
+    const header = `$position -1 0.42\n$effect 2\n$color 255 220 140\n$color2 255 255 255\n$fadein 0.04\n$fadeout 0.8\n$holdtime 3.5\n$fxtime 0.25\n\n`;
+    writeFileSync(join(scriptsDir, 'titles.txt'), header + titleLines, 'utf8');
+  }
+
+  const buildTokens = (langLabel: string, fallbackPrefix: string): string => {
+    const toks: string[] = [`\t\t"${cleanSlug}_GameTitle"\t"${escKv(modTitle)}"`];
+    for (const c of sorted) {
+      const label = escKv(c.title || `${fallbackPrefix} ${c.num}: ${c.map}`);
+      toks.push(`\t\t"${cleanSlug}_Chapter${c.num}_Title"\t"${label}"`);
+      toks.push(`\t\t"HL2_Chapter${c.num}_Title"\t"${label}"`);
+    }
+    return `"lang"\n{\n\t"Language" "${langLabel}"\n\t"Tokens"\n\t{\n${toks.join('\n')}\n\t}\n}\n`;
+  };
+  writeUtf16LeBom(join(resDir, `${cleanSlug}_english.txt`), buildTokens('English', 'Chapter'));
+  writeUtf16LeBom(join(resDir, `${cleanSlug}_russian.txt`), buildTokens('Russian', 'Глава'));
+
+  const metaPath = join(gameDir, 'srcoop.project.json');
+  if (existsSync(metaPath)) {
+    const meta = readModMeta(gameDir);
+    const chapterTitles: Record<string, string> = {};
+    for (const c of sorted) if (c.title) chapterTitles[String(c.num)] = c.title;
+    const ch1 = sorted.find((c) => c.num === 1);
+    writeFileSync(
+      metaPath,
+      JSON.stringify(
+        {
+          ...meta,
+          ...(ch1 ? { startMap: ch1.map } : {}),
+          ...(bgFallback ? { menuBgMap: bgFallback } : {}),
+          chapterTitles
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+  }
+}
+
+function writeChapterConfigs(gameDir: string, startMap: string, menuBgMap?: string, chapterTitle?: string): void {
+  const slug = basename(gameDir);
+  let title = slug;
+  try {
+    const gi = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
+    const m = gi.match(/^\s*game\s+"([^"]+)"/im);
+    if (m?.[1]) title = m[1];
+  } catch {
+    /* ignore */
+  }
+  const existing = readModChapters(gameDir).filter((c) => c.num !== 1);
+  const ch1: ProjectChapterEntry = {
+    num: 1,
+    map: startMap,
+    ...(chapterTitle ? { title: escKv(chapterTitle) } : {})
+  };
+  writeModChapterFiles(gameDir, title, slug, [ch1, ...existing], menuBgMap);
+}
+
+function setProjectChapter(name: string, chapterNum: number, chapterTitle?: string, alsoMenuBg = false): ProjectInfo | null {
+  const s = loadSettings();
+  if (!s.gameDir || !existsSync(join(s.gameDir, 'gameinfo.txt'))) return null;
+  const gameDir = s.gameDir;
+  const slug = basename(gameDir);
+  const num = Math.floor(Number(chapterNum));
+  if (!Number.isInteger(num) || num < 0 || num > 15) return getProjectInfo();
+
+  const mapName = mapSlug(name);
+  let title = slug;
+  try {
+    const gi = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
+    const m = gi.match(/^\s*game\s+"([^"]+)"/im);
+    if (m?.[1]) title = m[1];
+  } catch {
+    /* ignore */
+  }
+
+  let chapters = readModChapters(gameDir);
+  if (num === 0) {
+    chapters = chapters.filter((c) => c.map !== mapName);
+    try {
+      for (const f of readdirSync(join(gameDir, 'cfg'))) {
+        const m = /^chapter(\d+)\.cfg$/i.exec(f);
+        if (!m) continue;
+        const n = Number(m[1]);
+        if (!chapters.some((c) => c.num === n)) {
+          try {
+            rmSync(join(gameDir, 'cfg', f));
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    } catch {
+      /* no cfg dir */
+    }
+  } else {
+    chapters = chapters.filter((c) => c.num !== num);
+    chapters.push({ num, map: mapName, ...(chapterTitle?.trim() ? { title: escKv(chapterTitle) } : {}) });
+  }
+  writeModChapterFiles(gameDir, title, slug, chapters, alsoMenuBg ? mapName : undefined);
+  return getProjectInfo();
+}
+
+function copyModForRelease(srcDir: string, dstDir: string): number {
+  let count = 0;
+  mkdirSync(dstDir, { recursive: true });
+  for (const ent of readdirSync(srcDir, { withFileTypes: true })) {
+    const low = ent.name.toLowerCase();
+    if (ent.isDirectory()) {
+      if (low === 'maps_src') continue;
+      count += copyModForRelease(join(srcDir, ent.name), join(dstDir, ent.name));
+      continue;
+    }
+    if (!ent.isFile()) continue;
+    if (low === 'srcoop.project.json' || /\.(vmf|vmx|log|lin|pts|bak|srcoop\.json)$/i.test(low)) continue;
+    copyFileSync(join(srcDir, ent.name), join(dstDir, ent.name));
+    count++;
+  }
+  return count;
+}
+
+async function prepareWorkshopPackage(win: BrowserWindow | null): Promise<WorkshopPackageResult> {
+  const s = loadSettings();
+  if (!s.gameDir || !existsSync(join(s.gameDir, 'gameinfo.txt'))) {
+    return { ok: false, notes: ['No active mod with gameinfo.txt is selected.'] };
+  }
+  const gameDir = s.gameDir;
+  const slug = basename(gameDir);
+  const gi = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
+  const title = gi.match(/^\s*game\s+"([^"]+)"/im)?.[1] ?? slug;
+  const appId = parseSteamAppId(gi) ?? 220;
+
+  const opts: Electron.OpenDialogOptions = {
+    title: 'Pick output folder for Workshop / release package (not inside sourcemods)',
+    defaultPath: dirname(dirname(gameDir)),
+    properties: ['openDirectory', 'createDirectory']
+  };
+  const picked = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+  if (win && !win.isDestroyed()) {
+    win.focus();
+    win.webContents.focus();
+  }
+  if (picked.canceled || !picked.filePaths.length) return { ok: false, notes: ['Cancelled.'] };
+
+  const chosen = picked.filePaths[0];
+  if (/sourcemods([\\/]|$)/i.test(chosen)) {
+    return { ok: false, notes: ['Pick a folder outside steamapps/sourcemods so Steam does not detect a duplicate mod.'] };
+  }
+  const outDir = join(chosen, `${slug}_workshop`);
+  const contentDir = join(outDir, 'content');
+  if (existsSync(contentDir)) rmSync(contentDir, { recursive: true, force: true });
+  const filesCopied = copyModForRelease(gameDir, contentDir);
+
+  const vdf =
+    `"workshopitem"\n{\n` +
+    `\t"appid"\t\t"${appId}"\n` +
+    `\t"publishedfileid"\t"0"\n` +
+    `\t"contentfolder"\t"${contentDir.replace(/\\/g, '\\\\')}"\n` +
+    `\t"previewfile"\t"${join(outDir, 'preview.png').replace(/\\/g, '\\\\')}"\n` +
+    `\t"visibility"\t"2"\n` +
+    `\t"title"\t\t"${escKv(title)}"\n` +
+    `\t"description"\t"Built with SrcCoop Blockout"\n` +
+    `\t"changenote"\t"Initial release"\n}\n`;
+  writeFileSync(join(outDir, 'workshopitem.vdf'), vdf, 'utf8');
+
+  const readme =
+    `=== ${title} — Workshop / Release Package ===\n\n` +
+    `Clean mod files (without maps_src / VMF / logs): ${contentDir}\n` +
+    `Files copied: ${filesCopied}\n\n` +
+    `Before publishing:\n` +
+    `1. Add a 512x512+ preview image at: ${join(outDir, 'preview.png')}\n` +
+    `2. Check maps/*.bsp and resource/${slug}_*.txt are up to date.\n\n` +
+    `Option A — Half-Life 2 (20th Anniversary) in-game Workshop Manager:\n` +
+    `  1) Launch HL2, open console (~) and run: sv_cheats 1; developer 1; workshop_open_manager\n` +
+    `  2) Click New Item -> choose Campaign (for maps/chapters) or Content, fill title/preview, point to content/.\n\n` +
+    `Option B — SteamCMD (uses your own Steam account & Steam Guard, no password stored in editor):\n` +
+    `  steamcmd +login YOUR_STEAM_LOGIN +workshop_build_item "${join(outDir, 'workshopitem.vdf')}" +quit\n\n` +
+    `Note: visibility is set to "2" (hidden draft) in workshopitem.vdf so you can verify before making it public.\n`;
+  writeFileSync(join(outDir, 'README_WORKSHOP.txt'), readme, 'utf8');
+
+  return {
+    ok: true,
+    outDir,
+    filesCopied,
+    notes: [
+      `Prepared clean package (${filesCopied} files) in: ${outDir}`,
+      `Generated workshopitem.vdf (hidden draft, AppId ${appId}) and README_WORKSHOP.txt.`
+    ]
+  };
 }
 
 function hasClientDll(binDir: string): boolean {
@@ -416,15 +678,23 @@ function getProjectInfo(): ProjectInfo | null {
     /* no maps yet */
   }
 
+  const chapters = readModChapters(gameDir);
+  const byMap = new Map<string, ProjectChapterEntry>();
+  for (const ch of chapters) if (!byMap.has(ch.map)) byMap.set(ch.map, ch);
+
   const maps: ProjectMapEntry[] = [...mapSet.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([name, info]) => ({
-      name,
-      hasJson: info.hasJson,
-      hasBsp: info.hasBsp,
-      isStart: name === startMap,
-      isMenuBg: name === menuBgMap
-    }));
+    .map(([name, info]) => {
+      const ch = byMap.get(name);
+      return {
+        name,
+        hasJson: info.hasJson,
+        hasBsp: info.hasBsp,
+        isStart: name === startMap,
+        isMenuBg: name === menuBgMap,
+        ...(ch ? { chapter: ch.num, ...(ch.title ? { chapterTitle: ch.title } : {}) } : {})
+      };
+    });
 
   let customMaterials: CustomMatInfo[] = [];
   try {
@@ -434,7 +704,7 @@ function getProjectInfo(): ProjectInfo | null {
     /* none yet */
   }
 
-  return { gameDir, title, slug, startMap, menuBgMap, maps, customMaterials };
+  return { gameDir, title, slug, startMap, menuBgMap, maps, chapters, customMaterials };
 }
 
 function createCustomMaterial(req: CustomMatRequest): CustomMatInfo {
@@ -869,6 +1139,10 @@ function registerIpc(): void {
     writeChapterConfigs(s.gameDir, slug, alsoMenuBg ? slug : undefined);
     return getProjectInfo();
   });
+  ipcMain.handle('project:set-chapter', (_e, name: string, chapterNum: number, chapterTitle?: string, alsoMenuBg?: boolean): ProjectInfo | null =>
+    setProjectChapter(name, chapterNum, chapterTitle, alsoMenuBg)
+  );
+  ipcMain.handle('project:workshop-pack', (e) => prepareWorkshopPackage(winOf(e.sender)));
   ipcMain.handle('project:create-mat', (_e, req: CustomMatRequest) => createCustomMaterial(req));
   ipcMain.handle('project:launch-menu', (e) => {
     const s = loadSettings();

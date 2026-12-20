@@ -15,6 +15,9 @@ const api: ElectronApi = {
   openProjectMap: (name) => ipcRenderer.invoke('project:open-map', name),
   saveProjectMap: (name, content) => ipcRenderer.invoke('project:save-map', name, content),
   setProjectStartMap: (name, alsoMenuBg) => ipcRenderer.invoke('project:set-start', name, alsoMenuBg),
+  setProjectChapter: (name, chapterNum, chapterTitle, alsoMenuBg) =>
+    ipcRenderer.invoke('project:set-chapter', name, chapterNum, chapterTitle, alsoMenuBg),
+  prepareWorkshopPackage: () => ipcRenderer.invoke('project:workshop-pack'),
   createCustomMaterial: (req) => ipcRenderer.invoke('project:create-mat', req),
   launchModMenu: () => ipcRenderer.invoke('project:launch-menu'),
   compile: (req) => ipcRenderer.invoke('compile', req),

@@ -23,7 +23,7 @@
 import { parseConnections } from './check';
 import { DispPreset, makeDisplacement, rotateShape } from './geometry';
 import { appendRow, formatRow } from './logicgraph';
-import { archParts, boundsOf, HollowMode, Part, rotateBox90, stairsParts, stairsRampShape } from './ops';
+import { archParts, boundsOf, HollowMode, Part, rotateBox90, stairsParts, stairsRampShape, transformEntPoints } from './ops';
 import { PREFABS } from './prefabs';
 import { normalizeScene } from './scene';
 import {
@@ -605,7 +605,11 @@ export function parseTextMap(raw: string): TextMapResult {
       }
       for (const e of built.entities) {
         const rp = steps ? rotateBox90(e.pos, [0, 0, 0], [cx, cz], steps).pos : e.pos;
-        const props = steps ? rotateEntDirProps(e.props, steps) : e.props;
+        const baseProps = steps ? rotateEntDirProps(e.props, steps) : e.props;
+        const props = transformEntPoints(baseProps, (pt) => {
+          const r = steps ? rotateBox90(pt, [0, 0, 0], [cx, cz], steps).pos : pt;
+          return [r[0] + dx, r[1] + dy, r[2] + dz];
+        });
         entities.push({ ...e, id: nid('e'), pos: [rp[0] + dx, rp[1] + dy, rp[2] + dz], props });
       }
       last = null;

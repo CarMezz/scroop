@@ -124,6 +124,7 @@ const DICT: Record<string, [string, string]> = {
   'st.create': ['Create Mod', 'Создать мод'],
   'st.savecur': ['Save Current to Mod', 'Сохранить карту в мод'],
   'st.runmenu': ['Run Mod Menu', 'Запустить меню мода'],
+  'st.workshop': ['Workshop Pack...', 'Пакет Workshop...'],
   'st.switch': ['Switch Game...', 'Сменить игру...'],
   'st.addmap': ['Add map to mod:', 'Добавить карту в мод:'],
   'st.mkmap': ['Create Map', 'Создать'],

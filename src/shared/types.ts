@@ -250,6 +250,10 @@ export const ENTITY_DEFS: Record<string, EntityDef> = {
     brush: false, shape: 'box', color: 0x48cae4, props: { targetname: '' },
     category: 'Player & Spawns', desc: 'Reference anchor linking two maps for trigger_changelevel.'
   },
+  info_ladder_dismount: {
+    brush: false, shape: 'box', color: 0xd4a373, props: {},
+    category: 'Player & Spawns', desc: 'Safe dismount point near the top or bottom of a func_useableladder.'
+  },
   info_node: {
     brush: false, shape: 'sphere', color: 0x90be6d, props: {},
     category: 'Player & Spawns', desc: 'Ground AI navigation node for NPC pathfinding.'
@@ -596,7 +600,14 @@ export const ENTITY_DEFS: Record<string, EntityDef> = {
   },
   func_ladder: {
     brush: true, shape: 'box', color: 0xbf9b6f, props: {},
-    category: 'Brush: Doors & Movers', desc: 'Climbable ladder volume (automatically uses TOOLSINVISIBLELADDER).'
+    category: 'Brush: Doors & Movers', desc: 'Brush ladder volume (CS:S / HL2:DM / TF2 / L4D2 / GMod only — in HL2 SP use func_useableladder).'
+  },
+  func_useableladder: {
+    brush: false, shape: 'box', color: 0xd9a05b,
+    props: { targetname: '', point0: '0 0 0', point1: '0 0 128', StartDisabled: '0' },
+    category: 'Brush: Doors & Movers', desc: 'HL2 / SDK 2013 SP climbable ladder point entity (Source world coords point0=bottom, point1=top).',
+    inputs: ['Enable', 'Disable'],
+    outputs: ['OnPlayerGotOnLadder', 'OnPlayerGotOffLadder']
   },
 
   // --- Brush: Triggers ---
@@ -805,6 +816,14 @@ export interface ProjectMapEntry {
   hasBsp: boolean;
   isStart: boolean;
   isMenuBg: boolean;
+  chapter?: number;
+  chapterTitle?: string;
+}
+
+export interface ProjectChapterEntry {
+  num: number;
+  map: string;
+  title?: string;
 }
 
 export interface CustomMatInfo {
@@ -821,7 +840,15 @@ export interface ProjectInfo {
   startMap: string;
   menuBgMap: string;
   maps: ProjectMapEntry[];
+  chapters: ProjectChapterEntry[];
   customMaterials: CustomMatInfo[];
+}
+
+export interface WorkshopPackageResult {
+  ok: boolean;
+  outDir?: string;
+  filesCopied?: number;
+  notes: string[];
 }
 
 export interface CustomMatRequest {
@@ -878,6 +905,8 @@ export interface ElectronApi {
   openProjectMap(name: string): Promise<FileResult | null>;
   saveProjectMap(name: string, content: string): Promise<string | null>;
   setProjectStartMap(name: string, alsoMenuBg: boolean): Promise<ProjectInfo | null>;
+  setProjectChapter?(name: string, chapterNum: number, chapterTitle?: string, alsoMenuBg?: boolean): Promise<ProjectInfo | null>;
+  prepareWorkshopPackage?(): Promise<WorkshopPackageResult>;
   createCustomMaterial(req: CustomMatRequest): Promise<CustomMatInfo>;
   launchModMenu(): Promise<boolean>;
   compile(req: CompileRequest): Promise<CompileResult>;
