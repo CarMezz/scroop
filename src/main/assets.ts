@@ -291,3 +291,58 @@ export class AssetStore {
     return this.readFile(`sound/${norm(path)}`, 12 * 1024 * 1024);
   }
 }
+
+/**
+ * Reads a single text resource (e.g. `resource/clientscheme.res`, `scripts/hudlayout.res`)
+ * from base-game search paths (skipping the mod dir itself so we patch donor files cleanly).
+ */
+export function readDonorResource(gameDir: string, engineRoots: string[], rel: string): string | null {
+  const target = norm(rel).replace(/^\/+/, '').toLowerCase();
+  let text: string | null = null;
+  try {
+    text = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
+  } catch {
+    /* mod without gameinfo */
+  }
+  const paths = resolveSearchPaths(text, gameDir, engineRoots);
+  for (let i = 1; i < paths.length; i++) {
+    const sp = paths[i];
+    if (sp.kind === 'dir') {
+      const full = join(sp.path, target);
+      if (existsSync(full)) {
+        try {
+          return readFileSync(full, 'utf8');
+        } catch {
+          continue;
+        }
+      }
+      // Case-insensitive fallback for Linux
+      if (process.platform !== 'win32') {
+        try {
+          let cur = sp.path;
+          let ok = true;
+          for (const seg of target.split('/')) {
+            const hit = readdirSync(cur).find((e) => e.toLowerCase() === seg);
+            if (!hit) {
+              ok = false;
+              break;
+            }
+            cur = join(cur, hit);
+          }
+          if (ok && existsSync(cur)) return readFileSync(cur, 'utf8');
+        } catch {
+          /* continue */
+        }
+      }
+    } else if (sp.kind === 'vpk') {
+      try {
+        const v = new VpkArchive(sp.path, (p) => p === target);
+        const buf = v.read(target, 4 * 1024 * 1024);
+        if (buf) return buf.toString('utf8');
+      } catch {
+        continue;
+      }
+    }
+  }
+  return null;
+}

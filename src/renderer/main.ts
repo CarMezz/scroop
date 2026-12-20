@@ -38,6 +38,7 @@ import { exportVmf } from '../shared/vmfExporter';
 import { importVmf } from '../shared/vmfImporter';
 import { Collab } from './collab';
 import { initGraphView } from './graphview';
+import { initGuiStudio } from './guistudio';
 import { initLibrary } from './library';
 import { initTextModal } from './textmodal';
 import { PlaytestAssets, PlaytestSession } from './playtest';
@@ -66,7 +67,13 @@ const playtest = new PlaytestSession({
   fadeEl: $('pt-fade'),
   dmgEl: $('pt-dmg'),
   exitBtn: $('pt-exit'),
-  launchRealBtn: $('pt-real-hl2')
+  launchRealBtn: $('pt-real-hl2'),
+  crossEl: $('pt-cross'),
+  dialogEl: $('pt-dialog'),
+  hudHealthEl: $('pt-hud-hp'),
+  hudSuitEl: $('pt-hud-suit'),
+  hudAmmoEl: $('pt-hud-ammo'),
+  hudPowerEl: $('pt-hud-power')
 });
 playtest.onLaunchReal = () => {
   playtest.stop();
@@ -652,6 +659,20 @@ async function compile(runOnly = false): Promise<void> {
 
 const graphView = initGraphView(vp, openModal, () => refresh(true));
 const library = initLibrary(vp, openModal, () => refresh(true));
+const guiStudio = initGuiStudio(vp, openModal, {
+  onApply: (cfg) => playtest.setGuiConfig(cfg),
+  onTestDialog: (card, cfg) => {
+    vp.releaseInputLock();
+    playtest.setGuiConfig(cfg);
+    const cmap = new Map(customMats.map((m) => [m.material.toUpperCase(), m.color]));
+    playtest.start(vp.getScene(), cmap, makePlaytestAssets(), card);
+  },
+  onLog: (msg) => {
+    log(msg);
+    showConsole();
+  }
+});
+playtest.setGuiConfig(guiStudio.getConfig());
 const textModal = initTextModal(vp, (msg) => {
   if (msg) {
     log(msg);
@@ -765,6 +786,7 @@ const actions: Record<string, () => void> = {
   palette: () => openPalette(),
   graph: () => graphView.open(),
   srctext: () => textModal.open(),
+  gui: () => guiStudio.open(),
   library: () => library.open(),
   net: () => void openNet(),
   settings: () => void openSettings(),
@@ -1071,6 +1093,7 @@ function buildPaletteCommands(): PaletteCmd[] {
     { title: ru ? 'Локальные снимки (История)' : 'Local History Snapshots', cat: 'File', run: actions.snapshots },
     { title: ru ? 'Граф логики (F7)' : 'Logic Graph (F7)', cat: 'View', run: () => graphView.open() },
     { title: ru ? 'SrcText: импорт / экспорт (Ctrl+J)' : 'SrcText: Import / Export (Ctrl+J)', cat: 'Map', run: () => textModal.open() },
+    { title: ru ? 'Студия GUI для Source (Меню / Тема / HUD / Диалоги)' : 'Source GUI Studio (Menu / Theme / HUD / Dialogs)', cat: 'Mod', run: () => guiStudio.open() },
     { title: ru ? 'Копировать выделение как SrcText' : 'Copy Selection as SrcText', cat: 'Edit', run: () => void textModal.copySelection() },
     { title: ru ? 'Копировать карту как SrcText' : 'Copy Map as SrcText', cat: 'Edit', run: () => void textModal.copyMap() },
     { title: ru ? 'Библиотека ассетов (F8)' : 'Asset Library (F8)', cat: 'View', run: () => library.open() },
@@ -2985,4 +3008,9 @@ async function init(): Promise<void> {
   }
   refresh(true);
 }
+window.addEventListener('beforeunload', (e) => {
+  if (!dirty) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 void init();

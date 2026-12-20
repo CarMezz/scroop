@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { ModelMeshData } from '../shared/assettypes';
 import { buildThreeModelGroup, computeBrushFaceUv } from './viewport/textures';
+import { GuiDialogCard, ModGuiConfig, parseSourceCoord } from '../shared/gui';
 import { parseConnections } from '../shared/check';
 import { aabbIntersectsConvex, convexSurfaceY } from '../shared/collision';
 import { dispSide, sampleDisplacement, Solid, solidFor, solidForBrush, worldSolidForBrush } from '../shared/geometry';
@@ -324,6 +325,12 @@ export interface PlaytestDom {
   dmgEl: HTMLElement;
   exitBtn: HTMLElement;
   launchRealBtn?: HTMLElement;
+  crossEl?: HTMLElement;
+  dialogEl?: HTMLElement;
+  hudHealthEl?: HTMLElement;
+  hudSuitEl?: HTMLElement;
+  hudAmmoEl?: HTMLElement;
+  hudPowerEl?: HTMLElement;
 }
 
 export class PlaytestSession {
@@ -333,6 +340,10 @@ export class PlaytestSession {
   active = false;
 
   private dom: PlaytestDom;
+  private gui: ModGuiConfig | null = null;
+  private activeDialog: GuiDialogCard | null = null;
+  private dlgElapsed = 0;
+  private dlgTextEl: HTMLElement | null = null;
   private renderer: THREE.WebGLRenderer | null = null;
   private scene = new THREE.Scene();
   private skyScene: THREE.Scene | null = null;
@@ -395,7 +406,125 @@ export class PlaytestSession {
     this.dom.launchRealBtn?.addEventListener('click', () => this.onLaunchReal());
   }
 
-  start(data: SceneData, customMatColors?: Map<string, string>, assets?: PlaytestAssets): void {
+  setGuiConfig(gui: ModGuiConfig | null): void {
+    this.gui = gui;
+    this.applyGuiTheme();
+  }
+
+  private applyGuiTheme(): void {
+    const ov = this.dom.overlay;
+    if (!this.gui) {
+      if (this.dom.hudHealthEl) this.dom.hudHealthEl.hidden = true;
+      if (this.dom.hudSuitEl) this.dom.hudSuitEl.hidden = true;
+      if (this.dom.hudAmmoEl) this.dom.hudAmmoEl.hidden = true;
+      if (this.dom.hudPowerEl) this.dom.hudPowerEl.hidden = true;
+      this.dom.hudStats.hidden = false;
+      this.dom.crossEl?.classList.remove('cross-dot', 'cross-cross', 'cross-brackets');
+      return;
+    }
+    const th = this.gui.theme;
+    ov.style.setProperty('--pt-accent', th.accent);
+    ov.style.setProperty('--pt-fg', th.fg);
+    ov.style.setProperty('--pt-panel', `${th.panelBg}cc`);
+    ov.style.setProperty('--pt-btn-bg', th.buttonBg);
+    ov.style.setProperty('--pt-btn-hover', th.buttonHoverBg);
+    ov.style.setProperty('--pt-danger', th.danger);
+    ov.style.setProperty('--pt-font', `${th.fontFamily}, sans-serif`);
+    ov.style.setProperty('--pt-hud-size', `${th.hudFontSize}px`);
+    ov.style.setProperty('--pt-cross-color', th.crosshairColor);
+    if (this.dom.crossEl) {
+      this.dom.crossEl.classList.remove('cross-dot', 'cross-cross', 'cross-brackets');
+      this.dom.crossEl.classList.add(`cross-${th.crosshairStyle}`);
+    }
+    const placeBox = (el: HTMLElement | undefined, id: string): void => {
+      if (!el) return;
+      const p = this.gui!.hud.find((h) => h.id === id);
+      if (!p || !p.visible) {
+        el.hidden = true;
+        return;
+      }
+      el.hidden = false;
+      el.style.left = `${(parseSourceCoord(p.xpos, 640) / 640) * 100}%`;
+      el.style.top = `${(parseSourceCoord(p.ypos, 480) / 480) * 100}%`;
+      el.style.width = `${(p.wide / 640) * 100}%`;
+      el.style.height = `${(p.tall / 480) * 100}%`;
+    };
+    const hasCustomBoxes = !!(this.dom.hudHealthEl && this.dom.hudSuitEl);
+    if (hasCustomBoxes) {
+      placeBox(this.dom.hudHealthEl, 'HudHealth');
+      placeBox(this.dom.hudSuitEl, 'HudSuit');
+      placeBox(this.dom.hudAmmoEl, 'HudAmmo');
+      placeBox(this.dom.hudPowerEl, 'HudSuitPower');
+      this.dom.hudStats.hidden = true;
+    }
+  }
+
+  showDialog(card: GuiDialogCard): void {
+    const el = this.dom.dialogEl;
+    if (!el) {
+      this.showBanner(`${card.speaker}: ${card.text}`, card.holdTime);
+      return;
+    }
+    this.activeDialog = card;
+    this.dlgElapsed = 0;
+    if (document.pointerLockElement === this.dom.canvas) document.exitPointerLock?.();
+    el.className = `pos-${card.position}`;
+    el.style.borderColor = card.accentColor ?? this.gui?.theme.accent ?? '#ffcc33';
+    el.replaceChildren();
+    if (card.portraitDataUrl) {
+      const img = document.createElement('img');
+      img.src = card.portraitDataUrl;
+      img.className = 'pt-dlg-portrait';
+      img.style.borderColor = card.accentColor ?? this.gui?.theme.accent ?? '#ffcc33';
+      el.append(img);
+    }
+    const body = document.createElement('div');
+    body.className = 'pt-dlg-body';
+    const spk = document.createElement('div');
+    spk.className = 'pt-dlg-speaker';
+    spk.textContent = card.speaker || 'NPC';
+    spk.style.color = card.accentColor ?? this.gui?.theme.accent ?? '#ffcc33';
+    const txt = document.createElement('div');
+    txt.className = 'pt-dlg-text';
+    txt.textContent = card.typewriter ? '' : card.text;
+    this.dlgTextEl = txt;
+    body.append(spk, txt);
+    const chWrap = document.createElement('div');
+    chWrap.className = 'pt-dlg-choices';
+    const list = card.choices.length ? card.choices : [{ label: 'Continue [ESC]', target: '' }];
+    list.forEach((c, idx) => {
+      const b = document.createElement('button');
+      b.className = 'pt-dlg-choice';
+      b.textContent = card.choices.length ? `${idx + 1}. ${c.label}` : c.label;
+      b.addEventListener('click', () => this.pickDialogChoice(idx));
+      chWrap.append(b);
+    });
+    body.append(chWrap);
+    el.append(body);
+    el.hidden = false;
+  }
+
+  private pickDialogChoice(idx: number): void {
+    const card = this.activeDialog;
+    if (!card) return;
+    const ch = card.choices[idx];
+    this.closeDialog(true);
+    if (ch?.target) {
+      this.ioQueue.push({ at: this.simTime, target: ch.target, input: 'Trigger', param: '' });
+    }
+  }
+
+  private closeDialog(relock = false): void {
+    this.activeDialog = null;
+    this.dlgTextEl = null;
+    if (this.dom.dialogEl) {
+      this.dom.dialogEl.hidden = true;
+      this.dom.dialogEl.replaceChildren();
+    }
+    if (relock && this.active) this.dom.canvas.requestPointerLock?.();
+  }
+
+  start(data: SceneData, customMatColors?: Map<string, string>, assets?: PlaytestAssets, initialDialog?: GuiDialogCard): void {
     this.stop();
     const token = ++this.runToken;
     this.active = true;
@@ -406,6 +535,8 @@ export class PlaytestSession {
       this.audioCtx = null;
     }
     this.dom.overlay.hidden = false;
+    this.applyGuiTheme();
+    this.closeDialog(false);
     this.dom.hudBanner.textContent = '';
     this.dom.hudPrompt.textContent = '';
     this.dom.fadeEl.style.opacity = '0';
@@ -1075,7 +1206,8 @@ export class PlaytestSession {
     this.bindInput();
     this.lastT = performance.now();
     this.raf = requestAnimationFrame(this.loop);
-    this.dom.canvas.requestPointerLock?.();
+    if (initialDialog) this.showDialog(initialDialog);
+    else this.dom.canvas.requestPointerLock?.();
   }
 
   stop(): void {
@@ -1122,6 +1254,7 @@ export class PlaytestSession {
       this.renderer.dispose();
       this.renderer = null;
     }
+    this.closeDialog(false);
     this.dom.overlay.hidden = true;
     this.onExit();
   }
@@ -1182,6 +1315,7 @@ export class PlaytestSession {
     this.on(window, 'resize', () => this.resize());
     this.on(this.dom.canvas, 'pointerdown', ((e: PointerEvent) => {
       if (this.audioCtx?.state === 'suspended') void this.audioCtx.resume().catch(() => {});
+      if (this.activeDialog) return;
       if (document.pointerLockElement !== this.dom.canvas) {
         this.dom.canvas.requestPointerLock?.();
         return;
@@ -1195,6 +1329,22 @@ export class PlaytestSession {
     }) as EventListener);
     this.on(window, 'keydown', ((e: KeyboardEvent) => {
       if (!this.active) return;
+      if (this.activeDialog) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          this.closeDialog(true);
+          return;
+        }
+        const m = /^Digit([1-4])$/.exec(e.code);
+        if (m) {
+          const idx = Number(m[1]) - 1;
+          if (idx < Math.max(1, this.activeDialog.choices.length)) {
+            e.preventDefault();
+            this.pickDialogChoice(idx);
+          }
+        }
+        return;
+      }
       this.keys.add(e.code);
       if (e.code === 'Escape') {
         e.preventDefault();
@@ -1348,7 +1498,13 @@ export class PlaytestSession {
           se.enabled = inp === 'lighton';
           if (se.mesh) se.mesh.visible = se.enabled;
         } else if ((inp === 'display' || inp === 'showhudhint') && (se.classname === 'game_text' || se.classname === 'env_hudhint')) {
-          this.showBanner(se.props.message || se.targetname || 'OBJECTIVE', Math.max(2, Number(se.props.holdtime ?? '3.5') || 3.5));
+          const matchDlg = this.gui?.dialogs.find(
+            (d) =>
+              (se.targetname && (se.targetname.toLowerCase() === `dlg_${d.id}` || se.targetname.toLowerCase() === d.id)) ||
+              (se.props.message && se.props.message.trim().toLowerCase() === `dlg_${d.id}`)
+          );
+          if (matchDlg) this.showDialog(matchDlg);
+          else this.showBanner(se.props.message || se.targetname || 'OBJECTIVE', Math.max(2, Number(se.props.holdtime ?? '3.5') || 3.5));
         } else if (inp === 'fade' && se.classname === 'env_fade') {
           const fadeIn = ((Number(se.props.spawnflags ?? '0') || 0) & 1) !== 0;
           const dur = Math.max(0.3, Number(se.props.duration ?? '1.4') || 1.4);
@@ -2027,12 +2183,27 @@ export class PlaytestSession {
       this.dom.dmgEl.style.opacity = String(this.hurtFlash * 0.45);
     }
 
+    if (this.activeDialog && this.dlgTextEl) {
+      this.dlgElapsed += dt;
+      if (this.activeDialog.typewriter) {
+        const shown = Math.min(this.activeDialog.text.length, Math.floor(this.dlgElapsed * 42));
+        this.dlgTextEl.textContent = this.activeDialog.text.slice(0, shown);
+      }
+    }
     const horizSpeed = Math.round(Math.hypot(this.vel.x, this.vel.z));
-    this.dom.hudStats.textContent =
-      `HP ${Math.ceil(this.health)}   SUIT ${Math.ceil(this.suit)}   VEL ${horizSpeed} u/s   POS ${Math.round(this.pos.x)} ${Math.round(-this.pos.z)} ${Math.round(this.pos.y)}` +
-      (this.kills ? `   KILLS ${this.kills}` : '') +
-      (this.noclip ? '   [NOCLIP]' : '') +
-      (this.fullbright ? '   [FULLBRIGHT]' : '');
+    if (this.gui && this.dom.hudHealthEl && this.dom.hudSuitEl) {
+      this.dom.hudHealthEl.textContent = `HP ${Math.ceil(this.health)}`;
+      this.dom.hudHealthEl.classList.toggle('low', this.health <= 25);
+      this.dom.hudSuitEl.textContent = `SUIT ${Math.ceil(this.suit)}`;
+      if (this.dom.hudAmmoEl) this.dom.hudAmmoEl.textContent = `${horizSpeed} u/s`;
+      if (this.dom.hudPowerEl) this.dom.hudPowerEl.textContent = this.noclip ? 'NOCLIP' : this.kills ? `KILLS ${this.kills}` : 'AUX 100';
+    } else {
+      this.dom.hudStats.textContent =
+        `HP ${Math.ceil(this.health)}   SUIT ${Math.ceil(this.suit)}   VEL ${horizSpeed} u/s   POS ${Math.round(this.pos.x)} ${Math.round(-this.pos.z)} ${Math.round(this.pos.y)}` +
+        (this.kills ? `   KILLS ${this.kills}` : '') +
+        (this.noclip ? '   [NOCLIP]' : '') +
+        (this.fullbright ? '   [FULLBRIGHT]' : '');
+    }
   }
 
   private takeDamage(amount: number): void {

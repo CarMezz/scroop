@@ -5,7 +5,20 @@ import { readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir, networkInterfaces } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import * as nodePath from 'node:path';
-import { AssetStore } from './assets';
+import { AssetStore, readDonorResource } from './assets';
+import {
+  generateDialogTitlesEntries,
+  generateGameMenuRes,
+  generateGuiVmt,
+  generateLoadingDialogRes,
+  GuiLoadResult,
+  GuiSavePayload,
+  GuiSaveResult,
+  ModGuiConfig,
+  normalizeModGui,
+  patchHudLayoutRes,
+  patchSchemeColors
+} from '../shared/gui';
 import { WebSocket, WebSocketServer } from 'ws';
 import * as Y from 'yjs';
 import {
@@ -65,10 +78,33 @@ function createWindow(): void {
     webPreferences: {
       preload: join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      sandbox: true
     }
   });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (devUrl) {
+      try {
+        if (new URL(targetUrl).origin === new URL(devUrl).origin) return;
+      } catch {
+        /* block malformed url */
+      }
+    }
+    event.preventDefault();
+  });
+  win.webContents.on('will-prevent-unload', (event) => {
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'question',
+      buttons: ['Close without saving', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      title: 'Unsaved changes',
+      message: 'You have unsaved changes. Close SrcCoop Blockout anyway?'
+    });
+    if (choice === 0) event.preventDefault();
+  });
   if (devUrl) void win.loadURL(devUrl);
   else void win.loadFile(join(__dirname, '../renderer/index.html'));
   win.webContents.on('did-finish-load', () => {
@@ -152,6 +188,8 @@ function steamLibraries(): string[] {
     const home = homedir();
     roots.add(join(home, '.steam', 'steam'));
     roots.add(join(home, '.local', 'share', 'Steam'));
+    roots.add(join(home, '.var', 'app', 'com.valvesoftware.Steam', '.local', 'share', 'Steam'));
+    roots.add(join(home, 'snap', 'steam', 'common', '.local', 'share', 'Steam'));
   }
   for (const root of [...roots]) {
     try {
@@ -223,7 +261,7 @@ function readModChapters(gameDir: string): ProjectChapterEntry[] {
 }
 
 function escKv(s: string): string {
-  return s.replace(/["\r\n]/g, '').trim();
+  return s.replace(/[\\"\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function writeModChapterFiles(
@@ -246,28 +284,56 @@ function writeModChapterFiles(
   }
 
   const bgFallback = menuBgMap || sorted[0]?.map || '';
+  const bgPath = join(scriptsDir, 'chapterbackgrounds.txt');
   if (bgFallback) {
     const bgRows = sorted.length
       ? sorted.map((c) => `\t${c.num}\t"${c.num === 1 && menuBgMap ? menuBgMap : c.map}"`).join('\n')
       : `\t1\t"${bgFallback}"`;
     const menuRows = `\t1\t"${bgFallback}"`;
     writeFileSync(
-      join(scriptsDir, 'chapterbackgrounds.txt'),
+      bgPath,
       `"chapters"\n{\n${bgRows}\n}\n"BackgroundMaps"\n{\n${menuRows}\n}\n`,
       'utf8'
     );
+  } else if (existsSync(bgPath)) {
+    try {
+      rmSync(bgPath);
+    } catch {
+      /* ignore */
+    }
   }
 
   const cleanSlug = mapSlug(slug);
+  let guiTokens: [string, string][] = [];
+  let guiTitles = '';
+  try {
+    const guiRaw = join(gameDir, 'srcoop.gui.json');
+    if (existsSync(guiRaw)) {
+      const gui = normalizeModGui(JSON.parse(readFileSync(guiRaw, 'utf8')), modTitle);
+      guiTokens.push(...generateGameMenuRes(gui, cleanSlug).tokens);
+      const dt = generateDialogTitlesEntries(gui, cleanSlug);
+      guiTitles = dt.titlesBlock;
+      guiTokens.push(...dt.tokens);
+    }
+  } catch {
+    /* ignore malformed gui json */
+  }
   const titleLines = sorted
     .map(
       (c) =>
         `CHAPTER${c.num}_TITLE\n{\n\t#${cleanSlug}_Chapter${c.num}_Title\n}\n`
     )
     .join('\n');
-  if (titleLines) {
+  const titlesPath = join(scriptsDir, 'titles.txt');
+  if (titleLines || guiTitles) {
     const header = `$position -1 0.42\n$effect 2\n$color 255 220 140\n$color2 255 255 255\n$fadein 0.04\n$fadeout 0.8\n$holdtime 3.5\n$fxtime 0.25\n\n`;
-    writeFileSync(join(scriptsDir, 'titles.txt'), header + titleLines, 'utf8');
+    writeFileSync(titlesPath, (titleLines ? header + titleLines : '') + (guiTitles ? `\n${guiTitles}` : ''), 'utf8');
+  } else if (existsSync(titlesPath)) {
+    try {
+      rmSync(titlesPath);
+    } catch {
+      /* ignore */
+    }
   }
 
   const buildTokens = (langLabel: string, fallbackPrefix: string): string => {
@@ -277,6 +343,7 @@ function writeModChapterFiles(
       toks.push(`\t\t"${cleanSlug}_Chapter${c.num}_Title"\t"${label}"`);
       toks.push(`\t\t"HL2_Chapter${c.num}_Title"\t"${label}"`);
     }
+    for (const [k, v] of guiTokens) toks.push(`\t\t"${k}"\t"${escKv(v)}"`);
     return `"lang"\n{\n\t"Language" "${langLabel}"\n\t"Tokens"\n\t{\n${toks.join('\n')}\n\t}\n}\n`;
   };
   writeUtf16LeBom(join(resDir, `${cleanSlug}_english.txt`), buildTokens('English', 'Chapter'));
@@ -369,18 +436,21 @@ function setProjectChapter(name: string, chapterNum: number, chapterTitle?: stri
   return getProjectInfo();
 }
 
+const WORKSHOP_SKIP_DIRS = new Set(['maps_src', 'bin', 'save', 'screenshots', 'cache', 'downloads']);
+const WORKSHOP_SKIP_FILES = new Set(['srcoop.project.json', 'srcoop.gui.json', 'config.cfg', 'sound.cache', 'console.log', 'voice_ban.dt']);
+
 function copyModForRelease(srcDir: string, dstDir: string): number {
   let count = 0;
   mkdirSync(dstDir, { recursive: true });
   for (const ent of readdirSync(srcDir, { withFileTypes: true })) {
     const low = ent.name.toLowerCase();
     if (ent.isDirectory()) {
-      if (low === 'maps_src') continue;
+      if (WORKSHOP_SKIP_DIRS.has(low)) continue;
       count += copyModForRelease(join(srcDir, ent.name), join(dstDir, ent.name));
       continue;
     }
     if (!ent.isFile()) continue;
-    if (low === 'srcoop.project.json' || /\.(vmf|vmx|log|lin|pts|bak|srcoop\.json)$/i.test(low)) continue;
+    if (WORKSHOP_SKIP_FILES.has(low) || /\.(vmf|vmx|log|lin|pts|bak|dem|cache|srcoop\.json)$/i.test(low)) continue;
     copyFileSync(join(srcDir, ent.name), join(dstDir, ent.name));
     count++;
   }
@@ -415,7 +485,7 @@ async function prepareWorkshopPackage(win: BrowserWindow | null): Promise<Worksh
     return { ok: false, notes: ['Pick a folder outside steamapps/sourcemods so Steam does not detect a duplicate mod.'] };
   }
   const outDir = join(chosen, `${slug}_workshop`);
-  lastWorkshopDir = outDir;
+  setLastWorkshopDir(outDir);
   const contentDir = join(outDir, 'content');
   if (existsSync(contentDir)) rmSync(contentDir, { recursive: true, force: true });
   const filesCopied = copyModForRelease(gameDir, contentDir);
@@ -434,8 +504,9 @@ async function prepareWorkshopPackage(win: BrowserWindow | null): Promise<Worksh
 
   const readme =
     `=== ${title} — Workshop / Release Package ===\n\n` +
-    `Clean mod files (without maps_src / VMF / logs): ${contentDir}\n` +
+    `Clean mod files (without maps_src / bin DLLs / saves / caches / VMF / logs): ${contentDir}\n` +
     `Files copied: ${filesCopied}\n\n` +
+    `Note: Base-game bin/ DLLs and local user files (save/, screenshots/, config.cfg) are excluded so the mod uses the player's installed game binaries cleanly.\n\n` +
     `Before publishing:\n` +
     `1. Add a 512x512+ preview image at: ${join(outDir, 'preview.png')}\n` +
     `2. Check maps/*.bsp and resource/${slug}_*.txt are up to date.\n\n` +
@@ -459,6 +530,43 @@ async function prepareWorkshopPackage(win: BrowserWindow | null): Promise<Worksh
 }
 
 let lastWorkshopDir = '';
+const lastWorkshopFile = (): string => join(app.getPath('userData'), 'last-workshop.txt');
+function getLastWorkshopDir(): string {
+  if (lastWorkshopDir) return lastWorkshopDir;
+  try {
+    const saved = readFileSync(lastWorkshopFile(), 'utf8').trim();
+    if (saved) lastWorkshopDir = saved;
+  } catch {
+    /* not saved yet */
+  }
+  return lastWorkshopDir;
+}
+function setLastWorkshopDir(dir: string): void {
+  lastWorkshopDir = dir;
+  try {
+    writeFileSync(lastWorkshopFile(), dir, 'utf8');
+  } catch {
+    /* ignore */
+  }
+}
+
+function resolveModFileCaseInsensitive(rootDir: string, relPosix: string): string | null {
+  const exact = join(rootDir, relPosix);
+  if (existsSync(exact)) return exact;
+  if (process.platform === 'win32') return null;
+  let cur = rootDir;
+  for (const seg of relPosix.split('/').filter(Boolean)) {
+    try {
+      const target = seg.toLowerCase();
+      const hit = readdirSync(cur).find((entry) => entry.toLowerCase() === target);
+      if (!hit) return null;
+      cur = join(cur, hit);
+    } catch {
+      return null;
+    }
+  }
+  return existsSync(cur) ? cur : null;
+}
 
 function collectModFilesForBspzip(
   gameDir: string,
@@ -468,8 +576,8 @@ function collectModFilesForBspzip(
   const tryAdd = (relRaw: string): boolean => {
     const rel = relRaw.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
     if (!rel || found.has(rel)) return found.has(rel);
-    const abs = join(gameDir, rel);
-    if (existsSync(abs)) {
+    const abs = resolveModFileCaseInsensitive(gameDir, rel);
+    if (abs) {
       found.set(rel, abs);
       return true;
     }
@@ -480,7 +588,9 @@ function collectModFilesForBspzip(
     const rel = `materials/${matPath.replace(/\\/g, '/').replace(/\.vmt$/i, '').replace(/^materials\//i, '').toLowerCase()}.vmt`;
     if (!tryAdd(rel)) return;
     try {
-      const info = parseVmt(readFileSync(join(gameDir, rel), 'utf8'));
+      const vmtAbs = found.get(rel);
+      if (!vmtAbs) return;
+      const info = parseVmt(readFileSync(vmtAbs, 'utf8'));
       if (!info) return;
       if (info.include) visitVmt(info.include, depth + 1);
       for (const k of ['$basetexture', '$basetexture2', '$hdrbasetexture', '$bumpmap', '$normalmap', '$detail', '$envmapmask']) {
@@ -605,8 +715,9 @@ async function saveWorkshopPreview(win: BrowserWindow | null, pngDataUrl: string
   const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(pngDataUrl ?? '');
   if (!m) return null;
   const buf = Buffer.from(m[1], 'base64');
-  if (lastWorkshopDir && existsSync(lastWorkshopDir)) {
-    const target = join(lastWorkshopDir, 'preview.png');
+  const wsDir = getLastWorkshopDir();
+  if (wsDir && existsSync(wsDir)) {
+    const target = join(wsDir, 'preview.png');
     writeFileSync(target, buf);
     return target;
   }
@@ -624,6 +735,124 @@ async function saveWorkshopPreview(win: BrowserWindow | null, pngDataUrl: string
   if (r.canceled || !r.filePath) return null;
   writeFileSync(r.filePath, buf);
   return r.filePath;
+}
+
+function loadModGui(): GuiLoadResult {
+  const s = loadSettings();
+  if (!s.gameDir || !existsSync(join(s.gameDir, 'gameinfo.txt'))) {
+    return { gui: null, hasDonorSchemes: false, hasDonorHudLayout: false };
+  }
+  const roots = [...new Set(detectSteam().map((g) => dirname(g.gameDir)))];
+  const hasDonorSchemes = !!readDonorResource(s.gameDir, roots, 'resource/sourcescheme.res') || !!readDonorResource(s.gameDir, roots, 'resource/clientscheme.res');
+  const hasDonorHudLayout = !!readDonorResource(s.gameDir, roots, 'scripts/hudlayout.res');
+  let gui: ModGuiConfig | null = null;
+  try {
+    const p = join(s.gameDir, 'srcoop.gui.json');
+    if (existsSync(p)) {
+      let title = basename(s.gameDir);
+      try {
+        const gi = readFileSync(join(s.gameDir, 'gameinfo.txt'), 'utf8');
+        const m = gi.match(/^\s*game\s+"([^"]+)"/im);
+        if (m?.[1]) title = m[1];
+      } catch {
+        /* ignore */
+      }
+      gui = normalizeModGui(JSON.parse(readFileSync(p, 'utf8')), title);
+    }
+  } catch {
+    gui = null;
+  }
+  return { gui, hasDonorSchemes, hasDonorHudLayout };
+}
+
+function saveModGui(payload: GuiSavePayload): GuiSaveResult {
+  const s = loadSettings();
+  if (!s.gameDir || !existsSync(join(s.gameDir, 'gameinfo.txt'))) {
+    return { ok: false, filesWritten: [], notes: ['Configure or create a Source mod first (Mod / Game).'] };
+  }
+  const gameDir = s.gameDir;
+  const slug = mapSlug(basename(gameDir));
+  let modTitle = basename(gameDir);
+  try {
+    const gi = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
+    const m = gi.match(/^\s*game\s+"([^"]+)"/im);
+    if (m?.[1]) modTitle = m[1];
+  } catch {
+    /* ignore */
+  }
+  const gui = normalizeModGui(payload.gui, modTitle);
+  const filesWritten: string[] = [];
+  const notes: string[] = [];
+  const roots = [...new Set(detectSteam().map((g) => dirname(g.gameDir)))];
+
+  const writeRel = (rel: string, content: string | Uint8Array): void => {
+    const abs = join(gameDir, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content);
+    filesWritten.push(rel.replace(/\\/g, '/'));
+  };
+
+  // 1. Source project GUI metadata (skipped from Workshop pack; keeps full lossless state)
+  writeRel('srcoop.gui.json', JSON.stringify(gui, null, 2));
+
+  // 2. Main Menu (resource/GameMenu.res)
+  const gm = generateGameMenuRes(gui, slug);
+  writeRel('resource/GameMenu.res', gm.res);
+
+  // 3. HUD Layout (scripts/HudLayout.res) — patches donor when found so extra HL2 panels stay intact
+  const donorHud = readDonorResource(gameDir, roots, 'scripts/hudlayout.res');
+  writeRel('scripts/HudLayout.res', patchHudLayoutRes(donorHud, gui));
+  if (!donorHud) {
+    notes.push('Donor scripts/hudlayout.res not found in base VPKs — wrote clean core HUD layout.');
+  }
+
+  // 4. Schemes (SourceScheme.res & ClientScheme.res) — only overwrite when donor base file is found!
+  const donorSource = readDonorResource(gameDir, roots, 'resource/sourcescheme.res');
+  const donorClient = readDonorResource(gameDir, roots, 'resource/clientscheme.res');
+  if (donorSource) writeRel('resource/SourceScheme.res', patchSchemeColors(donorSource, gui.theme));
+  if (donorClient) writeRel('resource/ClientScheme.res', patchSchemeColors(donorClient, gui.theme));
+  if (!donorSource && !donorClient) {
+    writeRel('resource/srcoop_scheme_colors.res', patchSchemeColors(null, gui.theme));
+    notes.push('Base SourceScheme/ClientScheme not found in VPKs — wrote reference color snippet (did not overwrite engine schemes).');
+  }
+
+  // 5. Dialog runtime file for F6 Playtest + merged localization & titles.txt
+  writeRel('scripts/srcoop_dialogs.json', JSON.stringify(gui.dialogs, null, 2));
+  const chapters = readModChapters(gameDir);
+  const meta = readModMeta(gameDir);
+  const savedBg = typeof meta.menuBgMap === 'string' && meta.menuBgMap ? meta.menuBgMap : undefined;
+  writeModChapterFiles(gameDir, modTitle, slug, chapters, savedBg);
+  filesWritten.push(`resource/${slug}_english.txt`, `resource/${slug}_russian.txt`);
+  if (gui.dialogs.length || chapters.length) filesWritten.push('scripts/titles.txt');
+
+  // 6. Optional LoadingDialog.res
+  if (gui.branding.writeLoadingRes) {
+    writeRel('resource/ui/LoadingDialog.res', generateLoadingDialogRes(gui));
+  }
+
+  // 7. VTF Branding images (logo, menu background, loading art)
+  const imgs = payload.images;
+  if (imgs?.logo && imgs.logo.rgba?.length) {
+    const rgba = imgs.logo.rgba instanceof Uint8Array ? imgs.logo.rgba : new Uint8Array(imgs.logo.rgba);
+    writeRel('materials/vgui/srcoop_logo.vtf', encodeVtfRgba(imgs.logo.w, imgs.logo.h, rgba, true));
+    writeRel('materials/vgui/srcoop_logo.vmt', generateGuiVmt('vgui/srcoop_logo'));
+  }
+  if (imgs?.bg && imgs.bg.rgba?.length) {
+    const rgba = imgs.bg.rgba instanceof Uint8Array ? imgs.bg.rgba : new Uint8Array(imgs.bg.rgba);
+    const vtf = encodeVtfRgba(imgs.bg.w, imgs.bg.h, rgba, true);
+    writeRel('materials/console/background01.vtf', vtf);
+    writeRel('materials/console/background01.vmt', generateGuiVmt('console/background01'));
+    writeRel('materials/console/background01_widescreen.vtf', vtf);
+    writeRel('materials/console/background01_widescreen.vmt', generateGuiVmt('console/background01_widescreen'));
+  }
+  if (imgs?.loading && imgs.loading.rgba?.length) {
+    const rgba = imgs.loading.rgba instanceof Uint8Array ? imgs.loading.rgba : new Uint8Array(imgs.loading.rgba);
+    writeRel('materials/vgui/srcoop_loading.vtf', encodeVtfRgba(imgs.loading.w, imgs.loading.h, rgba, true));
+    writeRel('materials/vgui/srcoop_loading.vmt', generateGuiVmt('vgui/srcoop_loading'));
+  }
+
+  notes.unshift(`Saved ${filesWritten.length} GUI file(s) to ${gameDir}`);
+  return { ok: true, filesWritten, notes };
 }
 
 function saveChapterThumb(chapterNum: number, width: number, height: number, rgba: Uint8Array): string | null {
@@ -962,6 +1191,7 @@ function loadGameFgds(): { files: string[]; texts: string[] } {
 
 let current: ChildProcess | null = null;
 let cancelled = false;
+let compilingMain = false;
 
 interface StepResult {
   code: number;
@@ -1017,15 +1247,8 @@ function readLeak(base: string): V3[] | null {
   return null;
 }
 
-function launchGame(s: CompilerSettings, name: string | null, log: (t: string) => void): boolean {
-  if (!s.gameExe || !existsSync(s.gameExe)) {
-    log('Game exe is not set, skipping launch.\n');
-    return false;
-  }
-  repairModIfNeeded(s.gameDir, log);
-
-  // Determine engine root & SteamAppId so 32-bit/64-bit tier0/steam_api/client.dll load cleanly
-  let exeDir = dirname(s.gameExe);
+function prepareGameEnv(s: CompilerSettings): { engineRoot: string; appId: number | null; env: NodeJS.ProcessEnv } {
+  const exeDir = dirname(s.gameExe);
   let engineRoot = exeDir;
   if (basename(exeDir).toLowerCase() === 'win64' && basename(dirname(exeDir)).toLowerCase() === 'bin') {
     engineRoot = dirname(dirname(exeDir));
@@ -1036,7 +1259,6 @@ function launchGame(s: CompilerSettings, name: string | null, log: (t: string) =
   } catch {
     /* ignore */
   }
-
   const extraPaths = [
     join(engineRoot, 'bin', 'x64'),
     join(engineRoot, 'bin', 'win64'),
@@ -1045,13 +1267,21 @@ function launchGame(s: CompilerSettings, name: string | null, log: (t: string) =
     join(s.gameDir, 'bin'),
     s.binDir
   ].filter(Boolean);
-
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     PATH: [...extraPaths, process.env.PATH ?? ''].join(delimiter),
     ...(appId ? { SteamAppId: String(appId), SteamGameId: String(appId) } : {})
   };
+  return { engineRoot, appId, env };
+}
 
+function launchGame(s: CompilerSettings, name: string | null, log: (t: string) => void): boolean {
+  if (!s.gameExe || !existsSync(s.gameExe)) {
+    log('Game exe is not set, skipping launch.\n');
+    return false;
+  }
+  repairModIfNeeded(s.gameDir, log);
+  const { engineRoot, appId, env } = prepareGameEnv(s);
   const userArgs = splitArgs(s.launchArgs);
   const steamFlag = userArgs.includes('-steam') ? [] : ['-steam'];
   const mapArgs = name ? ['+map', name] : [];
@@ -1079,30 +1309,7 @@ function buildCubemaps(mapName: string, log: (t: string) => void): boolean {
     return false;
   }
   repairModIfNeeded(s.gameDir, log);
-  let exeDir = dirname(s.gameExe);
-  let engineRoot = exeDir;
-  if (basename(exeDir).toLowerCase() === 'win64' && basename(dirname(exeDir)).toLowerCase() === 'bin') {
-    engineRoot = dirname(dirname(exeDir));
-  }
-  let appId: number | null = null;
-  try {
-    appId = parseSteamAppId(readFileSync(join(s.gameDir, 'gameinfo.txt'), 'utf8'));
-  } catch {
-    /* ignore */
-  }
-  const extraPaths = [
-    join(engineRoot, 'bin', 'x64'),
-    join(engineRoot, 'bin', 'win64'),
-    join(engineRoot, 'bin'),
-    join(s.gameDir, 'bin', 'x64'),
-    join(s.gameDir, 'bin'),
-    s.binDir
-  ].filter(Boolean);
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    PATH: [...extraPaths, process.env.PATH ?? ''].join(delimiter),
-    ...(appId ? { SteamAppId: String(appId), SteamGameId: String(appId) } : {})
-  };
+  const { engineRoot, env } = prepareGameEnv(s);
   const args = [
     '-steam', '-game', s.gameDir, '-novid', '-windowed', '-noborder',
     '+sv_cheats', '1', '+mat_specular', '0', '+map', slug, '+buildcubemaps', '+wait', '60', '+quit'
@@ -1126,89 +1333,102 @@ async function compile(req: CompileRequest, log: (t: string) => void): Promise<C
     launchGame(s, name, log);
     return { ok: true, leak: null };
   }
-
-  const ext = process.platform === 'win32' ? '.exe' : '';
-  const tools = ['vbsp', 'vvis', 'vrad'].map((n) => join(s.binDir, n + ext));
-  if (!s.binDir || !s.gameDir || tools.some((t) => !existsSync(t))) {
-    log('The game is not set up yet (or its folders moved). Open Paths -> Select Game... and pick one.\n');
+  if (compilingMain) {
+    log('A compile is already running. Wait or click Abort first.\n');
     return fail;
   }
-  if (!existsSync(join(s.gameDir, 'gameinfo.txt'))) {
-    log('gameinfo.txt not found in Game dir.\n');
-    return fail;
-  }
-  repairModIfNeeded(s.gameDir, log);
-
-  const dir = join(app.getPath('userData'), 'build');
-  mkdirSync(dir, { recursive: true });
-  const base = join(dir, name);
-  writeFileSync(base + '.vmf', req.vmf);
-  for (const e of ['.lin', '.pts', '.bsp']) {
-    try {
-      await unlink(base + e);
-    } catch {
-      /* nothing to delete */
-    }
-  }
-  log(`Wrote ${base}.vmf\n`);
-
-  const preset = PRESETS[s.preset] ?? PRESETS.fast;
-  const th = s.threads > 0 ? ['-threads', String(Math.floor(s.threads))] : [];
-  const steps: { exe: string; args: string[] }[] = [{ exe: tools[0], args: [...splitArgs(s.vbspArgs), '-game', s.gameDir, base + '.vmf'] }];
-  if (preset.vvis) steps.push({ exe: tools[1], args: [...preset.vvis, ...th, ...splitArgs(s.vvisArgs), '-game', s.gameDir, base] });
-  steps.push({ exe: tools[2], args: [...preset.vrad, ...th, ...splitArgs(s.vradArgs), '-game', s.gameDir, base] });
-
-  cancelled = false;
-  const t0 = Date.now();
-  for (const [i, st] of steps.entries()) {
-    log(`\n=== [${i + 1}/${steps.length}] ${basename(st.exe)} (${s.preset}) ===`);
-    const r = await runStep(st.exe, st.args, log);
-    if (cancelled) {
-      log('\n=== Cancelled ===\n');
+  compilingMain = true;
+  try {
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const tools = ['vbsp', 'vvis', 'vrad'].map((n) => join(s.binDir, n + ext));
+    if (!s.binDir || !s.gameDir || tools.some((t) => !existsSync(t))) {
+      log('The game is not set up yet (or its folders moved). Open Paths -> Select Game... and pick one.\n');
       return fail;
     }
-    if (i === 0 && /leaked/i.test(r.out)) {
-      const leak = readLeak(base);
-      log('\n=== LEAK: the map is not sealed. The leak path is drawn in the viewport (red line). ===\n');
-      return { ok: false, leak };
-    }
-    if (r.code !== 0) {
-      log(`\n=== ${basename(st.exe)} failed (exit ${r.code}) ===\n`);
+    if (!existsSync(join(s.gameDir, 'gameinfo.txt'))) {
+      log('gameinfo.txt not found in Game dir.\n');
       return fail;
     }
-  }
-  if (!existsSync(base + '.bsp')) {
-    log('\n=== BSP was not produced ===\n');
-    return fail;
-  }
-  const bspzipExe = join(s.binDir, 'bspzip' + ext);
-  if (req.packBsp !== false && req.assetRefs && existsSync(bspzipExe)) {
-    const customFiles = collectModFilesForBspzip(s.gameDir, req.assetRefs);
-    if (customFiles.length > 0) {
-      const listPath = base + '_bspzip.txt';
-      const packedPath = base + '_packed.bsp';
-      const listText = customFiles.map(([rel, abs]) => `${rel}\n${abs}`).join('\n') + '\n';
-      writeFileSync(listPath, listText, 'utf8');
-      log(`\n=== [bspzip] Packing ${customFiles.length} custom mod file(s) into ${name}.bsp ===`);
-      const zr = await runStep(bspzipExe, ['-addlist', base + '.bsp', listPath, packedPath], log);
-      if (zr.code === 0 && existsSync(packedPath)) {
-        copyFileSync(packedPath, base + '.bsp');
-        try {
-          rmSync(packedPath);
-        } catch {
-          /* ignore */
-        }
-      } else {
-        log('WARNING: bspzip returned non-zero exit code; continuing with unpacked BSP.\n');
+    repairModIfNeeded(s.gameDir, log);
+
+    const dir = join(app.getPath('userData'), 'build');
+    mkdirSync(dir, { recursive: true });
+    const base = join(dir, name);
+    writeFileSync(base + '.vmf', req.vmf);
+    for (const e of ['.lin', '.pts', '.bsp']) {
+      try {
+        await unlink(base + e);
+      } catch {
+        /* nothing to delete */
       }
     }
+    log(`Wrote ${base}.vmf\n`);
+
+    const preset = PRESETS[s.preset] ?? PRESETS.fast;
+    const th = s.threads > 0 ? ['-threads', String(Math.floor(s.threads))] : [];
+    const steps: { exe: string; args: string[] }[] = [{ exe: tools[0], args: [...splitArgs(s.vbspArgs), '-game', s.gameDir, base + '.vmf'] }];
+    if (preset.vvis) steps.push({ exe: tools[1], args: [...preset.vvis, ...th, ...splitArgs(s.vvisArgs), '-game', s.gameDir, base] });
+    steps.push({ exe: tools[2], args: [...preset.vrad, ...th, ...splitArgs(s.vradArgs), '-game', s.gameDir, base] });
+
+    cancelled = false;
+    const t0 = Date.now();
+    for (const [i, st] of steps.entries()) {
+      log(`\n=== [${i + 1}/${steps.length}] ${basename(st.exe)} (${s.preset}) ===`);
+      const r = await runStep(st.exe, st.args, log);
+      if (cancelled) {
+        log('\n=== Cancelled ===\n');
+        return fail;
+      }
+      if (i === 0 && /leaked/i.test(r.out)) {
+        const leak = readLeak(base);
+        log('\n=== LEAK: the map is not sealed. The leak path is drawn in the viewport (red line). ===\n');
+        return { ok: false, leak };
+      }
+      if (r.code !== 0) {
+        log(`\n=== ${basename(st.exe)} failed (exit ${r.code}) ===\n`);
+        return fail;
+      }
+    }
+    if (!existsSync(base + '.bsp')) {
+      log('\n=== BSP was not produced ===\n');
+      return fail;
+    }
+    const bspzipExe = join(s.binDir, 'bspzip' + ext);
+    if (req.packBsp !== false && req.assetRefs && existsSync(bspzipExe)) {
+      const customFiles = collectModFilesForBspzip(s.gameDir, req.assetRefs);
+      if (customFiles.length > 0) {
+        const listPath = base + '_bspzip.txt';
+        const packedPath = base + '_packed.bsp';
+        const listText = customFiles.map(([rel, abs]) => `${rel}\n${abs}`).join('\n') + '\n';
+        writeFileSync(listPath, listText, 'utf8');
+        try {
+          log(`\n=== [bspzip] Packing ${customFiles.length} custom mod file(s) into ${name}.bsp ===`);
+          const zr = await runStep(bspzipExe, ['-addlist', base + '.bsp', listPath, packedPath], log);
+          if (zr.code === 0 && existsSync(packedPath)) {
+            copyFileSync(packedPath, base + '.bsp');
+          } else {
+            log('WARNING: bspzip returned non-zero exit code; continuing with unpacked BSP.\n');
+          }
+        } finally {
+          for (const tmp of [listPath, packedPath]) {
+            try {
+              if (existsSync(tmp)) rmSync(tmp);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }
+    }
+    const mapsDir = join(s.gameDir, 'maps');
+    mkdirSync(mapsDir, { recursive: true });
+    copyFileSync(base + '.bsp', join(mapsDir, name + '.bsp'));
+    log(`\n=== Done in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${join(mapsDir, name + '.bsp')} ===\n`);
+    if (req.run) launchGame(s, name, log);
+    return { ok: true, leak: null };
+  } finally {
+    compilingMain = false;
   }
-  const mapsDir = join(s.gameDir, 'maps');
-  mkdirSync(mapsDir, { recursive: true });
-  copyFileSync(base + '.bsp', join(mapsDir, name + '.bsp'));
-  log(`\n=== Done in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${join(mapsDir, name + '.bsp')} ===\n`);
-  if (req.run) launchGame(s, name, log);
-  return { ok: true, leak: null };
 }
 
 // ---------- embedded co-op server ----------
@@ -1237,8 +1457,13 @@ function hostStop(): void {
 }
 
 const PROTOCOL = 2;
+const MAX_CLIENTS = 16;
 
 function hostStart(port: number, password: string, initialUpdate?: Uint8Array): Promise<HostInfo> {
+  const safePort = Math.floor(Number(port));
+  if (!Number.isInteger(safePort) || safePort < 1 || safePort > 65535) {
+    return Promise.reject(new Error('Invalid port (1–65535).'));
+  }
   hostStop();
   return new Promise((resolve, reject) => {
     const doc = new Y.Doc();
@@ -1249,14 +1474,27 @@ function hostStart(port: number, password: string, initialUpdate?: Uint8Array): 
         /* ignore malformed seed */
       }
     }
-    const server = new WebSocketServer({ host: '0.0.0.0', port, maxPayload: 16 * 1024 * 1024 });
+    let settled = false;
+    const server = new WebSocketServer({ host: '0.0.0.0', port: safePort, maxPayload: 16 * 1024 * 1024 });
     const authed = new WeakSet<WebSocket>();
-    server.on('error', (err) => reject(err));
+    server.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      } else if (wss === server) {
+        wss = null;
+      }
+    });
     server.on('listening', () => {
+      settled = true;
       wss = server;
-      resolve({ port, ips: localIps() });
+      resolve({ port: safePort, ips: localIps() });
     });
     server.on('connection', (ws) => {
+      if (server.clients.size > MAX_CLIENTS) {
+        ws.close(4003, 'server full');
+        return;
+      }
       ws.on('error', () => ws.terminate());
       const admit = (): void => {
         authed.add(ws);
@@ -1412,6 +1650,8 @@ function registerIpc(): void {
   ipcMain.handle('project:save-chapter-thumb', (_e, chapterNum: number, w: number, h: number, rgba: Uint8Array) =>
     saveChapterThumb(chapterNum, w, h, rgba instanceof Uint8Array ? rgba : new Uint8Array(rgba))
   );
+  ipcMain.handle('gui:load', () => loadModGui());
+  ipcMain.handle('gui:save', (_e, payload: GuiSavePayload) => saveModGui(payload));
   ipcMain.handle('project:check-changelevels', () => checkProjectChangelevels());
   ipcMain.handle('project:add-landmark', (_e, targetMap: string, landmarkName: string, pos: V3) =>
     addReturnLandmark(String(targetMap), String(landmarkName), pos)
@@ -1463,10 +1703,22 @@ function registerIpc(): void {
 }
 
 Menu.setApplicationMenu(null);
-app.whenReady().then(() => {
-  registerIpc();
-  createWindow();
-});
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    const w = BrowserWindow.getAllWindows()[0];
+    if (w && !w.isDestroyed()) {
+      if (w.isMinimized()) w.restore();
+      w.focus();
+    }
+  });
+  app.whenReady().then(() => {
+    registerIpc();
+    createWindow();
+  });
+}
 app.on('window-all-closed', () => {
   hostStop();
   app.quit();

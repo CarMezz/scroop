@@ -1,4 +1,4 @@
-# SrcCoop Blockout (v0.8.0)
+# SrcCoop Blockout (v0.9.0 — Обновление GUI)
 
 Кооперативный редактор уровней и модов на **Source Engine** с поддержкой совместного маппинга в реальном времени, встроенным FPS-тестером без Steam (`F6`), инструментом среза плоскостью (`Clip Tool`), свободным 3D-вращением брашей, покраской отдельных граней, скульптингом ландшафта Source (`dispinfo`), загрузкой `.fgd` и созданием собственных модов в `steamapps/sourcemods`.
 
@@ -14,6 +14,26 @@ npm run start        # сборка + запуск Electron
 npm run dist         # portable .exe в release/ (с валидной Win32-иконкой assets/icon.ico)
 npm run dist:zip     # чистый .zip архив в release/
 ```
+
+> **Примечания для релиза:** готовые `.exe` из GitHub Releases не подписаны сертификатом (`CSC_IDENTITY_AUTO_DISCOVERY=false`), поэтому Windows SmartScreen может показать предупреждение при первом запуске. Co-op сервер использует незашифрованный `ws://` — для игры через интернет лучше использовать локальную сеть или VPN/туннель (ZeroTier, Tailscale, Hamachi).
+
+## Что нового в v0.9.0 (Обновление GUI)
+
+1. **Студия GUI для Source (`src/shared/gui.ts`, `src/renderer/guistudio.ts`, кнопка `GUI` и `Ctrl+K`).**
+   - **Главное меню (`resource/GameMenu.res`):** конструктор кнопок с порядком, флагами (`OnlyInGame` / `notInGame`), шаблонами команд HL2 и UTF-16LE токенами локализации поверх живого превью фона и логотипа.
+   - **Темы и палитра (`SourceScheme.res` / `ClientScheme.res`):** 6 пресетов (`HL2`, `Combine`, `Black Mesa`, `Horror`, `Cyber`, `Retro`), ручные цвета, шрифт, размер HUD и стиль/цвет прицела. Цвета патчатся прямо в оригинальных `.res` базовой игры через `readDonorResource()` (шрифты и рамки HL2 остаются целыми; при отсутствии донора пишется безопасный сниппет `resource/srcoop_scheme_colors.res`).
+   - **Раскладка HUD (`scripts/HudLayout.res`):** drag-and-drop на виртуальной сетке `640×480` с настоящими якорями Source (`r`/`c`) и аккуратным патчем оригинального `hudlayout.res` без потери системных панелей HL2.
+   - **Лого, фон и экран загрузки:** загрузка PNG/JPG → автоматическое кодирование в валидные VTF v7.2 + `.vmt` (`srcoop_logo`, `background01` + `_widescreen`, `srcoop_loading`) и опциональный `resource/ui/LoadingDialog.res`.
+   - **Диалоги и ветвления:** карточки с именем, портретом, эффектом печатной машинки и до 4 вариантов ответа (в `F6` Playtest — полноценное диалоговое окно с выбором кликом или клавишами `1–4` и отправкой `Trigger` на `targetname`; для ванильного HL2 без C++ — экспорт в `scripts/titles.txt`, UTF-16LE токены и вставка `game_text` в 1 клик).
+2. **Живой кастомный HUD и прокачанный рендер `F6` Playtest (`src/renderer/playtest.ts`).**
+   - Настроенные в GUI панели (`HP`, `SUIT`, скорость, `AUX`), тема и форма/цвет прицела сразу применяются в `F6`.
+   - Исправлены мировые Source-UV в `buildSolidGeo` (учитывают `pos`, `size`, `uvScale`, `uvShift`, `uvRot`).
+   - Настоящий 6-сторонний skybox (`assets:skybox` → `CubeTexture` + IBL `PMREMGenerator`), отдельный проход 3D Skybox (`sky_camera`), `ACESFilmicToneMapping`, `PCFSoftShadowMap`, `MeshStandardMaterial`, физическое затухание света под Three.js r169 (`light`, `light_spot`, `light_environment`, `flashlight`), VTF-текстуры на `.mdl` (`flipY = false`), кнопка **`Real HL2 (F5)`** (и автоматическое закрытие оверлея `F6` при нажатии `F5`).
+3. **Предрелизная закалка и упаковка (`src/main/main.ts`, `index.html`, `.github/workflows/build.yml`).**
+   - `app.requestSingleInstanceLock()`, `sandbox: true`, запрет `will-navigate` / `setWindowOpenHandler`, строгий CSP (без `innerHTML`/`eval`), диалог несохранённых правок при закрытии (`beforeunload` + `will-prevent-unload`).
+   - `copyModForRelease` исключает донорские `bin/` DLL, `save/`, `screenshots/`, `cache/`, `downloads/`, `config.cfg`, `sound.cache`, `*.dem`, `*.cache` и `srcoop.gui.json`; запоминается `last-workshop.txt`; `escKv` экранирует `\`; пустые главы чистят старые `chapterbackgrounds.txt`/`titles.txt`.
+   - Регистронезависимый поиск файлов для `bspzip` на Linux + очистка временных файлов в `finally`, гард параллельного `compile()`, поиск Steam во Flatpak/Snap, защита Co-op `hostStart` (`MAX_CLIENTS = 16`, валидация порта, обработка ошибок после `listening`).
+   - Починена ссылка `[manual.md](manual.md)`, переименован `.gitattributes`, в CI добавлены `SHA256SUMS.txt` и `generate_release_notes: true`.
 
 ## Что нового в v0.8.0
 
@@ -90,4 +110,4 @@ npm run dist:zip     # чистый .zip архив в release/
    - **Ландшафт Source (`Displacement Terrain`, клавиша `G`):** кисть скульптинга рельефа в 3D (подъём, опускание `Shift`, сглаживание `Ctrl`, автоматическая сшивка краёв соседних блоков), пресеты `Hills / Crater / Ridge`, экспорт/импорт `dispinfo` и физика ходьбы по рельефу в `F6` Playtest.
    - **Поддержка `.FGD`, Кордон (`Cordon`) и пользовательские префабы:** автозагрузка `.fgd` активной игры + ручной импорт `.fgd`, компиляция выделенного участка карты в режиме `Cordon` с авто-герметизацией, сохранение любых выделенных объектов в меню `+ Префаб`.
 
-Подробное руководство по клавишам и инструментам — в [MANUAL.md](MANUAL.md) и внутри редактора по клавише `F1`.
+Подробное руководство по клавишам и инструментам — в [manual.md](manual.md) и внутри редактора по клавише `F1`.

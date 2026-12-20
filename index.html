@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; form-action 'none';" />
   <title>SrcCoop Blockout</title>
   <link rel="stylesheet" href="/src/renderer/styles.css" />
 </head>
@@ -87,6 +88,7 @@
       <button data-act="check" data-i18n="tb.check" title="Map problems & leak check">Check</button>
       <button data-act="graph" data-i18n="tb.graph" title="Logic graph: who triggers what [F7]">Graph</button>
       <button data-act="srctext" data-i18n="tb.srctext" title="Import / export SrcText with validation [Ctrl+J]">SrcText</button>
+      <button data-act="gui" data-i18n="tb.gui" title="Source GUI Studio: GameMenu, Scheme theme, HudLayout & dialogs">GUI</button>
     </div>
 
     <aside id="outliner">
@@ -134,6 +136,11 @@
             <button id="pt-exit" class="small">Exit (ESC)</button>
           </span>
         </div>
+        <div id="pt-hud-hp" class="pt-hud-box" hidden></div>
+        <div id="pt-hud-suit" class="pt-hud-box" hidden></div>
+        <div id="pt-hud-ammo" class="pt-hud-box" hidden></div>
+        <div id="pt-hud-power" class="pt-hud-box" hidden></div>
+        <div id="pt-dialog" hidden></div>
         <div id="pt-stats"></div>
       </div>
     </main>

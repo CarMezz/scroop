@@ -28,6 +28,20 @@ import { autoNodrawOccluded, build3DSkyboxShell, checkAreaportalBrush, collectSc
 import { exportVmf } from '../src/shared/vmfExporter';
 import { importVmf } from '../src/shared/vmfImporter';
 import { decodeVtf, encodeVtfRgba, imageSize } from '../src/shared/vtf';
+import {
+  buildDialogEntities,
+  defaultModGui,
+  formatSourceCoord,
+  generateDialogTitlesEntries,
+  generateGameMenuRes,
+  generateLoadingDialogRes,
+  GUI_THEME_PRESETS,
+  hexToSourceRgba,
+  normalizeModGui,
+  parseSourceCoord,
+  patchHudLayoutRes,
+  patchSchemeColors
+} from '../src/shared/gui';
 
 let failed = 0;
 let passed = 0;
@@ -716,6 +730,37 @@ console.log('v0.8.0 modules');
   ok(nodeLinks.length === 1, `computeInfoNodeLinks links close nodes only (${nodeLinks.length})`);
   const hintBrush = makeHintSkipBrush([0, 64, 0], [16, 128, 128], 0);
   ok(hintBrush.faceMats?.[0] === 'TOOLS/TOOLSHINT' && hintBrush.faceMats?.[1] === 'TOOLS/TOOLSSKIP', 'makeHintSkipBrush assigns 1 TOOLSHINT + 5 TOOLSSKIP');
+}
+
+// ============================================================ Source GUI Studio
+console.log('Source GUI Studio');
+{
+  const gui = defaultModGui('Test Mod');
+  gui.theme = { preset: 'combine', ...GUI_THEME_PRESETS.combine };
+  const norm = normalizeModGui(gui, 'Test Mod');
+  ok(norm.theme.preset === 'combine' && norm.hud.length >= 8 && norm.menu.length >= 6, 'normalizeModGui preserves presets, menu, and core HUD panels');
+
+  ok(parseSourceCoord('r150', 640) === 490 && parseSourceCoord('c-120', 640) === 200, 'parseSourceCoord handles r/c Source anchors');
+  ok(formatSourceCoord(490, 640, 'r') === 'r150' && formatSourceCoord(200, 640, 'c') === 'c-120', 'formatSourceCoord round-trips r/c anchors');
+  ok(hexToSourceRgba('#4cc9f0', 255) === '76 201 240 255', 'hexToSourceRgba converts hex to Source RGBA');
+
+  const gm = generateGameMenuRes(norm, 'test_mod');
+  ok(gm.res.includes('"GameMenu"') && gm.res.includes('OpenNewGameDialog') && gm.tokens.length === norm.menu.length, 'generateGameMenuRes emits GameMenu.res + tokens');
+
+  const donorHud = `"Resource/HudLayout.res"\n{\n\tHudHealth\n\t{\n\t\t"xpos"\t"16"\n\t\t"ypos"\t"432"\n\t\t"wide"\t"102"\n\t\t"tall"\t"36"\n\t\t"visible"\t"1"\n\t}\n\tHudDamageIndicator\n\t{\n\t\t"xpos"\t"8"\n\t\t"ypos"\t"8"\n\t}\n}\n`;
+  norm.hud[0].xpos = '48';
+  const patchedHud = patchHudLayoutRes(donorHud, norm);
+  ok(patchedHud.includes('"48"') && patchedHud.includes('HudDamageIndicator'), 'patchHudLayoutRes updates target panel and preserves unedited donor panels');
+
+  const donorScheme = `"Scheme"\n{\n\t"Colors"\n\t{\n\t\t"Orange"\t"255 176 0 255"\n\t\t"KeepMe"\t"10 20 30 255"\n\t}\n\t"Fonts"\n\t{\n\t\t"Default"\t"Tahoma"\n\t}\n}\n`;
+  const patchedScheme = patchSchemeColors(donorScheme, norm.theme);
+  ok(patchedScheme.includes('76 201 240 255') && patchedScheme.includes('"KeepMe"') && patchedScheme.includes('"Default"'), 'patchSchemeColors patches color tokens without breaking fonts');
+
+  const dt = generateDialogTitlesEntries(norm, 'test_mod');
+  ok(dt.titlesBlock.includes('DLG_INTRO_01') && dt.tokens.length === 1, 'generateDialogTitlesEntries emits titles.txt block + token');
+  const ents = buildDialogEntities(norm.dialogs[0], [0, 0, 0], norm.theme);
+  ok(ents[0].classname === 'game_text' && ents[0].props.targetname === 'dlg_intro_01', 'buildDialogEntities creates game_text entity');
+  ok(generateLoadingDialogRes(norm).includes('LoadingDialog'), 'generateLoadingDialogRes emits LoadingDialog.res');
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

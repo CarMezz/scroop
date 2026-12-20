@@ -1,4 +1,5 @@
 import type { AssetIndex, AssetThumb, ModelBounds, ModelMeshData } from './assettypes';
+import type { GuiLoadResult, GuiSavePayload, GuiSaveResult } from './gui';
 export type V3 = [number, number, number];
 
 export const GRID_SIZES = [1, 2, 4, 8, 16, 32, 64, 128, 256] as const;
@@ -934,6 +935,8 @@ export interface ElectronApi {
   prepareWorkshopPackage?(): Promise<WorkshopPackageResult>;
   saveWorkshopPreview?(pngDataUrl: string): Promise<string | null>;
   saveChapterThumb?(chapterNum: number, width: number, height: number, rgba: Uint8Array): Promise<string | null>;
+  guiLoad?(): Promise<GuiLoadResult>;
+  guiSave?(payload: GuiSavePayload): Promise<GuiSaveResult>;
   checkChangelevels?(): Promise<ChangelevelIssue[]>;
   addReturnLandmark?(targetMap: string, landmarkName: string, pos: V3): Promise<{ ok: boolean; msg: string }>;
   createCustomMaterial(req: CustomMatRequest): Promise<CustomMatInfo>;
