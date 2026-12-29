@@ -229,7 +229,10 @@ console.log('Text map format + instruction file');
   const shapeFamilies = ['box', 'wedge0..3', 'wedge_top0..3', 'prism0..3', 'cyl8/12/16/24', 'cone8/12/16', 'pyramid', 'gable0/1'];
   ok(shapeFamilies.every((sf) => doc.includes(sf)) && SHAPES.length === 23, 'AI_INSTRUCTIONS.md documents every shape family');
   ok(!doc.includes('cititzentype') && doc.includes('citizentype=1') && ENTITY_DEFS.npc_citizen.props.citizentype === '1', 'npc_citizen uses citizentype without typo');
-  ok(['meta ', 'brush ', 'room ', 'wall ', 'stairs ', 'ramp ', 'arch ', 'terrain ', 'ent ', 'bent ', 'out ', 'prefab '].every((c) => new RegExp(`^${c}`, 'm').test(doc)), 'AI_INSTRUCTIONS.md documents every command');
+  ok(['meta ', 'brush ', 'room ', 'wall ', 'stairs ', 'ramp ', 'arch ', 'terrain ', 'note ', 'pipe ', 'repeat ', 'ent ', 'bent ', 'out ', 'prefab '].every((c) => new RegExp(`^${c}`, 'm').test(doc)), 'AI_INSTRUCTIONS.md documents every command');
+  const triggersSec = doc.split('Brush: Triggers:')[1]?.split('## ')[0] ?? '';
+  ok(['move_rope', 'color_correction', 'path_track', 'func_tracktrain'].every((c) => !triggersSec.includes(`- ${c}`)), 'AI_INSTRUCTIONS.md places v1.0.0 entities in their proper categories');
+  ok(doc.includes('## Direct MCP Mode') && doc.includes('Box face indices for face='), 'AI_INSTRUCTIONS.md documents Direct MCP Mode and face indices');
   ok(doc.includes('## How to work') && !doc.includes('## Current map') && !doc.includes('## Your task'), 'the file is self-contained (no map-specific sections)');
 }
 
@@ -986,6 +989,13 @@ void (async () => {
   const v2Ser = serializeTextMap(v2Res.brushes.filter((b) => !b.polys), v2Res.entities, v2Res.meta);
   const v2Back = parseTextMap(v2Ser);
   ok(v2Back.errors.length === 0 && v2Back.brushes.some((b) => !!b.disp) && v2Back.meta?.notes?.length === 1, 'SrcText v2 round-trips terrain and sticky notes');
+
+  const archRep = parseTextMap('arch -128 -16 0 128 16 192 pillar=32 bevel=32 layer=Detail CONCRETE/CONCRETEWALL001A\nrepeat count=3 dy=128');
+  const archGroups = new Set(archRep.brushes.map((b) => b.group).filter(Boolean));
+  ok(archRep.errors.length === 0 && archRep.brushes.length === 15 && archGroups.size === 3 && archRep.brushes.every((b) => b.layer === 'Detail'), `SrcText v2 repeats arch with distinct groups and layer (${archRep.brushes.length} brushes, ${archGroups.size} groups)`);
+
+  const pipeLayer = parseTextMap('pipe 0 0 64 128 0 64 radius=12 sides=8 layer=Pipes');
+  ok(pipeLayer.errors.length === 0 && pipeLayer.brushes.length === 1 && pipeLayer.brushes[0].layer === 'Pipes', 'SrcText v2 pipe preserves layer=Pipes');
 
   // 12) Local MCP JSON-RPC handler
   const mcpInit = await handleMcpRpc({ jsonrpc: '2.0', id: 1, method: 'initialize' }, async () => ({}));

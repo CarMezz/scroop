@@ -450,10 +450,17 @@ export function parseTextMap(raw: string): TextMapResult {
         ceil: ceilRaw ? upMat(ceilRaw) : baseMat,
         wall: wallRaw ? upMat(wallRaw) : baseMat
       };
+      const layer = kv1('layer')?.trim();
+      const created: Brush[] = [];
       for (const { box: bx, part } of boxes) {
         const pt = boxFromCorners(bx);
-        if (pt) brushes.push({ id: nid('b'), pos: pt.pos, size: pt.size, material: partMat[part], shape: 'box' });
+        if (pt) {
+          const nb: Brush = { id: nid('b'), pos: pt.pos, size: pt.size, material: partMat[part], shape: 'box', ...(layer ? { layer } : {}) };
+          brushes.push(nb);
+          created.push(nb);
+        }
       }
+      lastCreated = { brushes: created, entities: [] };
       last = null;
       return;
     }
@@ -465,10 +472,17 @@ export function parseTextMap(raw: string): TextMapResult {
       if (!holes.length || holes.some((h) => h.length < 3 || h.slice(0, 3).some((v) => !Number.isFinite(v) || v < 0))) {
         return void errors.push(`${where}: "wall" needs hole=offset:width:height[:sill] (all numbers)`);
       }
+      const layer = kv1('layer')?.trim();
+      const created: Brush[] = [];
       for (const bx of wallBoxes(numeric, holes, warnings, where)) {
         const pt = boxFromCorners(bx);
-        if (pt) brushes.push({ id: nid('b'), pos: pt.pos, size: pt.size, material: material || defMat, shape: 'box' });
+        if (pt) {
+          const nb: Brush = { id: nid('b'), pos: pt.pos, size: pt.size, material: material || defMat, shape: 'box', ...(layer ? { layer } : {}) };
+          brushes.push(nb);
+          created.push(nb);
+        }
       }
+      lastCreated = { brushes: created, entities: [] };
       last = null;
       return;
     }
@@ -482,12 +496,19 @@ export function parseTextMap(raw: string): TextMapResult {
       const three = d === 1 ? 3 : d === 3 ? 1 : d;
       const step = Math.max(1, num(kv1('step') ?? '8') || 8);
       const grp = `g:stairs${++seq}`;
+      const layer = kv1('layer')?.trim();
+      const created: Brush[] = [];
       for (const s of stairsParts(p.pos, p.size, three, step)) {
-        brushes.push({ id: nid('b'), pos: s.pos, size: s.size, material: material || defMat, shape: 'box', group: grp });
+        const nb: Brush = { id: nid('b'), pos: s.pos, size: s.size, material: material || defMat, shape: 'box', group: grp, ...(layer ? { layer } : {}) };
+        brushes.push(nb);
+        created.push(nb);
       }
       if (kv1('clip') === '1' || kv1('clip') === 'true') {
-        brushes.push({ id: nid('b'), pos: p.pos, size: p.size, material: CLIP_MAT, shape: stairsRampShape(three), group: grp });
+        const cb: Brush = { id: nid('b'), pos: p.pos, size: p.size, material: CLIP_MAT, shape: stairsRampShape(three), group: grp, ...(layer ? { layer } : {}) };
+        brushes.push(cb);
+        created.push(cb);
       }
+      lastCreated = { brushes: created, entities: [] };
       last = null;
       return;
     }
@@ -498,7 +519,19 @@ export function parseTextMap(raw: string): TextMapResult {
       checkRange(numeric);
       const d = dirIndex(kv1('dir'));
       if (d < 0) return void errors.push(`${where}: ramp dir must be +x, +y, -x or -y (the high side)`);
-      brushes.push({ id: nid('b'), pos: p.pos, size: p.size, material: material || defMat, shape: (['wedge0', 'wedge1', 'wedge2', 'wedge3'] as const)[d] });
+      const group = kv1('group');
+      const extras = parseBrushExtras(a.kv);
+      const nb: Brush = {
+        id: nid('b'),
+        pos: p.pos,
+        size: p.size,
+        material: material || defMat,
+        shape: (['wedge0', 'wedge1', 'wedge2', 'wedge3'] as const)[d],
+        ...(group ? { group: `g:${group}` } : {}),
+        ...extras
+      };
+      brushes.push(nb);
+      lastCreated = { brushes: [nb], entities: [] };
       last = null;
       return;
     }
@@ -512,9 +545,14 @@ export function parseTextMap(raw: string): TextMapResult {
       const parts = archParts(p.pos, p.size, Number.isFinite(pillar) ? pillar : 32, Number.isFinite(bevel) ? bevel : 32);
       if (!parts) return void errors.push(`${where}: box is too small for an arch`);
       const grp = kv1('group') ? `g:${kv1('group')}` : `g:arch${++seq}`;
+      const layer = kv1('layer')?.trim();
+      const created: Brush[] = [];
       for (const part of parts) {
-        brushes.push({ id: nid('b'), pos: part.pos, size: part.size, material: material || defMat, shape: part.shape, group: grp });
+        const nb: Brush = { id: nid('b'), pos: part.pos, size: part.size, material: material || defMat, shape: part.shape, group: grp, ...(layer ? { layer } : {}) };
+        brushes.push(nb);
+        created.push(nb);
       }
+      lastCreated = { brushes: created, entities: [] };
       last = null;
       return;
     }
@@ -595,9 +633,16 @@ export function parseTextMap(raw: string): TextMapResult {
         material || 'METAL/METALWALL001A'
       );
       if (!pb) return void errors.push(`${where}: "pipe" endpoints are too close together`);
-      pb.id = nid('b');
-      brushes.push(pb);
-      lastCreated = { brushes: [pb], entities: [] };
+      const group = kv1('group');
+      const extras = parseBrushExtras(a.kv);
+      const fullPb: Brush = {
+        ...pb,
+        id: nid('b'),
+        ...(group ? { group: `g:${group}` } : {}),
+        ...extras
+      };
+      brushes.push(fullPb);
+      lastCreated = { brushes: [fullPb], entities: [] };
       last = null;
       return;
     }
@@ -616,6 +661,8 @@ export function parseTextMap(raw: string): TextMapResult {
             ...b,
             id: nid('b'),
             pos: [b.pos[0] + dThree[0] * k, b.pos[1] + dThree[1] * k, b.pos[2] + dThree[2] * k],
+            ...(b.group ? { group: `${b.group}_r${k}` } : {}),
+            ...(b.disp ? { disp: { ...b.disp, heights: [...b.disp.heights], ...(b.disp.alphas ? { alphas: [...b.disp.alphas] } : {}) } } : {}),
             ...(b.faceMats ? { faceMats: { ...b.faceMats } } : {}),
             ...(b.faceUvs ? { faceUvs: { ...b.faceUvs } } : {}),
             ...(b.ent ? { ent: { classname: b.ent.classname, props: { ...b.ent.props }, outputs: b.ent.outputs } } : {})
