@@ -1,13 +1,15 @@
 import * as Y from 'yjs';
-import { checkScene, ConnectionRow, formatConnections, Issue, parseConnections } from '../shared/check';
+import { checkScene, ConnectionRow, estimateMapBudget, formatConnections, Issue, parseConnections } from '../shared/check';
 import { parseCompileLog } from '../shared/compilelog';
 import { registerFgdEntities } from '../shared/fgdParser';
 import { DispPreset } from '../shared/geometry';
 import { getLang, setLang, tr } from '../shared/i18n';
+import { getGameProfile } from '../shared/modstudio';
 import { HollowMode } from '../shared/ops';
 import { collectSceneAssetRefs } from '../shared/optimize';
 import { PREFABS, StarterMapKind } from '../shared/prefabs';
 import { normalizeScene } from '../shared/scene';
+import { parseTextMap, serializeTextMap } from '../shared/textmap';
 import {
   BRUSH_CLASSES,
   Brush,
@@ -42,6 +44,7 @@ import { initGuiStudio } from './guistudio';
 import { initLibrary } from './library';
 import { initTextModal } from './textmodal';
 import { PlaytestAssets, PlaytestSession } from './playtest';
+import { openBspInspectorModal, openEntityReportModal, openGeneratorsModal, openModStudioV1Modal, openNetconModal } from './studios';
 import { Viewport, ViewKind, VIS_CATEGORIES } from './viewport';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -128,10 +131,10 @@ vp.textureLoader = async (mat) => {
   await ensureAssetsIndex();
   return api.assetThumb(mat);
 };
-vp.modelMeshLoader = async (mdl) => {
+vp.modelMeshLoader = async (mdl, skin, body) => {
   if (!api?.assetModelMesh) return null;
   await ensureAssetsIndex();
-  return api.assetModelMesh(mdl);
+  return api.assetModelMesh(mdl, skin, body);
 };
 
 playtest.onChangeLevel = async (nextMap) => {
@@ -147,7 +150,90 @@ playtest.onChangeLevel = async (nextMap) => {
     }
   }
 };
-const collab = new Collab(initialDoc, () => ({ ...vp.getView(), sel: vp.selectedId }));
+const collab = new Collab(initialDoc, () => ({
+  ...vp.getView(),
+  sel: vp.selectedId,
+  ...(playtest.active ? { playtest: playtest.getLocalPlaytestState() } : {})
+}));
+playtest.onPlaytestEvent = (ev) => collab.sendPlaytestEvent(ev);
+collab.onPlaytestEvent = (ev) => playtest.applyRemoteEvent(ev);
+collab.onAssetData = (rel, data) => {
+  void api?.writeModFileRaw?.(rel, data);
+};
+collab.onRoleChange = (role) => {
+  chat('*', role === 'spectator' ? 'Host set your role to Spectator (read-only)' : `Role: ${role}`);
+};
+api?.onNetconLog?.((t) => log(`[HL2] ${t}`));
+api?.onMcpRequest?.(async ({ reqId, tool, args }) => {
+  try {
+    let result: unknown = { ok: false, error: `Unknown tool: ${tool}` };
+    if (tool === 'get_map_summary') {
+      const sc = vp.getScene();
+      result = { skyname: sc.meta.skyname, title: sc.meta.title, budget: estimateMapBudget(sc) };
+    } else if (tool === 'get_srctext') {
+      result = args.selectedOnly
+        ? serializeTextMap(vp.selectedBrushes, vp.selectedEntities, vp.getScene().meta)
+        : serializeTextMap([...vp.brushes.values()], [...vp.entities.values()], vp.getScene().meta);
+    } else if (tool === 'apply_srctext') {
+      const parsed = parseTextMap(String(args.text ?? ''));
+      if (parsed.brushes.length || parsed.entities.length) {
+        vp.doc.transact(() => {
+          for (const b of parsed.brushes) vp.brushes.set(b.id, b);
+          for (const e of parsed.entities) vp.entities.set(e.id, e);
+          if (parsed.meta?.skyname) vp.meta.set('skyname', parsed.meta.skyname);
+          if (parsed.meta?.title) vp.meta.set('title', parsed.meta.title);
+          if (parsed.meta?.notes?.length) vp.meta.set('notes', JSON.stringify([...vp.stickyNotes, ...parsed.meta.notes]));
+        });
+      }
+      result = { insertedBrushes: parsed.brushes.length, insertedEntities: parsed.entities.length, warnings: parsed.warnings, errors: parsed.errors };
+    } else if (tool === 'check_map') {
+      result = checkScene(vp.getScene());
+    } else if (tool === 'optimize_map') {
+      const nodraw = vp.autoNodraw();
+      const nodes = args.autoNodes ? vp.generateNavNodes(256) : 0;
+      result = { nodrawFaces: nodraw, addedInfoNodes: nodes };
+    } else if (tool === 'compile_map') {
+      void compile(false);
+      result = { started: true };
+    } else if (tool === 'capture_viewport') {
+      result = { pngDataUrl: vp.capturePngDataUrl() };
+    } else if (tool === 'get_entities') {
+      const filt = typeof args.classname === 'string' ? args.classname.toLowerCase() : '';
+      result = [...vp.entities.values()].filter((e) => !filt || e.classname.toLowerCase().includes(filt));
+    } else if (tool === 'update_entity') {
+      const id = String(args.id ?? '');
+      const e = vp.entities.get(id);
+      if (e) {
+        vp.updateEntity(id, {
+          ...(args.props && typeof args.props === 'object' ? { props: { ...e.props, ...(args.props as Record<string, string>) } } : {}),
+          ...(typeof args.outputs === 'string' ? { outputs: args.outputs } : {})
+        });
+        result = { ok: true, id };
+      } else {
+        const b = vp.brushes.get(id);
+        if (b && b.ent) {
+          vp.updateBrush(id, {
+            ent: {
+              ...b.ent,
+              ...(args.props && typeof args.props === 'object' ? { props: { ...b.ent.props, ...(args.props as Record<string, string>) } } : {}),
+              ...(typeof args.outputs === 'string' ? { outputs: args.outputs } : {})
+            }
+          });
+          result = { ok: true, id };
+        } else {
+          result = { ok: false, error: `Entity ${id} not found` };
+        }
+      }
+    } else if (tool === 'add_sticky_note') {
+      const pos = fromSource([Number(args.x) || 0, Number(args.y) || 0, Number(args.z) || 0]);
+      vp.addStickyNote(pos, String(args.text ?? ''), String(args.author ?? 'MCP'), String(args.color ?? '#ffd166'));
+      result = { ok: true };
+    }
+    api.sendMcpResponse?.(reqId, result);
+  } catch (err) {
+    api.sendMcpResponse?.(reqId, null, (err as Error).message);
+  }
+});
 
 const SCENE_FILTER = [{ name: 'SrcCoop map', extensions: ['json'] }];
 const VMF_FILTER = [{ name: 'Valve Map', extensions: ['vmf'] }];
@@ -403,6 +489,15 @@ function renderSnapshots(): void {
     sub.style.color = 'var(--dim)';
     sub.style.fontSize = '11px';
     info.append(title, sub);
+    const diffBtn = h('button', 'small', getLang() === 'ru' ? 'Diff 3D' : 'Diff 3D');
+    diffBtn.addEventListener('click', () => {
+      try {
+        vp.setDiffOverlay(normalizeScene(JSON.parse(s.json)));
+        $('snapshots-modal').hidden = true;
+      } catch {
+        /* ignore */
+      }
+    });
     const btn = h('button', 'accent small', getLang() === 'ru' ? 'Восстановить' : 'Restore');
     btn.addEventListener('click', async () => {
       if (collab.connected && !(await uiConfirm('Replace the shared Co-op map for everyone with this snapshot?'))) return;
@@ -416,7 +511,7 @@ function renderSnapshots(): void {
         await uiAlert((e as Error).message);
       }
     });
-    row.append(info, btn);
+    row.append(info, diffBtn, btn);
     box.appendChild(row);
   }
 }
@@ -681,6 +776,11 @@ const textModal = initTextModal(vp, (msg) => {
   refresh(true);
 });
 
+let currentGameDir = '';
+void api?.getSettings?.().then((s) => {
+  if (s?.gameDir) currentGameDir = s.gameDir;
+});
+
 const actions: Record<string, () => void> = {
   studio: () => void openStudio(),
   new: () => openModal('new-modal'),
@@ -770,7 +870,7 @@ const actions: Record<string, () => void> = {
   },
   frame: () => vp.frameSelected(),
   check: () => {
-    issues = checkScene(vp.getScene());
+    issues = checkScene(vp.getScene(), currentGameDir ? { gameFolder: currentGameDir } : undefined);
     vp.select(null);
     forceInspector = true;
     refresh();
@@ -788,6 +888,16 @@ const actions: Record<string, () => void> = {
   srctext: () => textModal.open(),
   gui: () => guiStudio.open(),
   library: () => library.open(),
+  livehl2: () => openNetconModal(api, vp, log),
+  bsp: () => openBspInspectorModal(api, vp, mapName()),
+  gen: () => openGeneratorsModal(vp),
+  modstudio: () => openModStudioV1Modal(api, vp),
+  entrep: () => openEntityReportModal(vp),
+  lmapview: () => vp.toggleLightmapView(),
+  dropfloor: () => {
+    const n = vp.dropSelectedToFloor();
+    log(`[drop] Dropped ${n} object(s) onto surface.\n`);
+  },
   net: () => void openNet(),
   settings: () => void openSettings(),
   help: () => openModal('help-modal')
@@ -1023,7 +1133,11 @@ window.addEventListener('keydown', (e) => {
     void openScene();
   } else if (ctrl && e.code === 'KeyE') {
     e.preventDefault();
-    void exportFile();
+    if (e.shiftKey) actions.entrep();
+    else void exportFile();
+  } else if (e.altKey && e.code === 'KeyD') {
+    e.preventDefault();
+    actions.dropfloor();
   } else if (e.code === 'F5') {
     e.preventDefault();
     if (playtest.active) playtest.stop();
@@ -1094,6 +1208,17 @@ function buildPaletteCommands(): PaletteCmd[] {
     { title: ru ? 'Граф логики (F7)' : 'Logic Graph (F7)', cat: 'View', run: () => graphView.open() },
     { title: ru ? 'SrcText: импорт / экспорт (Ctrl+J)' : 'SrcText: Import / Export (Ctrl+J)', cat: 'Map', run: () => textModal.open() },
     { title: ru ? 'Студия GUI для Source (Меню / Тема / HUD / Диалоги)' : 'Source GUI Studio (Menu / Theme / HUD / Dialogs)', cat: 'Mod', run: () => guiStudio.open() },
+    { title: ru ? 'Live-мост с HL2 (-netconport)' : 'Live HL2 Bridge (-netconport)', cat: 'v1.0 Live', run: () => openNetconModal(api, vp, log) },
+    { title: ru ? 'Инспектор BSP / Порталы (.prt) / EntSpy' : 'BSP / .prt Portals / EntSpy Inspector', cat: 'v1.0 Debug', run: () => openBspInspectorModal(api, vp, mapName()) },
+    { title: ru ? 'Генераторы уровней / Heightmap / Архитектура' : 'Procedural / Heightmap / Arch Generators', cat: 'v1.0 Build', run: () => openGeneratorsModal(vp) },
+    { title: ru ? 'Инди-студия ассетов (VTF / MDL / WAV / LUT / Кампания)' : 'Asset & Mod Studio (VTF / MDL / WAV / LUT / Campaign)', cat: 'v1.0 Studio', run: () => openModStudioV1Modal(api, vp) },
+    { title: ru ? 'Таблица сущностей и массовое редактирование' : 'Entity Report & Bulk Editor', cat: 'v1.0 Edit', run: () => openEntityReportModal(vp) },
+    { title: ru ? 'Плотность лайтмапов (Luxel View)' : 'Toggle Lightmap Density View', cat: 'View', run: () => vp.toggleLightmapView() },
+    { title: ru ? 'Уронить выделенные пропы на пол (Alt+D)' : 'Drop Selected Props to Floor', cat: 'Edit', run: actions.dropfloor },
+    { title: ru ? 'Радиальный массив (×6)' : 'Radial Array (×6)', cat: 'Edit', run: () => void vp.radialArraySelected(6, 360, 0) },
+    { title: ru ? 'Сбросить Diff 3D оверлей' : 'Clear 3D Snapshot Diff Overlay', cat: 'View', run: () => vp.setDiffOverlay(null) },
+    { title: ru ? 'Включить локальный MCP сервер (127.0.0.1:3456)' : 'Start Local MCP Server (127.0.0.1:3456)', cat: 'MCP', run: () => void api?.mcpStart?.(3456).then((r) => log(`[mcp] ${r.ok ? `Listening http://127.0.0.1:${r.port}/mcp` : r.error}\n`)) },
+    { title: ru ? 'Остановить локальный MCP сервер' : 'Stop Local MCP Server', cat: 'MCP', run: () => void api?.mcpStop?.().then(() => log('[mcp] Stopped.\n')) },
     { title: ru ? 'Копировать выделение как SrcText' : 'Copy Selection as SrcText', cat: 'Edit', run: () => void textModal.copySelection() },
     { title: ru ? 'Копировать карту как SrcText' : 'Copy Map as SrcText', cat: 'Edit', run: () => void textModal.copyMap() },
     { title: ru ? 'Библиотека ассетов (F8)' : 'Asset Library (F8)', cat: 'View', run: () => library.open() },
@@ -1758,6 +1883,7 @@ collab.onPresence = (kind, peer) => {
 };
 collab.onPeers = (p) => {
   vp.setPeers(p);
+  if (playtest.active) playtest.applyRemotePeers(p);
   renderPeers();
   const mine = vp.selectedId;
   if (mine) {
@@ -1862,11 +1988,38 @@ function renderPeers(): void {
   box.appendChild(me);
   for (const p of collab.peerList) {
     const row = h('div', 'peer');
+    row.style.display = 'flex';
+    row.style.alignItems = 'center';
+    row.style.gap = '4px';
     const d = h('i');
     d.style.background = p.color;
-    row.append(d, h('span', '', p.name));
-    row.title = 'Teleport camera to peer';
-    row.addEventListener('click', () => vp.jumpTo(p.pos, p.yaw, p.pitch));
+    const nm = h('span', '', `${p.name}${p.role === 'spectator' ? ' [RO]' : p.playtest?.active ? ' [F6]' : ''}`);
+    nm.style.flex = '1';
+    nm.title = 'Teleport camera to peer';
+    nm.addEventListener('click', () => vp.jumpTo(p.pos, p.yaw, p.pitch));
+    const eye = h('button', 'small', vp.followPeerId === p.id ? '●' : '◎');
+    eye.title = 'Spectate / follow peer camera';
+    eye.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      vp.followPeerId = vp.followPeerId === p.id ? null : p.id;
+      renderPeers();
+    });
+    row.append(d, nm, eye);
+    if (hosting && collab.role === 'host') {
+      const roleBtn = h('button', 'small', p.role === 'spectator' ? 'RO' : 'ED');
+      roleBtn.title = 'Toggle role: Editor / Spectator (read-only)';
+      roleBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        collab.sendAdminAction('role', p.id, p.role === 'spectator' ? 'editor' : 'spectator');
+      });
+      const kick = h('button', 'small', '×');
+      kick.title = 'Kick peer';
+      kick.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        collab.sendAdminAction('kick', p.id);
+      });
+      row.append(roleBtn, kick);
+    }
     box.appendChild(row);
   }
 }
@@ -2317,13 +2470,61 @@ function renderMapPanel(box: HTMLElement): void {
   box.appendChild(h('div', 'panel-title', tr('in.map')));
   textRow(box, tr('in.title'), vp.mapTitle, '', 'Chapter 1', (v) => vp.setMapTitle(v));
   textRow(box, tr('in.skybox'), vp.skyname, 'dl-sky', DEFAULT_SKY, (v) => vp.setSky(v || DEFAULT_SKY));
+  const budget = estimateMapBudget(vp.getScene());
+  const prof = getGameProfile(undefined, '');
   box.appendChild(
     h(
       'div',
       'hint',
-      `${vp.brushes.size} solids, ${vp.entities.size} point entities\n${POINT_CLASSES.length + BRUSH_CLASSES.length} entity defs${loadedFgdNames.length ? ` (${loadedFgdNames.join(', ')})` : ''}`
+      `${vp.brushes.size} solids, ${vp.entities.size} point entities | ${prof.label}\n` +
+        `Budget: B ${budget.brushes}/${budget.maxBrushes} (${Math.round((budget.brushes / budget.maxBrushes) * 100)}%) · ` +
+        `S ${budget.brushSides}/${budget.maxBrushSides} · E ${budget.entities}/${budget.maxEntities} · ` +
+        `EntData ${Math.round(budget.entdataBytes / 1024)}/${Math.round(budget.maxEntdataBytes / 1024)} KB`
     )
   );
+  const noteBar = h('div', 'row-wrap');
+  const addNoteBtn = h('button', 'small', '+ 3D Note');
+  addNoteBtn.addEventListener('click', async () => {
+    const txt = await uiPrompt(getLang() === 'ru' ? 'Текст 3D-заметки:' : 'Sticky note text:');
+    if (txt) {
+      vp.addStickyNote(vp.getView().pos, txt, collab.name || 'Mapper', collab.color || '#ffd166');
+      refresh(true);
+    }
+  });
+  noteBar.appendChild(addNoteBtn);
+  const studioBtn = h('button', 'small', tr('tb.modstudio'));
+  studioBtn.addEventListener('click', actions.modstudio);
+  const genBtn = h('button', 'small', tr('tb.gen'));
+  genBtn.addEventListener('click', actions.gen);
+  const liveBtn = h('button', 'small', tr('tb.livehl2'));
+  liveBtn.addEventListener('click', actions.livehl2);
+  const bspBtn = h('button', 'small', tr('tb.bsp'));
+  bspBtn.addEventListener('click', actions.bsp);
+  const erBtn = h('button', 'small', tr('tb.entrep'));
+  erBtn.addEventListener('click', actions.entrep);
+  noteBar.append(liveBtn, bspBtn, genBtn, studioBtn, erBtn);
+  box.appendChild(noteBar);
+  if (vp.stickyNotes.length) {
+    for (const n of vp.stickyNotes) {
+      const nr = h('div', 'row-wrap');
+      const lbl = h('span', 'hint tight', `${n.resolved ? '✓ ' : ''}${n.author}: ${n.text.slice(0, 32)}`);
+      lbl.style.flex = '1';
+      lbl.style.cursor = 'pointer';
+      lbl.addEventListener('click', () => vp.jumpTo(n.pos, 0, 0));
+      const tg = h('button', 'small', n.resolved ? '↺' : '✓');
+      tg.addEventListener('click', () => {
+        vp.toggleStickyNoteResolved(n.id);
+        refresh(true);
+      });
+      const del = h('button', 'small', '×');
+      del.addEventListener('click', () => {
+        vp.deleteStickyNote(n.id);
+        refresh(true);
+      });
+      nr.append(lbl, tg, del);
+      box.appendChild(nr);
+    }
+  }
 
   const wrap = h('div', 'row-wrap');
   const checkBtn = h('button', '', tr('in.checkmap'));
@@ -2585,7 +2786,19 @@ function renderInspector(): void {
         vp.nodrawOtherFaces(lf.brushId, lf.faceIdx);
         refresh(true);
       });
-      faceBar.appendChild(ndBtn);
+      const fitBtn = h('button', 'small', tr('in.fit'));
+      fitBtn.title = 'Fit texture 1×1 across edited face';
+      fitBtn.addEventListener('click', () => {
+        vp.fitFaceTexture(lf.brushId, lf.faceIdx);
+        refresh(true);
+      });
+      const curAlign = brs.find((b) => b.id === lf.brushId)?.faceUvs?.[lf.faceIdx]?.align ?? 'world';
+      const alignBtn = h('button', 'small', `Align: ${curAlign === 'face' ? 'Face' : 'World'}`);
+      alignBtn.addEventListener('click', () => {
+        vp.updateFaceUv(lf.brushId, lf.faceIdx, { align: curAlign === 'face' ? 'world' : 'face' });
+        refresh(true);
+      });
+      faceBar.append(ndBtn, fitBtn, alignBtn);
     }
     if (brs.some((b) => b.faceMats && Object.keys(b.faceMats).length > 0)) {
       const clrFaceBtn = h('button', 'small', 'Reset Faces');
@@ -2662,6 +2875,33 @@ function renderInspector(): void {
       vp.updateEntity(e.id, { classname: v, props: { ...defOf(v).props, ...e.props } });
     });
     if (def.desc) box.appendChild(h('div', 'desc-box', def.desc));
+    const entTools = h('div', 'row-wrap');
+    const dropBtn = h('button', 'small', tr('in.dropfloor'));
+    dropBtn.addEventListener('click', () => {
+      vp.dropSelectedToFloor();
+      refresh(true);
+    });
+    entTools.appendChild(dropBtn);
+    if (e.classname.startsWith('prop_')) {
+      const skIn = h('input');
+      skIn.type = 'number';
+      skIn.min = '0';
+      skIn.max = '31';
+      skIn.style.maxWidth = '52px';
+      skIn.title = 'MDL skin index';
+      skIn.value = String(e.props.skin ?? '0');
+      skIn.addEventListener('change', () => vp.updateEntity(e.id, { props: { ...e.props, skin: String(Math.max(0, Math.round(Number(skIn.value) || 0))) } }));
+      const bdIn = h('input');
+      bdIn.type = 'number';
+      bdIn.min = '0';
+      bdIn.max = '255';
+      bdIn.style.maxWidth = '52px';
+      bdIn.title = 'MDL bodygroup';
+      bdIn.value = String(e.props.body ?? '0');
+      bdIn.addEventListener('change', () => vp.updateEntity(e.id, { props: { ...e.props, body: String(Math.max(0, Math.round(Number(bdIn.value) || 0))) } }));
+      entTools.append(h('span', 'hint tight', 'Skin'), skIn, h('span', 'hint tight', 'Body'), bdIn);
+    }
+    box.appendChild(entTools);
     numRow(box, tr('in.origin'), srcPos(e.pos), (v) => vp.updateEntity(e.id, { pos: fromSrcPos(v) }));
     flagsEditor(box, e.classname, false, e.props, (p) => vp.updateEntity(e.id, { props: p }));
     kvEditor(box, e.props, (p) => vp.updateEntity(e.id, { props: p }));

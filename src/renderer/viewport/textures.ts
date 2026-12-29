@@ -45,14 +45,17 @@ export function hasCustomUv(b: Brush): boolean {
   if (b.uvScale !== undefined && Math.abs(b.uvScale - 0.25) > 1e-4) return true;
   if (b.uvRot !== undefined && Math.abs(b.uvRot) > 1e-3) return true;
   if (b.uvShift && (Math.abs(b.uvShift[0]) > 1e-3 || Math.abs(b.uvShift[1]) > 1e-3)) return true;
+  if (b.faceUvs && Object.keys(b.faceUvs).length > 0) return true;
   return false;
 }
 
-/** Computes Source-aligned world UV coordinates matching vmfExporter.ts (scale, shift, rotation). */
+/** Computes Source-aligned world or face-aligned UV coordinates matching vmfExporter.ts (per-face scale, shift, rotation, align). */
 export function computeBrushFaceUv(
   threeVert: [number, number, number],
   threeNormal: [number, number, number],
-  b: Pick<Brush, 'uvScale' | 'uvShift' | 'uvRot'>
+  b: Pick<Brush, 'uvScale' | 'uvShift' | 'uvRot' | 'faceUvs'>,
+  faceIdx?: number,
+  faceEdgeDir?: [number, number, number]
 ): [number, number] {
   // Convert Three (tx, ty, tz) -> Source (tx, -tz, ty)
   const sx = threeVert[0];
@@ -64,10 +67,28 @@ export function computeBrushFaceUv(
   const ax = Math.abs(nx);
   const ay = Math.abs(ny);
   const az = Math.abs(nz);
+  const fuv = faceIdx !== undefined ? b.faceUvs?.[faceIdx] : undefined;
 
   let bu: [number, number, number] = [1, 0, 0];
   let bv: [number, number, number] = [0, -1, 0];
-  if (ax >= ay && ax >= az) {
+  if (fuv?.align === 'face' && faceEdgeDir) {
+    const ex = faceEdgeDir[0];
+    const ey = -faceEdgeDir[2];
+    const ez = faceEdgeDir[1];
+    const el = Math.hypot(ex, ey, ez);
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    if (el > 1e-4) {
+      bu = [ex / el, ey / el, ez / el];
+      const unx = nx / nl;
+      const uny = ny / nl;
+      const unz = nz / nl;
+      const bx = uny * bu[2] - unz * bu[1];
+      const by = unz * bu[0] - unx * bu[2];
+      const bz = unx * bu[1] - uny * bu[0];
+      const bl = Math.hypot(bx, by, bz) || 1;
+      bv = [bx / bl, by / bl, bz / bl];
+    }
+  } else if (ax >= ay && ax >= az) {
     bu = [0, 1, 0];
     bv = [0, 0, -1];
   } else if (ay > az) {
@@ -75,10 +96,11 @@ export function computeBrushFaceUv(
     bv = [0, 0, -1];
   }
 
-  const sc = b.uvScale && b.uvScale > 0 ? b.uvScale : 0.25;
-  const shiftU = b.uvShift?.[0] ?? 0;
-  const shiftV = b.uvShift?.[1] ?? 0;
-  const rad = ((b.uvRot ?? 0) * Math.PI) / 180;
+  const sc = fuv?.scale && fuv.scale > 0 ? fuv.scale : b.uvScale && b.uvScale > 0 ? b.uvScale : 0.25;
+  const shiftU = fuv?.shift ? fuv.shift[0] : (b.uvShift?.[0] ?? 0);
+  const shiftV = fuv?.shift ? fuv.shift[1] : (b.uvShift?.[1] ?? 0);
+  const rotDeg = fuv?.rot !== undefined ? fuv.rot : (b.uvRot ?? 0);
+  const rad = (rotDeg * Math.PI) / 180;
   const cs = Math.cos(rad);
   const sn = Math.sin(rad);
   const ru: [number, number, number] = [bu[0] * cs - bv[0] * sn, bu[1] * cs - bv[1] * sn, bu[2] * cs - bv[2] * sn];

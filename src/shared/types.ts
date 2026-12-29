@@ -1,5 +1,7 @@
-import type { AssetIndex, AssetThumb, ModelBounds, ModelMeshData } from './assettypes';
+import type { AssetIndex, AssetThumb, MaterialMeta, ModelBounds, ModelMeshData } from './assettypes';
 import type { GuiLoadResult, GuiSavePayload, GuiSaveResult } from './gui';
+import type { BspInfo, PrtData } from './bsp';
+import type { CaptionEntry, SkillBalanceCfg, SoundscapeDef, WeaponScriptCfg } from './modstudio';
 export type V3 = [number, number, number];
 
 export const GRID_SIZES = [1, 2, 4, 8, 16, 32, 64, 128, 256] as const;
@@ -670,6 +672,57 @@ export const ENTITY_DEFS: Record<string, EntityDef> = {
   trigger_gravity: {
     brush: true, shape: 'box', color: 0x72efdd, props: { spawnflags: '1', gravity: '0.35' },
     category: 'Brush: Triggers', desc: 'Changes gravity multiplier (e.g. 0.3 for low-gravity moon jump).'
+  },
+  // --- v1.0.0 Source Entities ---
+  path_track: {
+    brush: false, shape: 'box', color: 0x48bfe3,
+    props: { targetname: '', target: '', orientationtype: '1' }, arrow: true,
+    category: 'Logic & Game Flow', desc: 'Waypoint node for func_tracktrain paths.',
+    outputs: ['OnPass'],
+    inputs: ['EnablePath', 'DisablePath', 'TogglePath']
+  },
+  func_tracktrain: {
+    brush: true, shape: 'box', color: 0x56cfe1,
+    props: { targetname: '', target: '', startspeed: '100', speed: '100', height: '4', wheels: '50', orientationtype: '1', spawnflags: '0' },
+    category: 'Brush: Doors & Movers', desc: 'Brush train / tram moving along a chain of path_track nodes.',
+    inputs: ['SetSpeed', 'SetSpeedDir', 'StartForward', 'StartBackward', 'Stop', 'Resume', 'Toggle', 'TeleportToPathTrack']
+  },
+  move_rope: {
+    brush: false, shape: 'sphere', color: 0xffd166,
+    props: { targetname: '', NextKey: '', Slack: '25', Width: '2', RopeMaterial: 'cable/cable.vmt', Subdiv: '2' },
+    category: 'Audio & FX', desc: 'Start point of a dangling physical rope/cable (links to keyframe_rope via NextKey).',
+    inputs: ['Break']
+  },
+  keyframe_rope: {
+    brush: false, shape: 'sphere', color: 0xf4a261,
+    props: { targetname: '', NextKey: '', Slack: '25', Width: '2', RopeMaterial: 'cable/cable.vmt', Subdiv: '2' },
+    category: 'Audio & FX', desc: 'Continuation or endpoint node for move_rope cables.',
+    inputs: ['Break']
+  },
+  env_soundscape: {
+    brush: false, shape: 'sphere', color: 0x06d6a0,
+    props: { targetname: '', soundscape: 'Nothing', radius: '256', StartDisabled: '0' },
+    category: 'Audio & FX', desc: 'Triggers an ambient soundscape (DSP reverb + layered audio) when entered.',
+    inputs: ['Enable', 'Disable', 'Toggle']
+  },
+  color_correction: {
+    brush: false, shape: 'sphere', color: 0x9b5de5,
+    props: { targetname: 'cc1', filename: 'materials/correction/srcoop.raw', minfalloff: '-1', maxfalloff: '-1', maxweight: '1.0', fadeInDuration: '1', fadeOutDuration: '1', StartDisabled: '0' },
+    category: 'Lighting & Sky', desc: 'Applies a 32x32x32 .raw 3D color-grading LUT across the map or radius.',
+    inputs: ['Enable', 'Disable']
+  },
+  func_instance: {
+    brush: false, shape: 'box', color: 0x80ed99,
+    props: { targetname: '', file: '', angles: '0 0 0', fixup_style: '0' }, arrow: true,
+    category: 'Logic & Game Flow', desc: 'References an external VMF prefab instance file with name fixup.'
+  },
+  game_ui: {
+    brush: false, shape: 'box', color: 0xf15bb5,
+    props: { targetname: 'ui_ctrl', FieldOfView: '-1', spawnflags: '32' },
+    category: 'Logic & Game Flow', desc: 'Captures player WASD/mouse buttons for vanilla HL2 interactive UI & branching dialogs.',
+    flags: [[32, 'Freeze Player'], [64, 'Hide Weapon'], [128, '+USE Deactivates'], [256, 'Jump Deactivates']],
+    outputs: ['PlayerOn', 'PlayerOff', 'PressedForward', 'PressedBack', 'PressedMoveLeft', 'PressedMoveRight', 'PressedAttack', 'PressedAttack2'],
+    inputs: ['Activate', 'Deactivate']
   }
 };
 
@@ -689,12 +742,45 @@ export interface BrushEnt {
   outputs: string;
 }
 
+export interface FaceUv {
+  scale?: number;
+  shift?: [number, number];
+  rot?: number;
+  lightmap?: number;
+  align?: 'world' | 'face';
+}
+
+export interface StickyNote {
+  id: string;
+  pos: V3;
+  author: string;
+  color: string;
+  text: string;
+  resolved?: boolean;
+  createdAt: number;
+}
+
+export interface ColorCorrectionCfg {
+  name: string;
+  exposure: number;
+  contrast: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  lift: [number, number, number];
+  gain: [number, number, number];
+}
+
 export interface Displacement {
-  power: 2 | 3;
-  /** Row-major height offsets ((2^power + 1)^2 values: 25 for power 2, 81 for power 3). */
+  power: 2 | 3 | 4;
+  /** Row-major height offsets ((2^power + 1)^2 values: 25 for power 2, 81 for power 3, 289 for power 4). */
   heights: number[];
   /** Optional blend alpha values per vertex (0..255, same length as heights) for two-layer texture blending. */
   alphas?: number[];
+  /** Optional face index on a box brush (defaults to top +Y face when omitted). */
+  faceIdx?: number;
+  /** Optional 3D sculptural vertex offsets (same length as heights). */
+  offsets?: V3[];
 }
 
 export interface CordonBox {
@@ -716,6 +802,8 @@ export interface Brush {
   polys?: V3[][];
   /** Per-face material overrides (face index -> material path). */
   faceMats?: Record<number, string>;
+  /** Per-face UV/lightmap/alignment overrides (face index -> FaceUv). */
+  faceUvs?: Record<number, FaceUv>;
   /** Texture UV offset [shiftU, shiftV]. */
   uvShift?: [number, number];
   /** Source Engine displacement terrain on top face of box brush. */
@@ -752,6 +840,10 @@ export interface SceneMeta {
   title?: string;
   /** Optional Hammer cordon bounds for fast sub-map test compiles. */
   cordon?: CordonBox;
+  /** Collaborative 3D sticky notes (editor-only, never exported to VMF). */
+  notes?: StickyNote[];
+  /** Live color correction LUT settings for editor/F6 preview & .raw export. */
+  colorCorrection?: ColorCorrectionCfg;
 }
 
 export interface SceneData {
@@ -769,6 +861,16 @@ export function effectiveMaterial(b: Brush): string {
   return b.material;
 }
 
+export interface PeerPlaytestState {
+  active: boolean;
+  pos: V3;
+  yaw: number;
+  pitch: number;
+  hp: number;
+  flash: boolean;
+  weapon: string;
+}
+
 export interface Peer {
   id: string;
   name: string;
@@ -778,6 +880,8 @@ export interface Peer {
   pitch: number;
   sel: string | null;
   seen: number;
+  role?: 'host' | 'editor' | 'spectator';
+  playtest?: PeerPlaytestState;
 }
 
 export type Preset = 'quick' | 'fast' | 'normal' | 'final';
@@ -792,6 +896,10 @@ export interface CompilerSettings {
   vbspArgs: string;
   vvisArgs: string;
   vradArgs: string;
+  netconEnabled?: boolean;
+  netconPort?: number;
+  mcpEnabled?: boolean;
+  mcpPort?: number;
 }
 
 export interface SteamGame {
@@ -906,6 +1014,50 @@ export interface CompileResult {
   ok: boolean;
   /** Leak path in Source coordinates, if vbsp reported a leak. */
   leak: V3[] | null;
+  /** Path to generated .prt visleaf portal file, when present. */
+  prtPath?: string | null;
+  /** Parsed portals ready for viewport overlay, when available. */
+  portals?: V3[][] | null;
+}
+
+export interface CampaignMapNode {
+  name: string;
+  chapter?: number;
+  title?: string;
+  hasJson: boolean;
+  hasBsp: boolean;
+  links: { targetMap: string; landmark: string; valid: boolean }[];
+}
+
+export interface ImportTextureRequest {
+  name: string;
+  folder?: string;
+  w: number;
+  h: number;
+  rgba: Uint8Array;
+  format?: 'dxt1' | 'dxt5' | 'rgba8888';
+  mipmaps?: boolean;
+  generateNormal?: boolean;
+  normalStrength?: number;
+  decal?: boolean;
+  blendSecondMat?: string;
+  surfaceprop?: string;
+}
+
+export interface ImportModelRequest {
+  name: string;
+  fileName: string;
+  bytes: Uint8Array;
+  scale?: number;
+  staticProp?: boolean;
+  surfaceprop?: string;
+  mass?: number;
+}
+
+export interface ImportSoundRequest {
+  name: string;
+  bytes: Uint8Array;
+  loopCue?: boolean;
 }
 
 export interface HostInfo {
@@ -957,8 +1109,42 @@ export interface ElectronApi {
   assetThumb(materialPath: string, maxDim?: number): Promise<AssetThumb | null>;
   assetSkybox?(skyname: string): Promise<Record<'ft' | 'bk' | 'up' | 'dn' | 'rt' | 'lf', AssetThumb> | null>;
   assetModelBounds(modelPath: string): Promise<ModelBounds | null>;
-  assetModelMesh?(modelPath: string): Promise<ModelMeshData | null>;
+  assetModelMesh?(modelPath: string, skin?: number, body?: number): Promise<ModelMeshData | null>;
+  assetMaterialMeta?(materialPath: string): Promise<MaterialMeta | null>;
+  assetVtfThumb?(vtfPath: string, maxDim?: number): Promise<AssetThumb | null>;
   assetSound(soundPath: string): Promise<Uint8Array | null>;
+  // v1.0.0 Live HL2 Bridge (-netconport)
+  netconConnect?(port?: number): Promise<boolean>;
+  netconDisconnect?(): Promise<void>;
+  netconStatus?(): Promise<{ connected: boolean; port: number }>;
+  netconCmd?(cmd: string): Promise<boolean>;
+  netconGetPos?(): Promise<{ pos: V3; yaw: number; pitch: number } | null>;
+  netconSetPos?(pos: V3, yaw: number, pitch: number): Promise<boolean>;
+  onNetconLog?(cb: (text: string) => void): void;
+  // v1.0.0 Local MCP Server (127.0.0.1)
+  mcpStart?(port?: number): Promise<{ ok: boolean; port: number; error?: string }>;
+  mcpStop?(): Promise<void>;
+  mcpStatus?(): Promise<{ running: boolean; port: number }>;
+  onMcpRequest?(cb: (req: { reqId: string; tool: string; args: Record<string, unknown> }) => void): void;
+  sendMcpResponse?(reqId: string, result: unknown, error?: string): void;
+  // v1.0.0 BSP / PRT Inspector & EntSpy
+  bspInspect?(mapName?: string): Promise<{ path: string; info: BspInfo; entities: string } | null>;
+  bspPatchEntities?(filePath: string, newEntities: string): Promise<{ ok: boolean; path?: string; error?: string }>;
+  prtLoad?(filePath?: string): Promise<{ path: string; data: PrtData } | null>;
+  // v1.0.0 Asset & Mod Studio
+  importTexture?(req: ImportTextureRequest): Promise<{ ok: boolean; material?: string; files?: string[]; error?: string }>;
+  importModel?(req: ImportModelRequest): Promise<{ ok: boolean; model?: string; log?: string; error?: string }>;
+  importSound?(req: ImportSoundRequest): Promise<{ ok: boolean; sound?: string; error?: string }>;
+  saveSoundscapes?(fileName: string, entries: SoundscapeDef[]): Promise<{ ok: boolean; path?: string; error?: string }>;
+  saveColorCorrectionLut?(cfg: ColorCorrectionCfg): Promise<{ ok: boolean; path?: string; filename?: string; error?: string }>;
+  saveWeaponScript?(cfg: WeaponScriptCfg): Promise<{ ok: boolean; path?: string; error?: string }>;
+  saveSkillCfg?(cfg: SkillBalanceCfg): Promise<{ ok: boolean; path?: string; error?: string }>;
+  saveCloseCaptions?(language: string, entries: CaptionEntry[]): Promise<{ ok: boolean; path?: string; compiled?: boolean; log?: string; error?: string }>;
+  getCampaignGraph?(): Promise<CampaignMapNode[]>;
+  batchCompile?(): Promise<{ ok: boolean; results: { map: string; ok: boolean; error?: string }[] }>;
+  hostAdmin?(action: 'kick' | 'role', targetPeerId: string, role?: 'editor' | 'spectator'): Promise<boolean>;
+  readModFileRaw?(relPath: string): Promise<Uint8Array | null>;
+  writeModFileRaw?(relPath: string, data: Uint8Array): Promise<boolean>;
 }
 
 declare global {

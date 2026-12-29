@@ -43,16 +43,20 @@ import {
 import { buildStarterScene, PREFABS, StarterMapKind } from '../shared/prefabs';
 import { normalizeScene } from '../shared/scene';
 import { looksLikeTextMap, parseTextMap } from '../shared/textmap';
+import { dropPointToSurface, radialArray } from '../shared/generators';
+import { colorCorrectionToCssFilter } from '../shared/modstudio';
 import {
   Brush,
   BrushEnt,
   CLIP_MAT,
+  ColorCorrectionCfg,
   CordonBox,
   DEFAULT_SKY,
   defOf,
   Displacement,
   effectiveMaterial,
   Entity,
+  FaceUv,
   fromSource,
   LADDER_MAT,
   MATERIALS,
@@ -61,6 +65,7 @@ import {
   SceneData,
   Shape,
   SKY_MAT,
+  StickyNote,
   swapYZ,
   TRIGGER_MAT,
   V3
@@ -136,6 +141,7 @@ interface FaceDragState {
   curHi: V3;
   plane: THREE.Plane;
   brushes: Map<string, { lo: V3; hi: V3 }>;
+  extrude?: boolean;
 }
 
 interface SolidGeoEntry {
@@ -209,7 +215,7 @@ function buildGeoFromSolid(s: Solid, edgeThreshold = 3, uvBrush?: Brush): SolidG
         pos.push(...v);
         if (uvBrush) {
           const wv: [number, number, number] = [uvBrush.pos[0] + v[0] * uvBrush.size[0], uvBrush.pos[1] + v[1] * uvBrush.size[1], uvBrush.pos[2] + v[2] * uvBrush.size[2]];
-          const [uu, vv] = computeBrushFaceUv(wv, fn, uvBrush);
+          const [uu, vv] = computeBrushFaceUv(wv, fn, uvBrush, fi, [ex1, ey1, ez1]);
           uvs.push(uu, vv);
         } else {
           uvs.push(0, 0);
@@ -498,9 +504,11 @@ export class Viewport {
   onPing: (pos: V3) => void = () => {};
   onPickMaterial: (mat: string) => void = () => {};
   textureLoader: ((mat: string) => Promise<{ w: number; h: number; data: Uint8Array } | null>) | null = null;
-  modelMeshLoader: ((mdl: string) => Promise<ModelMeshData | null>) | null = null;
+  modelMeshLoader: ((mdl: string, skin?: number, body?: number) => Promise<ModelMeshData | null>) | null = null;
   useRealTextures = true;
   litPreview = false;
+  lightmapView = false;
+  followPeerId: string | null = null;
   sculptMode: 'height' | 'blend' = 'height';
 
   doc!: Y.Doc;
@@ -581,6 +589,13 @@ export class Viewport {
   private litMats = new Map<string, THREE.MeshLambertMaterial>();
   private litGroup = new THREE.Group();
   private litDirty = true;
+
+  // v1.0.0: PRT portals, light/sound radius gizmos, 3D sticky notes & snapshot diff overlay
+  private portalGroup = new THREE.Group();
+  private lightGizmoGroup = new THREE.Group();
+  private noteGroup = new THREE.Group();
+  private diffGroup = new THREE.Group();
+  private lastPeersList: Peer[] = [];
 
   // Real MDL cache
   private mdlCache = new Map<string, ModelMeshData | null>();
@@ -680,6 +695,11 @@ export class Viewport {
     this.litGroup.visible = false;
     this.scene.add(this.litGroup);
 
+    this.scene.add(this.portalGroup);
+    this.scene.add(this.lightGizmoGroup);
+    this.scene.add(this.noteGroup);
+    this.scene.add(this.diffGroup);
+
     // Build 6 Face Push/Pull handles
     this.faceBox = new THREE.LineSegments(boxEdges, new THREE.LineBasicMaterial({ color: 0xffd166, depthTest: false }));
     this.faceBox.renderOrder = 14;
@@ -740,7 +760,10 @@ export class Viewport {
     this.brushes = doc.getMap<Brush>('brushes');
     this.entities = doc.getMap<Entity>('entities');
     this.meta = doc.getMap<string>('meta');
-    this.undoManager = new Y.UndoManager([this.brushes, this.entities, this.meta], { captureTimeout: 300 });
+    this.undoManager = new Y.UndoManager([this.brushes, this.entities, this.meta], {
+      captureTimeout: 300,
+      trackedOrigins: new Set([null, 'local'])
+    });
 
     const onBrushes = (e: Y.YMapEvent<Brush>): void => {
       for (const k of e.keysChanged) {
@@ -764,6 +787,8 @@ export class Viewport {
     };
     const onMeta = (): void => {
       this.syncCordonVisual();
+      this.rebuildStickyNotePins();
+      this.applyColorCorrectionCss();
       this.onEvent();
     };
     const onDocUpd = (): void => this.onDocChange();
@@ -784,6 +809,8 @@ export class Viewport {
     this.brushes.forEach((b) => this.applyBrush(b));
     this.entities.forEach((en) => this.applyEntity(en));
     this.syncCordonVisual();
+    this.rebuildStickyNotePins();
+    this.applyColorCorrectionCss();
     this.linksDirty = true;
   }
 
@@ -844,6 +871,246 @@ export class Viewport {
   setMapTitle(title: string): void {
     const clean = title.replace(/["\r\n]/g, '').trim().slice(0, 128);
     this.doc.transact(() => this.meta.set('title', clean));
+  }
+
+  get stickyNotes(): StickyNote[] {
+    const raw = this.meta.get('notes');
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw) as StickyNote[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  addStickyNote(pos: V3, text: string, author = 'Mapper', color = '#ffd166'): void {
+    const clean = text.trim().slice(0, 500);
+    if (!clean) return;
+    const notes = [...this.stickyNotes, { id: uid(), pos, author: author.slice(0, 24), color, text: clean, createdAt: Date.now() }];
+    this.doc.transact(() => this.meta.set('notes', JSON.stringify(notes)));
+  }
+
+  toggleStickyNoteResolved(id: string): void {
+    const notes = this.stickyNotes.map((n) => (n.id === id ? { ...n, resolved: !n.resolved } : n));
+    this.doc.transact(() => this.meta.set('notes', JSON.stringify(notes)));
+  }
+
+  deleteStickyNote(id: string): void {
+    const notes = this.stickyNotes.filter((n) => n.id !== id);
+    this.doc.transact(() => this.meta.set('notes', JSON.stringify(notes)));
+  }
+
+  get colorCorrection(): ColorCorrectionCfg | undefined {
+    const raw = this.meta.get('colorCorrection');
+    if (!raw) return undefined;
+    try {
+      return JSON.parse(raw) as ColorCorrectionCfg;
+    } catch {
+      return undefined;
+    }
+  }
+
+  setColorCorrection(cfg: ColorCorrectionCfg | null): void {
+    this.doc.transact(() => {
+      if (cfg) this.meta.set('colorCorrection', JSON.stringify(cfg));
+      else this.meta.delete('colorCorrection');
+    });
+  }
+
+  private applyColorCorrectionCss(): void {
+    this.canvas.style.filter = colorCorrectionToCssFilter(this.colorCorrection);
+  }
+
+  private clearGroup(g: THREE.Group): void {
+    while (g.children.length) {
+      const ch = g.children.pop()!;
+      ch.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        mesh.geometry?.dispose?.();
+        const mat = mesh.material as THREE.Material | THREE.Material[] | undefined;
+        if (Array.isArray(mat)) mat.forEach((m) => m.dispose?.());
+        else mat?.dispose?.();
+      });
+    }
+  }
+
+  private rebuildStickyNotePins(): void {
+    this.clearGroup(this.noteGroup);
+    for (const n of this.stickyNotes) {
+      if (n.resolved) continue;
+      const cv = document.createElement('canvas');
+      cv.width = 256;
+      cv.height = 64;
+      const ctx = cv.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = n.color || '#ffd166';
+        ctx.fillRect(0, 0, 256, 64);
+        ctx.strokeStyle = '#111';
+        ctx.lineWidth = 4;
+        ctx.strokeRect(2, 2, 252, 60);
+        ctx.fillStyle = '#111';
+        ctx.font = 'bold 20px sans-serif';
+        ctx.fillText(n.author, 10, 24);
+        ctx.font = '18px sans-serif';
+        ctx.fillText(n.text.slice(0, 24), 10, 48);
+      }
+      const tex = new THREE.CanvasTexture(cv);
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+      sp.position.set(n.pos[0], n.pos[1] + 24, n.pos[2]);
+      sp.scale.set(96, 24, 1);
+      sp.renderOrder = 30;
+      this.noteGroup.add(sp);
+    }
+  }
+
+  /** Draws Source `.prt` visleaf portals in the 3D viewport (null clears). */
+  setPortals(portals: V3[][] | null): void {
+    this.clearGroup(this.portalGroup);
+    if (!portals?.length) return;
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65 });
+    for (const poly of portals.slice(0, 4000)) {
+      if (poly.length < 3) continue;
+      const pts = [...poly.map((p) => new THREE.Vector3(...p)), new THREE.Vector3(...poly[0])];
+      const geo = new THREE.BufferGeometry().setFromPoints(pts);
+      const line = new THREE.Line(geo, lineMat.clone());
+      line.renderOrder = 5;
+      line.raycast = () => {};
+      this.portalGroup.add(line);
+    }
+  }
+
+  /** Visual 3D diff against another SceneData snapshot (green=added, yellow=changed, red=removed). */
+  setDiffOverlay(other: SceneData | null): void {
+    this.clearGroup(this.diffGroup);
+    if (!other) return;
+    const otherMap = new Map(other.brushes.map((b) => [b.id, b]));
+    const curMap = new Map<string, Brush>();
+    this.brushes.forEach((b) => curMap.set(b.id, b));
+    const addBox = (pos: V3, size: V3, color: number): void => {
+      const wire = new THREE.LineSegments(boxEdges, new THREE.LineBasicMaterial({ color, depthTest: false }));
+      wire.position.set(...pos);
+      wire.scale.set(size[0] + 2, size[1] + 2, size[2] + 2);
+      wire.renderOrder = 26;
+      wire.raycast = () => {};
+      this.diffGroup.add(wire);
+    };
+    curMap.forEach((b, id) => {
+      const ob = otherMap.get(id);
+      if (!ob) addBox(b.pos, b.size, 0x22c55e);
+      else if (JSON.stringify(ob.pos) !== JSON.stringify(b.pos) || JSON.stringify(ob.size) !== JSON.stringify(b.size) || ob.material !== b.material) {
+        addBox(b.pos, b.size, 0xfacc15);
+      }
+    });
+    otherMap.forEach((ob, id) => {
+      if (!curMap.has(id)) addBox(ob.pos, ob.size, 0xef4444);
+    });
+  }
+
+  toggleLightmapView(): void {
+    this.lightmapView = !this.lightmapView;
+    this.brushes.forEach((b) => {
+      const it = this.items.get(b.id);
+      if (!it) return;
+      if (this.lightmapView) {
+        const lm = b.lightmap ?? 16;
+        const col = lm <= 8 ? 0x22c55e : lm <= 16 ? 0xf59e0b : 0xef4444;
+        it.mesh.material = new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.78 });
+      } else {
+        this.applyBrush(b);
+      }
+    });
+    this.onEvent();
+  }
+
+  /** Drops selected point entities & props straight down onto the nearest floor/ramp/displacement. */
+  dropSelectedToFloor(): number {
+    const sc = this.getScene();
+    const selEnts = this.selectedEntities;
+    if (!selEnts.length) return 0;
+    let moved = 0;
+    this.doc.transact(() => {
+      for (const e of selEnts) {
+        const np = dropPointToSurface(e.pos, 0, sc);
+        if (Math.abs(np[1] - e.pos[1]) > 0.1) {
+          this.entities.set(e.id, { ...e, pos: np });
+          moved++;
+        }
+      }
+    });
+    return moved;
+  }
+
+  /** Duplicates the current selection in a radial/helical array around world origin. */
+  radialArraySelected(count = 6, totalAngleDeg = 360, stepY = 0): number {
+    const brs = this.selectedBrushes;
+    const ents = this.selectedEntities;
+    if (!brs.length && !ents.length) return 0;
+    const res = radialArray(brs, ents, [0, 0, 0], count, totalAngleDeg, stepY);
+    this.doc.transact(() => {
+      for (const b of res.brushes) this.brushes.set(b.id, b);
+      for (const e of res.entities) this.entities.set(e.id, e);
+    });
+    return res.brushes.length + res.entities.length;
+  }
+
+  /** Updates per-face UV / lightmap / alignment override on a single brush face. */
+  updateFaceUv(brushId: string, faceIdx: number, patch: Partial<FaceUv>): void {
+    const b = this.brushes.get(brushId);
+    if (!b) return;
+    const next = { ...(b.faceUvs ?? {}) };
+    next[faceIdx] = { ...(next[faceIdx] ?? {}), ...patch };
+    this.updateBrush(brushId, { faceUvs: next });
+  }
+
+  /** Fits texture 1x1 cleanly across the given box face. */
+  fitFaceTexture(brushId: string, faceIdx: number): void {
+    const b = this.brushes.get(brushId);
+    if (!b) return;
+    const span = Math.max(b.size[0], b.size[1], b.size[2], 16);
+    const scale = Math.max(0.02, Math.round((span / 512) * 1000) / 1000);
+    this.updateFaceUv(brushId, faceIdx, { scale, shift: [0, 0], align: 'face' });
+  }
+
+  /** Captures the current 3D viewport as a PNG data URL (used by Workshop Preview & MCP). */
+  capturePngDataUrl(): string {
+    this.renderer.render(this.scene, this.cam);
+    return this.canvas.toDataURL('image/png');
+  }
+
+  private rebuildLightGizmos(): void {
+    this.clearGroup(this.lightGizmoGroup);
+    if (this.selected.size !== 1) return;
+    const id = this.selectedId;
+    if (!id) return;
+    const e = this.entities.get(id);
+    if (!e) return;
+    if (e.classname === 'light' || e.classname === 'ambient_generic' || e.classname === 'env_soundscape') {
+      const rawR = e.classname === 'light'
+        ? (Number((e.props._light ?? '').trim().split(/\s+/)[3]) || 250) * 1.4
+        : Number(e.props.radius ?? '256') || 256;
+      const r = Math.max(32, Math.min(2048, rawR));
+      const col = e.classname === 'light' ? 0xffe14d : 0x06d6a0;
+      const geo = new THREE.WireframeGeometry(new THREE.SphereGeometry(r, 12, 8));
+      const m = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.25, depthWrite: false }));
+      m.position.set(...e.pos);
+      m.raycast = () => {};
+      this.lightGizmoGroup.add(m);
+    } else if (e.classname === 'light_spot' || e.classname === 'point_spotlight') {
+      const coneDeg = Math.max(5, Math.min(85, Number(e.props._cone ?? '45') || 45));
+      const len = Number(e.props.spotlightlength ?? '280') || 280;
+      const r = Math.tan(THREE.MathUtils.degToRad(coneDeg)) * len;
+      const geo = new THREE.WireframeGeometry(new THREE.ConeGeometry(r, len, 12, 1, true));
+      geo.translate(0, -len / 2, 0);
+      const m = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xffd23c, transparent: true, opacity: 0.35, depthWrite: false }));
+      m.position.set(...e.pos);
+      const p = Number(e.props.pitch ?? '-90');
+      const ang = (e.props.angles ?? '0 0 0').trim().split(/\s+/).map(Number);
+      m.rotation.order = 'YXZ';
+      m.rotation.set(THREE.MathUtils.degToRad((Number.isFinite(p) ? p : -90) + 90), THREE.MathUtils.degToRad(ang[1] || 0), 0);
+      m.raycast = () => {};
+      this.lightGizmoGroup.add(m);
+    }
   }
 
   // ---------- Cordon Bounds ----------
@@ -2312,12 +2579,16 @@ export class Viewport {
   getScene(): SceneData {
     const title = this.mapTitle;
     const cordon = this.cordon;
+    const notes = this.stickyNotes;
+    const cc = this.colorCorrection;
     return {
       version: 2,
       meta: {
         skyname: this.skyname,
         ...(title ? { title } : {}),
-        ...(cordon ? { cordon } : {})
+        ...(cordon ? { cordon } : {}),
+        ...(notes.length ? { notes } : {}),
+        ...(cc ? { colorCorrection: cc } : {})
       },
       brushes: [...this.brushes.values()],
       entities: [...this.entities.values()]
@@ -2334,6 +2605,10 @@ export class Viewport {
       this.meta.set('title', d.meta?.title ?? '');
       if (d.meta?.cordon) this.meta.set('cordon', JSON.stringify(d.meta.cordon));
       else this.meta.delete('cordon');
+      if (d.meta?.notes?.length) this.meta.set('notes', JSON.stringify(d.meta.notes));
+      else this.meta.delete('notes');
+      if (d.meta?.colorCorrection) this.meta.set('colorCorrection', JSON.stringify(d.meta.colorCorrection));
+      else this.meta.delete('colorCorrection');
     });
     this.undoManager.clear();
     this.hidden.clear();
@@ -2460,6 +2735,7 @@ export class Viewport {
   }
 
   setPeers(list: Peer[]): void {
+    this.lastPeersList = list;
     const alive = new Set(list.map((p) => p.id));
     for (const [id, a] of this.peers) {
       if (alive.has(id)) continue;
@@ -2603,6 +2879,27 @@ export class Viewport {
     this.entities.forEach((e) => {
       for (const r of parseConnections(e.outputs).rows) {
         for (const t of findTargets(r.target)) drawLink(e.id, e.pos, t.id, t.pos);
+      }
+      if (e.classname === 'path_track' && e.props.target) {
+        for (const t of findTargets(e.props.target)) {
+          const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...e.pos), new THREE.Vector3(...t.pos)]);
+          const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x48bfe3, transparent: true, opacity: 0.85 }));
+          line.renderOrder = 8;
+          line.raycast = () => {};
+          this.linkGroup.add(line);
+        }
+      }
+      if ((e.classname === 'move_rope' || e.classname === 'keyframe_rope') && e.props.NextKey) {
+        const slack = Math.max(0, Number(e.props.Slack ?? '25') || 25);
+        for (const t of findTargets(e.props.NextKey)) {
+          const mid: V3 = [(e.pos[0] + t.pos[0]) / 2, Math.min(e.pos[1], t.pos[1]) - slack, (e.pos[2] + t.pos[2]) / 2];
+          const curve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(...e.pos), new THREE.Vector3(...mid), new THREE.Vector3(...t.pos));
+          const geo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(16));
+          const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0.9 }));
+          line.renderOrder = 8;
+          line.raycast = () => {};
+          this.linkGroup.add(line);
+        }
       }
     });
     // AI Navigation info_node connectivity preview
@@ -2828,7 +3125,10 @@ export class Viewport {
       attr.needsUpdate = true;
     }
     if (e.classname.startsWith('prop_') && e.props.model && this.modelMeshLoader) {
-      const mdlKey = e.props.model.trim().replace(/\\/g, '/').toLowerCase();
+      const skinVal = Math.max(0, Math.floor(Number(e.props.skin ?? '0') || 0));
+      const bodyVal = Math.max(0, Math.floor(Number(e.props.body ?? '0') || 0));
+      const rawMdl = e.props.model.trim().replace(/\\/g, '/').toLowerCase();
+      const mdlKey = `${rawMdl}::${skinVal}::${bodyVal}`;
       if (it.mdlKey !== mdlKey) {
         if (it.mdlGroup) it.mesh.remove(it.mdlGroup);
         it.mdlDispose?.();
@@ -2859,13 +3159,15 @@ export class Viewport {
         if (cached) attach(cached);
         else if (cached === undefined && !this.mdlPending.has(mdlKey)) {
           this.mdlPending.add(mdlKey);
-          this.modelMeshLoader(mdlKey)
+          this.modelMeshLoader(rawMdl, skinVal, bodyVal)
             .then((data) => {
               this.mdlPending.delete(mdlKey);
               this.mdlCache.set(mdlKey, data);
               if (data) {
                 this.entities.forEach((ent) => {
-                  if (ent.classname.startsWith('prop_') && ent.props.model?.trim().replace(/\\/g, '/').toLowerCase() === mdlKey) {
+                  const sk = Math.max(0, Math.floor(Number(ent.props.skin ?? '0') || 0));
+                  const bd = Math.max(0, Math.floor(Number(ent.props.body ?? '0') || 0));
+                  if (ent.classname.startsWith('prop_') && `${ent.props.model?.trim().replace(/\\/g, '/').toLowerCase()}::${sk}::${bd}` === mdlKey) {
                     this.applyEntity(ent);
                   }
                 });
@@ -2981,6 +3283,7 @@ export class Viewport {
     this.faceGroup.visible = false;
     this.ladderHandleGroup.visible = false;
     this.clearVertexHandles();
+    this.rebuildLightGizmos();
     if (this.tool === 'vertex') {
       this.group = false;
       this.rebuildVertexHandles();
@@ -3282,7 +3585,8 @@ export class Viewport {
       curLo: [...bb.lo] as V3,
       curHi: [...bb.hi] as V3,
       plane,
-      brushes
+      brushes,
+      extrude: e.shiftKey
     };
     this.faceHudExtra = '';
     return true;
@@ -3352,9 +3656,38 @@ export class Viewport {
     }
     if (updates.length) {
       this.doc.transact(() => {
-        for (const [id, p] of updates) {
-          const b = this.brushes.get(id);
-          if (b) this.brushes.set(id, { ...b, pos: p.pos, size: p.size });
+        if (fd.extrude) {
+          for (const [id, p] of updates) {
+            const b = this.brushes.get(id);
+            const orig = fd.brushes.get(id);
+            if (!b || !orig) continue;
+            const origPart = fromRange(orig.lo, orig.hi);
+            const m = this.items.get(id)?.mesh;
+            if (m) {
+              m.position.set(...origPart.pos);
+              m.scale.set(...origPart.size);
+            }
+            const extLo: V3 = [...orig.lo] as V3;
+            const extHi: V3 = [...orig.hi] as V3;
+            const pRange = toRange(p);
+            if (fd.side === 'hi') {
+              extLo[fd.axis] = orig.hi[fd.axis];
+              extHi[fd.axis] = pRange.hi[fd.axis];
+            } else {
+              extHi[fd.axis] = orig.lo[fd.axis];
+              extLo[fd.axis] = pRange.lo[fd.axis];
+            }
+            if (extHi[fd.axis] - extLo[fd.axis] >= 1) {
+              const ep = fromRange(extLo, extHi);
+              const newId = uid();
+              this.brushes.set(newId, { ...b, id: newId, pos: ep.pos, size: ep.size });
+            }
+          }
+        } else {
+          for (const [id, p] of updates) {
+            const b = this.brushes.get(id);
+            if (b) this.brushes.set(id, { ...b, pos: p.pos, size: p.size });
+          }
         }
       });
     }
@@ -4490,7 +4823,20 @@ export class Viewport {
   private loop = (t: number): void => {
     const dt = Math.min((t - this.last) / 1000, 0.1);
     this.last = t;
-    if (this.look) this.fly(dt);
+    if (this.look) {
+      this.followPeerId = null;
+      this.fly(dt);
+    } else if (this.followPeerId) {
+      const target = this.lastPeersList.find((p) => p.id === this.followPeerId);
+      if (target) {
+        this.persp.position.lerp(new THREE.Vector3(...target.pos), Math.min(1, dt * 8));
+        this.yaw = target.yaw;
+        this.pitch = target.pitch;
+        this.applyLook();
+      } else {
+        this.followPeerId = null;
+      }
+    }
     if (this.linksDirty) this.rebuildLogicLinks();
     if (this.litDirty && this.litPreview) this.rebuildLitLights();
     const now = performance.now();

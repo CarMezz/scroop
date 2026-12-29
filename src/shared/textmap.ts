@@ -21,7 +21,8 @@
  *   prefab id x y z [rot=0|90|180|270]
  */
 import { parseConnections } from './check';
-import { DispPreset, makeDisplacement, rotateShape } from './geometry';
+import { pipeBrushBetween } from './generators';
+import { dispSide, DispPreset, makeDisplacement, rotateShape } from './geometry';
 import { appendRow, formatRow } from './logicgraph';
 import { archParts, boundsOf, HollowMode, Part, rotateBox90, stairsParts, stairsRampShape, transformEntPoints } from './ops';
 import { PREFABS } from './prefabs';
@@ -51,7 +52,7 @@ export interface TextMapResult {
   errors: string[];
 }
 
-const COMMANDS = ['meta', 'brush', 'box', 'room', 'wall', 'stairs', 'ramp', 'arch', 'terrain', 'ent', 'entity', 'bent', 'brushent', 'prefab'];
+const COMMANDS = ['meta', 'brush', 'box', 'room', 'wall', 'stairs', 'ramp', 'arch', 'terrain', 'ent', 'entity', 'bent', 'brushent', 'prefab', 'note', 'pipe', 'repeat'];
 const LIMIT = 16384;
 
 // ------------------------------------------------------------------ text helpers
@@ -279,10 +280,40 @@ function entProps(classname: string, brush: boolean, kv: Record<string, string[]
   const props: Record<string, string> = { ...defOf(classname, brush).props };
   for (const [k0, v] of Object.entries(kv)) {
     const k = k0.toLowerCase();
-    if (['mat', 'material', 'tex', 'group', 'shape', 'yaw', 'rot'].includes(k)) continue;
+    if (['mat', 'material', 'tex', 'group', 'shape', 'yaw', 'rot', 'layer', 'uvscale', 'uvrot', 'uvshift', 'lm', 'face'].includes(k)) continue;
     props[k === 'name' ? 'targetname' : k0] = v[v.length - 1];
   }
   return props;
+}
+
+function parseBrushExtras(kv: Record<string, string[]>): Partial<Brush> {
+  const out: Partial<Brush> = {};
+  const layer = kv.layer?.[0]?.trim();
+  if (layer) out.layer = layer;
+  const sc = Number(kv.uvScale?.[0] ?? kv.uvscale?.[0]);
+  if (Number.isFinite(sc) && sc >= 0.01 && sc <= 64) out.uvScale = sc;
+  const uvr = Number(kv.uvRot?.[0] ?? kv.uvrot?.[0]);
+  if (Number.isFinite(uvr)) out.uvRot = ((uvr % 360) + 360) % 360;
+  const uvs = kv.uvShift?.[0] ?? kv.uvshift?.[0];
+  if (uvs) {
+    const pts = uvs.trim().split(/[\s,]+/).map(Number);
+    if (pts.length === 2 && pts.every(Number.isFinite)) out.uvShift = [pts[0], pts[1]];
+  }
+  const lm = Number(kv.lm?.[0]);
+  if (Number.isFinite(lm) && lm >= 2 && lm <= 256) out.lightmap = Math.round(lm);
+  const faceRaw = kv.face?.[0];
+  if (faceRaw) {
+    const fm: Record<number, string> = {};
+    for (const pair of faceRaw.split(',')) {
+      const ci = pair.indexOf(':');
+      if (ci <= 0) continue;
+      const fi = Number(pair.slice(0, ci).trim());
+      const mat = upMat(pair.slice(ci + 1));
+      if (Number.isInteger(fi) && fi >= 0 && fi < 64 && mat) fm[fi] = mat;
+    }
+    if (Object.keys(fm).length) out.faceMats = fm;
+  }
+  return out;
 }
 
 export function parseTextMap(raw: string): TextMapResult {
@@ -295,6 +326,7 @@ export function parseTextMap(raw: string): TextMapResult {
   let seq = 0;
   const nid = (p: string): string => `${p}${++seq}`;
   let last: { kind: 'ent'; ent: Entity } | { kind: 'bent'; brushes: Brush[] } | null = null;
+  let lastCreated: { brushes: Brush[]; entities: Entity[] } | null = null;
   const groupDefs = new Map<string, Brush[]>();
   let count = 0;
 
@@ -369,15 +401,19 @@ export function parseTextMap(raw: string): TextMapResult {
       }
       const rot = parseRot(a.kv, warnings, where);
       const group = kv1('group');
-      brushes.push({
+      const extras = parseBrushExtras(a.kv);
+      const nb: Brush = {
         id: nid('b'),
         pos: p.pos,
         size: p.size,
         material: material || defMat,
         shape,
         ...(rot ? { rot } : {}),
-        ...(group ? { group: `g:${group}` } : {})
-      });
+        ...(group ? { group: `g:${group}` } : {}),
+        ...extras
+      };
+      brushes.push(nb);
+      lastCreated = { brushes: [nb], entities: [] };
       last = null;
       return;
     }
@@ -493,18 +529,107 @@ export function parseTextMap(raw: string): TextMapResult {
       const ampRaw = num(kv1('amp') ?? '48');
       const amp = Number.isFinite(ampRaw) ? Math.max(0, Math.min(1024, ampRaw)) : 48;
       const powerRaw = num(kv1('power') ?? '2');
-      const power: 2 | 3 = powerRaw === 3 ? 3 : 2;
-      const disp = makeDisplacement(power, preset, amp);
+      const power: 2 | 3 | 4 = powerRaw === 4 ? 4 : powerRaw === 3 ? 3 : 2;
+      const side = dispSide(power);
+      const wantLen = side * side;
+      let disp = makeDisplacement(power, preset, amp);
+      const hStr = kv1('heights');
+      if (hStr) {
+        const hs = hStr.split(/[,\s]+/).map(Number).filter(Number.isFinite);
+        if (hs.length === wantLen) disp = { ...disp, heights: hs };
+        else warnings.push(`${where}: terrain heights expected ${wantLen} values, got ${hs.length}`);
+      }
+      const aStr = kv1('alphas');
+      if (aStr) {
+        const as = aStr.split(/[,\s]+/).map(Number).filter(Number.isFinite).map((v) => Math.max(0, Math.min(255, Math.round(v))));
+        if (as.length === wantLen) disp = { ...disp, alphas: as };
+        else warnings.push(`${where}: terrain alphas expected ${wantLen} values, got ${as.length}`);
+      }
       const group = kv1('group');
-      brushes.push({
+      const extras = parseBrushExtras(a.kv);
+      const nb: Brush = {
         id: nid('b'),
         pos: p.pos,
         size: p.size,
         material: material || 'NATURE/GRASSFLOOR002A',
         shape: 'box',
         disp,
-        ...(group ? { group: `g:${group}` } : {})
+        ...(group ? { group: `g:${group}` } : {}),
+        ...extras
+      };
+      brushes.push(nb);
+      lastCreated = { brushes: [nb], entities: [] };
+      last = null;
+      return;
+    }
+
+    if (cmd === 'note') {
+      const c = numeric.slice(0, 3);
+      if (c.length < 3) return void errors.push(`${where}: "note" needs x y z "text"`);
+      const textMsg = words.join(' ').trim();
+      if (!textMsg) return void errors.push(`${where}: "note" needs quoted message text`);
+      const author = kv1('author') ?? 'AI';
+      const color = kv1('color') ?? '#ffd166';
+      const notes = ((meta ??= {}).notes ??= []);
+      notes.push({
+        id: nid('note'),
+        pos: fromSource(c as V3),
+        author: author.slice(0, 24),
+        color: /^#[0-9a-f]{6}$/i.test(color) ? color : '#ffd166',
+        text: textMsg.slice(0, 500),
+        createdAt: Date.now()
       });
+      last = null;
+      return;
+    }
+
+    if (cmd === 'pipe') {
+      if (numeric.length < 6) return void errors.push(`${where}: "pipe" needs 6 numbers x1 y1 z1 x2 y2 z2`);
+      const rad = Number(kv1('radius') ?? '16') || 16;
+      const sides = Number(kv1('sides') ?? '8') || 8;
+      const pb = pipeBrushBetween(
+        [numeric[0], numeric[1], numeric[2]],
+        [numeric[3], numeric[4], numeric[5]],
+        rad,
+        sides,
+        material || 'METAL/METALWALL001A'
+      );
+      if (!pb) return void errors.push(`${where}: "pipe" endpoints are too close together`);
+      pb.id = nid('b');
+      brushes.push(pb);
+      lastCreated = { brushes: [pb], entities: [] };
+      last = null;
+      return;
+    }
+
+    if (cmd === 'repeat') {
+      if (!lastCreated || (!lastCreated.brushes.length && !lastCreated.entities.length)) {
+        warnings.push(`${where}: "repeat" has no previous brush/entity to repeat`);
+        return;
+      }
+      const repCount = Math.max(1, Math.min(64, Math.round(Number(kv1('count') ?? '2') || 2)));
+      const dSrc: V3 = [Number(kv1('dx') ?? '0') || 0, Number(kv1('dy') ?? '0') || 0, Number(kv1('dz') ?? '0') || 0];
+      const dThree = fromSource(dSrc);
+      for (let k = 1; k < repCount; k++) {
+        for (const b of lastCreated.brushes) {
+          brushes.push({
+            ...b,
+            id: nid('b'),
+            pos: [b.pos[0] + dThree[0] * k, b.pos[1] + dThree[1] * k, b.pos[2] + dThree[2] * k],
+            ...(b.faceMats ? { faceMats: { ...b.faceMats } } : {}),
+            ...(b.faceUvs ? { faceUvs: { ...b.faceUvs } } : {}),
+            ...(b.ent ? { ent: { classname: b.ent.classname, props: { ...b.ent.props }, outputs: b.ent.outputs } } : {})
+          });
+        }
+        for (const e of lastCreated.entities) {
+          entities.push({
+            ...e,
+            id: nid('e'),
+            pos: [e.pos[0] + dThree[0] * k, e.pos[1] + dThree[1] * k, e.pos[2] + dThree[2] * k],
+            props: { ...e.props }
+          });
+        }
+      }
       last = null;
       return;
     }
@@ -517,8 +642,17 @@ export function parseTextMap(raw: string): TextMapResult {
       checkRange(c);
       if (!ENTITY_DEFS[classname]) warnings.push(`${where}: "${classname}" is not a built-in class (fine if your .fgd has it)`);
       else if (ENTITY_DEFS[classname].brush) warnings.push(`${where}: "${classname}" is a brush entity; use "bent" with a box`);
-      const e: Entity = { id: nid('e'), classname, pos: fromSource(c as V3), size: [16, 16, 16], props: entProps(classname, false, a.kv), outputs: '' };
+      const e: Entity = {
+        id: nid('e'),
+        classname,
+        pos: fromSource(c as V3),
+        size: [16, 16, 16],
+        props: entProps(classname, false, a.kv),
+        outputs: '',
+        ...(kv1('layer') ? { layer: kv1('layer') } : {})
+      };
       entities.push(e);
+      lastCreated = { brushes: [], entities: [e] };
       last = { kind: 'ent', ent: e };
       return;
     }
@@ -534,6 +668,7 @@ export function parseTextMap(raw: string): TextMapResult {
       const gkey = group ? `g:${group}` : undefined;
       const mat = kv1('mat') ?? kv1('material') ?? kv1('tex') ?? words[1];
       const rot = parseRot(a.kv, warnings, where);
+      const extras = parseBrushExtras(a.kv);
       const b: Brush = {
         id: nid('b'),
         pos: p.pos,
@@ -542,9 +677,11 @@ export function parseTextMap(raw: string): TextMapResult {
         shape: 'box',
         ent: { classname, props: entProps(classname, true, a.kv), outputs: '' },
         ...(rot ? { rot } : {}),
-        ...(gkey ? { group: gkey } : {})
+        ...(gkey ? { group: gkey } : {}),
+        ...extras
       };
       brushes.push(b);
+      lastCreated = { brushes: [b], entities: [] };
       if (gkey) {
         const first = groupDefs.get(gkey);
         if (first) {
@@ -663,8 +800,21 @@ export function serializeTextMap(brushes: Brush[], entities: Entity[], meta?: Pa
       .filter(([, v]) => v !== '')
       .map(([k, v]) => `${k}=${q(v)}`)
       .join(' ');
+  const brushExtrasText = (b: Brush): string => {
+    const parts: string[] = [];
+    if (b.layer) parts.push(`layer=${q(b.layer)}`);
+    if (b.uvScale !== undefined && Math.abs(b.uvScale - 0.25) > 1e-4) parts.push(`uvScale=${fmt(b.uvScale)}`);
+    if (b.uvRot !== undefined && Math.abs(b.uvRot) > 1e-3) parts.push(`uvRot=${fmt(b.uvRot)}`);
+    if (b.uvShift && (Math.abs(b.uvShift[0]) > 1e-3 || Math.abs(b.uvShift[1]) > 1e-3)) parts.push(`uvShift="${fmt(b.uvShift[0])} ${fmt(b.uvShift[1])}"`);
+    if (b.lightmap !== undefined && b.lightmap !== 16) parts.push(`lm=${Math.round(b.lightmap)}`);
+    if (b.faceMats && Object.keys(b.faceMats).length) {
+      const fList = Object.entries(b.faceMats).map(([fi, fm]) => `${fi}:${fm}`).join(',');
+      parts.push(`face=${q(fList)}`);
+    }
+    return parts.length ? ' ' + parts.join(' ') : '';
+  };
   for (const b of brushes) {
-    if (b.polys || b.disp) {
+    if (b.polys) {
       skipped++;
       continue;
     }
@@ -673,24 +823,36 @@ export function serializeTextMap(brushes: Brush[], entities: Entity[], meta?: Pa
     const nums = [c[0] - s[0] / 2, c[1] - s[1] / 2, c[2] - s[2] / 2, c[0] + s[0] / 2, c[1] + s[1] / 2, c[2] + s[2] / 2].map(fmt).join(' ');
     const g = gname(b.group);
     const rt = rotText(b.rot);
+    const ex = brushExtrasText(b);
+    if (b.disp) {
+      const hList = b.disp.heights.map((h) => Math.round(h * 10) / 10).join(',');
+      const aPart = b.disp.alphas ? ` alphas="${b.disp.alphas.join(',')}"` : '';
+      out.push(`terrain ${nums} power=${b.disp.power} heights="${hList}"${aPart}${g ? ` group=${g}` : ''}${ex} ${b.material}`);
+      continue;
+    }
     if (b.ent) {
       const props = kvText(b.ent.props);
-      out.push(`bent ${b.ent.classname} ${nums}${rt}${g ? ` group=${g}` : ''}${props ? ` ${props}` : ''}`);
+      out.push(`bent ${b.ent.classname} ${nums}${rt}${g ? ` group=${g}` : ''}${ex}${props ? ` ${props}` : ''}`);
       const key = `${g ?? b.id}|${b.ent.classname}`;
       if (!doneGroupEnt.has(key)) {
         doneGroupEnt.add(key);
         emitOuts(b.ent.outputs);
       }
     } else {
-      out.push(`brush ${nums} ${b.material}${b.shape !== 'box' ? ` shape=${b.shape}` : ''}${rt}${g ? ` group=${g}` : ''}`);
+      out.push(`brush ${nums} ${b.material}${b.shape !== 'box' ? ` shape=${b.shape}` : ''}${rt}${g ? ` group=${g}` : ''}${ex}`);
     }
   }
   for (const e of entities) {
     const p = [e.pos[0], -e.pos[2], e.pos[1]].map(fmt).join(' ');
     const props = kvText(e.props);
-    out.push(`ent ${e.classname} ${p}${props ? ` ${props}` : ''}`);
+    const ly = e.layer ? ` layer=${q(e.layer)}` : '';
+    out.push(`ent ${e.classname} ${p}${ly}${props ? ` ${props}` : ''}`);
     emitOuts(e.outputs);
   }
-  if (skipped) out.push(`# ${skipped} clipped / terrain brush(es) cannot be written as SrcText and were left out`);
+  for (const n of meta?.notes ?? []) {
+    const np = [n.pos[0], -n.pos[2], n.pos[1]].map(fmt).join(' ');
+    out.push(`note ${np} ${q(n.text)} author=${q(n.author)} color=${n.color}`);
+  }
+  if (skipped) out.push(`# ${skipped} clipped / poly brush(es) cannot be written as SrcText and were left out`);
   return out.join('\n');
 }

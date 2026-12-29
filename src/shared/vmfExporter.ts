@@ -64,7 +64,7 @@ function num3(v: number): number {
   return Object.is(r, -0) ? 0 : r;
 }
 
-/** Writes a Valve Source `dispinfo` terrain block for a horizontal top brush face. */
+/** Writes a Valve Source `dispinfo` terrain block (supports power 2/3/4 and 3D sculptural offsets). */
 function writeDispInfo(w: Writer, disp: Displacement, startPos: P): void {
   const n = dispSide(disp.power);
   w.open('dispinfo');
@@ -97,7 +97,15 @@ function writeDispInfo(w: Writer, disp: Displacement, startPos: P): void {
   w.close();
 
   w.open('offsets');
-  for (let r = 0; r < n; r++) w.kv(`row${r}`, Array(n).fill('0 0 0').join(' '));
+  for (let r = 0; r < n; r++) {
+    const row: string[] = [];
+    for (let c = 0; c < n; c++) {
+      const o = disp.offsets?.[r * n + c];
+      // Three (x,y,z) -> Source (x, -z, y)
+      row.push(o ? `${num(o[0])} ${num(-o[2])} ${num(o[1])}` : '0 0 0');
+    }
+    w.kv(`row${r}`, row.join(' '));
+  }
   w.close();
 
   w.open('offset_normals');
@@ -127,8 +135,8 @@ function writeDispInfo(w: Writer, disp: Displacement, startPos: P): void {
   w.close();
 }
 
-/** Writes one convex solid. Supports standard primitives, arbitrary 3D rotation, custom clipped polys, per-face materials, and displacements. */
-function solid(w: Writer, b: Brush, defaultMaterial: string): void {
+/** Writes one convex solid. Supports standard primitives, 3D rotation, custom clipped polys, per-face materials/UVs/lightmaps, visgroup editor tag, and displacements. */
+function solid(w: Writer, b: Brush, defaultMaterial: string, visgroupId?: number): void {
   const hasRot = !!b.rot && b.rot.some((x) => Math.abs(x) > 1e-4);
   const hasPolys = !!b.polys && b.polys.length >= 4;
 
@@ -164,15 +172,13 @@ function solid(w: Writer, b: Brush, defaultMaterial: string): void {
     z1 = Math.max(...v.map((p) => p[2]));
   }
 
-  const sc = b.uvScale && b.uvScale > 0 ? num(b.uvScale) : '0.25';
-  const shiftU = b.uvShift ? num(b.uvShift[0]) : '0';
-  const shiftV = b.uvShift ? num(b.uvShift[1]) : '0';
-  const rotDeg = b.uvRot ? ((b.uvRot % 360) + 360) % 360 : 0;
-  const rad = (rotDeg * Math.PI) / 180;
-  const cs = Math.cos(rad);
-  const sn = Math.sin(rad);
-  const lm = b.lightmap && b.lightmap >= 2 ? String(Math.round(b.lightmap)) : '16';
+  const baseSc = b.uvScale && b.uvScale > 0 ? b.uvScale : 0.25;
+  const baseShiftU = b.uvShift?.[0] ?? 0;
+  const baseShiftV = b.uvShift?.[1] ?? 0;
+  const baseRotDeg = b.uvRot ? ((b.uvRot % 360) + 360) % 360 : 0;
+  const baseLm = b.lightmap && b.lightmap >= 2 ? Math.round(b.lightmap) : 16;
   const hasDisp = !!b.disp && b.shape === 'box' && !hasPolys && !b.ent;
+  const targetDispFace = b.disp?.faceIdx;
   let wroteDisp = false;
 
   w.open('solid');
@@ -187,22 +193,47 @@ function solid(w: Writer, b: Brush, defaultMaterial: string): void {
     const ax = Math.abs(nrm[0]);
     const ay = Math.abs(nrm[1]);
     const az = Math.abs(nrm[2]);
+
+    const fuv = b.faceUvs?.[fi];
+    const scVal = fuv?.scale && fuv.scale > 0 ? fuv.scale : baseSc;
+    const sc = num(scVal);
+    const shiftU = num(fuv?.shift ? fuv.shift[0] : baseShiftU);
+    const shiftV = num(fuv?.shift ? fuv.shift[1] : baseShiftV);
+    const rotDeg = fuv?.rot !== undefined ? ((fuv.rot % 360) + 360) % 360 : baseRotDeg;
+    const lm = String(fuv?.lightmap && fuv.lightmap >= 2 ? Math.round(fuv.lightmap) : baseLm);
+    const rad = (rotDeg * Math.PI) / 180;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+
     let bu: P = [1, 0, 0];
     let bv: P = [0, -1, 0];
-    if (ax >= ay && ax >= az) {
+    if (fuv?.align === 'face' && n >= 2) {
+      const edge = sub(v[f[1]], v[f[0]]);
+      const el = Math.hypot(...edge);
+      if (el > 1e-4) {
+        const un: P = [nrm[0] / nl, nrm[1] / nl, nrm[2] / nl];
+        bu = [edge[0] / el, edge[1] / el, edge[2] / el];
+        const bvRaw = cross(un, bu);
+        const bvl = Math.hypot(...bvRaw) || 1;
+        bv = [bvRaw[0] / bvl, bvRaw[1] / bvl, bvRaw[2] / bvl];
+      }
+    } else if (ax >= ay && ax >= az) {
       bu = [0, 1, 0];
       bv = [0, 0, -1];
     } else if (ay > az) {
       bu = [1, 0, 0];
       bv = [0, 0, -1];
     }
-    const ru: P = rotDeg ? [num3(bu[0] * cs - bv[0] * sn), num3(bu[1] * cs - bv[1] * sn), num3(bu[2] * cs - bv[2] * sn)] : bu;
-    const rv: P = rotDeg ? [num3(bu[0] * sn + bv[0] * cs), num3(bu[1] * sn + bv[1] * cs), num3(bu[2] * sn + bv[2] * cs)] : bv;
+    const ru: P = rotDeg ? [num3(bu[0] * cs - bv[0] * sn), num3(bu[1] * cs - bv[1] * sn), num3(bu[2] * cs - bv[2] * sn)] : [num3(bu[0]), num3(bu[1]), num3(bu[2])];
+    const rv: P = rotDeg ? [num3(bu[0] * sn + bv[0] * cs), num3(bu[1] * sn + bv[1] * cs), num3(bu[2] * sn + bv[2] * cs)] : [num3(bv[0]), num3(bv[1]), num3(bv[2])];
     const u = `[${ru[0]} ${ru[1]} ${ru[2]} ${shiftU}] ${sc}`;
     const vv = `[${rv[0]} ${rv[1]} ${rv[2]} ${shiftV}] ${sc}`;
 
-    const isTopDispFace = hasDisp && !wroteDisp && nrm[2] / nl > 0.85;
-    const faceMat = b.faceMats?.[fi] ?? (hasDisp && !isTopDispFace ? NODRAW_MAT : defaultMaterial);
+    const isDispFace =
+      hasDisp &&
+      !wroteDisp &&
+      (targetDispFace !== undefined ? fi === targetDispFace : nrm[2] / nl > 0.85);
+    const faceMat = b.faceMats?.[fi] ?? (hasDisp && !isDispFace ? NODRAW_MAT : defaultMaterial);
 
     w.open('side');
     w.kv('id', w.nextId());
@@ -213,10 +244,19 @@ function solid(w: Writer, b: Brush, defaultMaterial: string): void {
     w.kv('rotation', String(num3(rotDeg)));
     w.kv('lightmapscale', lm);
     w.kv('smoothing_groups', '0');
-    if (isTopDispFace && b.disp) {
+    if (isDispFace && b.disp) {
       wroteDisp = true;
-      writeDispInfo(w, b.disp, [x0, y0, z1]);
+      const startPt: P = targetDispFace !== undefined ? v[f[0]] : [x0, y0, z1];
+      writeDispInfo(w, b.disp, startPt);
     }
+    w.close();
+  }
+  if (visgroupId !== undefined) {
+    w.open('editor');
+    w.kv('color', '0 220 220');
+    w.kv('visgroupid', visgroupId);
+    w.kv('visgroupshown', 1);
+    w.kv('visgroupautoshown', 1);
     w.close();
   }
   w.close();
@@ -264,7 +304,29 @@ export function exportVmf(scene: SceneData, opts: { grid: number; sealCordon?: b
   w.kv('prefab', 0);
   w.close();
 
+  // Collect unique user visgroups / layers
+  const visMap = new Map<string, number>();
+  let nextVisId = 1;
+  const regVis = (layer: string | undefined): number | undefined => {
+    if (!layer) return undefined;
+    let id = visMap.get(layer);
+    if (id === undefined) {
+      id = nextVisId++;
+      visMap.set(layer, id);
+    }
+    return id;
+  };
+  for (const b of scene.brushes) regVis(b.layer);
+  for (const e of scene.entities) regVis(e.layer);
+
   w.open('visgroups');
+  for (const [name, vid] of visMap) {
+    w.open('visgroup');
+    w.kv('name', name);
+    w.kv('visgroupid', vid);
+    w.kv('color', '200 166 84');
+    w.close();
+  }
   w.close();
 
   w.open('viewsettings');
@@ -285,7 +347,7 @@ export function exportVmf(scene: SceneData, opts: { grid: number; sealCordon?: b
   w.kv('detailvbsp', 'detail.vbsp');
   w.kv('detailmaterial', 'detail/detailsprites');
   for (const b of scene.brushes) {
-    if (!b.ent && inCordon(b.pos, b.size)) solid(w, b, effectiveMaterial(b));
+    if (!b.ent && inCordon(b.pos, b.size)) solid(w, b, effectiveMaterial(b), regVis(b.layer));
   }
   // When compiling with Cordon active, seal the cordon perimeter automatically just like Hammer!
   if (activeCordon && opts.sealCordon) {
@@ -334,7 +396,15 @@ export function exportVmf(scene: SceneData, opts: { grid: number; sealCordon?: b
       w.kv('classname', b.ent.classname);
       props(w, b.ent.props);
       connections(w, b.ent.outputs);
-      for (const mb of members) solid(w, mb, effectiveMaterial(mb));
+      for (const mb of members) solid(w, mb, effectiveMaterial(mb), regVis(mb.layer));
+      const bVid = regVis(b.layer);
+      if (bVid !== undefined) {
+        w.open('editor');
+        w.kv('visgroupid', bVid);
+        w.kv('visgroupshown', 1);
+        w.kv('visgroupautoshown', 1);
+        w.close();
+      }
       w.close();
       continue;
     }
@@ -343,7 +413,15 @@ export function exportVmf(scene: SceneData, opts: { grid: number; sealCordon?: b
     w.kv('classname', b.ent.classname);
     props(w, b.ent.props);
     connections(w, b.ent.outputs);
-    solid(w, b, effectiveMaterial(b));
+    solid(w, b, effectiveMaterial(b), regVis(b.layer));
+    const bVid = regVis(b.layer);
+    if (bVid !== undefined) {
+      w.open('editor');
+      w.kv('visgroupid', bVid);
+      w.kv('visgroupshown', 1);
+      w.kv('visgroupautoshown', 1);
+      w.close();
+    }
     w.close();
   }
 
@@ -357,6 +435,14 @@ export function exportVmf(scene: SceneData, opts: { grid: number; sealCordon?: b
     if (def.arrow && !('angles' in e.props)) w.kv('angles', '0 0 0');
     w.kv('origin', toSource(e.pos).join(' '));
     connections(w, e.outputs);
+    const eVid = regVis(e.layer);
+    if (eVid !== undefined) {
+      w.open('editor');
+      w.kv('visgroupid', eVid);
+      w.kv('visgroupshown', 1);
+      w.kv('visgroupautoshown', 1);
+      w.close();
+    }
     w.close();
   }
 

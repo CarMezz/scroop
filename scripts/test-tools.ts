@@ -1,6 +1,6 @@
 /* Run with: npx tsx scripts/test-tools.ts  — text map format, logic graph, VPK/VTF/asset tools. No Electron, no Three, no Yjs. */
 import { looksLikeTextMap, parseTextMap, serializeTextMap } from '../src/shared/textmap';
-import { checkScene } from '../src/shared/check';
+import { checkScene, estimateMapBudget } from '../src/shared/check';
 import {
   appendRow,
   buildGraph,
@@ -22,12 +22,17 @@ import { parseKv, parseVmt } from '../src/shared/kv';
 import { Brush, ENTITY_DEFS, Entity, fromSource, MATERIALS, SHAPES, V3 } from '../src/shared/types';
 import { aabbIntersectsConvex, convexSurfaceY, uniqueVertices } from '../src/shared/collision';
 import { parseCompileLog } from '../src/shared/compilelog';
-import { sampleDispAlpha, worldSolidForBrush } from '../src/shared/geometry';
+import { sampleDispAlpha, subdivideDisplacement, worldSolidForBrush } from '../src/shared/geometry';
 import { parseSourceModel } from '../src/shared/mdl';
+import { inspectBsp, parsePrtFile, patchBspEntities, readBspEntities } from '../src/shared/bsp';
+import { curvedArchParts, dropPointToSurface, generateProceduralMap, heightmapToDisplacements, radialArray, scatterPropsOnBrushes, spiralStairsParts, splineRoadDisplacements } from '../src/shared/generators';
+import { generateQcFile, generateSmdReference, parseGlbMesh, parseObjMesh } from '../src/shared/modelConvert';
+import { CC_PRESETS, generateCloseCaptionsTxt, generateColorCorrectionLut, generateSkillCfg, generateSoundscapesTxt, generateWeaponScript, getGameProfile, injectWavLoopCue, SKILL_PRESETS } from '../src/shared/modstudio';
+import { handleMcpRpc } from '../src/main/mcp';
 import { autoNodrawOccluded, build3DSkyboxShell, checkAreaportalBrush, collectSceneAssetRefs, computeInfoNodeLinks, generateInfoNodes, makeHintSkipBrush } from '../src/shared/optimize';
 import { exportVmf } from '../src/shared/vmfExporter';
 import { importVmf } from '../src/shared/vmfImporter';
-import { decodeVtf, encodeVtfRgba, imageSize } from '../src/shared/vtf';
+import { decodeVtf, encodeVtfAdvanced, encodeVtfRgba, generateNormalMapRgba, imageSize } from '../src/shared/vtf';
 import {
   buildDialogEntities,
   defaultModGui,
@@ -763,5 +768,233 @@ console.log('Source GUI Studio');
   ok(generateLoadingDialogRes(norm).includes('LoadingDialog'), 'generateLoadingDialogRes emits LoadingDialog.res');
 }
 
-console.log(`\n${passed} passed, ${failed} failed`);
-process.exit(failed ? 1 : 0);
+// ============================================================ v1.0.0 Indie Studio Suite
+console.log('v1.0.0 modules');
+void (async () => {
+  // 1) Per-face UV + align:'face' + per-face lightmap + VMF visgroups round-trip
+  const v1Scene = normalizeScene({
+    meta: { skyname: 'sky_day01_04', title: 'v1 Test' },
+    brushes: [
+      {
+        id: 'uvb1',
+        pos: [0, 0, 0],
+        size: [128, 64, 128],
+        material: 'CONCRETE/CONCRETEWALL001A',
+        shape: 'box',
+        layer: 'Architecture',
+        faceUvs: { 0: { scale: 0.5, shift: [16, 32], rot: 45, lightmap: 8, align: 'face' } }
+      }
+    ],
+    entities: [
+      { id: 'e_vis', classname: 'light', pos: [0, 64, 0], size: [16, 16, 16], props: { _light: '255 255 255 200' }, outputs: '', layer: 'Lighting' }
+    ]
+  });
+  const v1Vmf = exportVmf(v1Scene, { grid: 16 });
+  ok(v1Vmf.includes('visgroup') && v1Vmf.includes('Architecture') && v1Vmf.includes('Lighting'), 'exportVmf writes visgroups and editor tags');
+  const v1Re = importVmf(v1Vmf);
+  ok(v1Re.scene.brushes[0]?.layer === 'Architecture' && v1Re.scene.entities[0]?.layer === 'Lighting', 'VMF round-trip preserves visgroup layers');
+  ok(
+    !!v1Re.scene.brushes[0]?.faceUvs && Object.values(v1Re.scene.brushes[0].faceUvs).some((u) => u.lightmap === 8 && near(u.scale ?? 0, 0.5, 0.01)),
+    'VMF round-trip preserves per-face UV scale & lightmap'
+  );
+
+  // 2) Displacement power 4 (17x17=289) + offsets + subdivideDisplacement
+  const subDisp = subdivideDisplacement({ power: 3, heights: new Array(81).fill(10), offsets: new Array(81).fill([1, 2, 3]) });
+  ok(subDisp.power === 4 && subDisp.heights.length === 289 && subDisp.offsets?.length === 289, 'subdivideDisplacement upgrades power 3 -> 4 (289 verts)');
+  const p4Scene = normalizeScene({
+    meta: { skyname: 'sky_day01_01' },
+    brushes: [{ id: 'dp4', pos: [0, -8, 0], size: [256, 16, 256], material: 'NATURE/GRASSFLOOR002A', shape: 'box', disp: subDisp }],
+    entities: []
+  });
+  const p4Re = importVmf(exportVmf(p4Scene, { grid: 16 }));
+  ok(p4Re.scene.brushes[0]?.disp?.power === 4 && p4Re.scene.brushes[0].disp.heights.length === 289, 'power 4 displacement survives VMF round-trip');
+  ok(near(p4Re.scene.brushes[0]?.disp?.offsets?.[0]?.[1] ?? 0, 2, 0.05), 'displacement 3D offsets survive VMF round-trip');
+
+  // 3) checkScene displacement leak fix + game-aware func_ladder + estimateMapBudget
+  const dispOnlyRoom = normalizeScene({
+    meta: { skyname: 'sky_day01_01' },
+    brushes: [{ id: 'df1', pos: [0, -8, 0], size: [256, 16, 256], material: 'NATURE/GRASSFLOOR002A', shape: 'box', disp: { power: 2, heights: new Array(25).fill(0) } }],
+    entities: [{ id: 'sp1', classname: 'info_player_start', pos: [0, 16, 0], size: [16, 16, 16], props: {}, outputs: '' }]
+  });
+  const dispChk = checkScene(dispOnlyRoom);
+  ok(dispChk.some((i) => /displacement/i.test(i.text) && i.level === 'warn'), 'checkScene warns that displacement does NOT seal leaks');
+  const cssScene = normalizeScene({
+    meta: { skyname: 'sky_day01_01' },
+    brushes: [{ id: 'fl_css', pos: [0, 64, 0], size: [16, 128, 32], material: 'TOOLS/TOOLSINVISIBLELADDER', shape: 'box', ent: { classname: 'func_ladder', props: {}, outputs: '' } }],
+    entities: []
+  });
+  ok(!checkScene(cssScene, { appId: 240 }).some((i) => /func_ladder.*does not work/.test(i.text)), 'checkScene allows func_ladder for CS:S (appId 240)');
+  ok(getGameProfile(240).usesBrushLadder && !getGameProfile(220).usesBrushLadder, 'getGameProfile distinguishes CS:S vs HL2 SP');
+  const budget = estimateMapBudget(v1Scene);
+  ok(budget.brushes === 1 && budget.maxBrushes === 8192 && budget.brushSides === 6 && budget.entities === 1, 'estimateMapBudget reports accurate counts');
+
+  // 4) parseSourceModel skin family remapping
+  const smdl = Buffer.alloc(780);
+  smdl.write('IDST', 0, 'latin1');
+  smdl.writeInt32LE(2, 204); // texture_count = 2
+  smdl.writeInt32LE(320, 208); // texture_offset
+  smdl.writeInt32LE(1, 212); // texturedir_count
+  smdl.writeInt32LE(450, 216); // texturedir_offset
+  smdl.writeInt32LE(2, 220); // skinref_count
+  smdl.writeInt32LE(2, 224); // skinfamily_count
+  smdl.writeInt32LE(460, 228); // skinref_offset
+  smdl.writeInt32LE(1, 232); // bodypart_count
+  smdl.writeInt32LE(480, 236); // bodypart_offset
+  smdl.write('skin_a\0', 720, 'latin1');
+  smdl.write('skin_b\0', 730, 'latin1');
+  smdl.write('props_t/\0', 740, 'latin1');
+  smdl.writeInt32LE(720 - 320, 320); // tex 0 name offset
+  smdl.writeInt32LE(730 - 384, 384); // tex 1 name offset
+  smdl.writeInt32LE(740, 450); // texturedir
+  smdl.writeInt16LE(0, 460); smdl.writeInt16LE(1, 462);
+  smdl.writeInt16LE(1, 464); smdl.writeInt16LE(0, 466);
+  smdl.writeInt32LE(1, 480 + 4);
+  smdl.writeInt32LE(1, 480 + 8);
+  smdl.writeInt32LE(500 - 480, 480 + 12);
+  smdl.writeInt32LE(1, 500 + 72);
+  smdl.writeInt32LE(650 - 500, 500 + 76);
+  smdl.writeInt32LE(0, 650);
+  smdl.writeInt32LE(0, 650 + 16);
+  const svvd = Buffer.alloc(64 + 3 * 48);
+  svvd.write('IDSV', 0, 'latin1'); svvd.writeInt32LE(4, 4); svvd.writeInt32LE(1, 12); svvd.writeInt32LE(3, 16); svvd.writeInt32LE(64, 56);
+  const svtx = Buffer.alloc(256);
+  svtx.writeInt32LE(7, 0); svtx.writeInt32LE(1, 28); svtx.writeInt32LE(36, 32);
+  svtx.writeInt32LE(1, 36); svtx.writeInt32LE(8, 40);
+  svtx.writeInt32LE(1, 44); svtx.writeInt32LE(8, 48);
+  svtx.writeInt32LE(1, 52); svtx.writeInt32LE(12, 56);
+  svtx.writeInt32LE(1, 64); svtx.writeInt32LE(9, 68);
+  svtx.writeInt32LE(3, 73); svtx.writeInt32LE(25, 77); svtx.writeInt32LE(3, 81); svtx.writeInt32LE(52, 85); svtx.writeInt32LE(1, 89); svtx.writeInt32LE(58, 93);
+  for (let i = 0; i < 3; i++) { svtx.writeUInt16LE(i, 98 + i * 9 + 4); svtx.writeUInt16LE(i, 125 + i * 2); }
+  svtx.writeInt32LE(3, 131); svtx[131 + 16] = 0x01;
+  const skin1 = parseSourceModel(new Uint8Array(smdl), new Uint8Array(svvd), new Uint8Array(svtx), { skin: 1 });
+  ok(skin1?.materials[0] === 'props_t/skin_b' && skin1.skinCount === 2, `parseSourceModel remaps skin family (${skin1?.materials[0]})`);
+
+  // 5) encodeVtfAdvanced DXT1/DXT5 + mipmaps + normal map
+  const px16 = new Uint8Array(16 * 16 * 4);
+  for (let i = 0; i < 256; i++) { px16[i * 4] = 200; px16[i * 4 + 1] = 80; px16[i * 4 + 2] = 40; px16[i * 4 + 3] = 255; }
+  const dxt1Vtf = encodeVtfAdvanced(16, 16, px16, { format: 'dxt1', mipmaps: true });
+  const dxt5Vtf = encodeVtfAdvanced(16, 16, px16, { format: 'dxt5', mipmaps: true });
+  const dec1 = decodeVtf(dxt1Vtf, 16);
+  const dec5 = decodeVtf(dxt5Vtf, 16);
+  ok(!!dec1 && dec1.w === 16 && dec1.data[0] > 160 && dec1.data[2] < 80, 'encodeVtfAdvanced DXT1 decodes accurately');
+  ok(!!dec5 && dec5.w === 16 && dec5.data[3] === 255, 'encodeVtfAdvanced DXT5 decodes accurately');
+  const normRgba = generateNormalMapRgba(16, 16, px16, 2.0);
+  ok(normRgba.length === px16.length && normRgba[2] === 255, 'generateNormalMapRgba emits flat tangent-space blue normal on solid color');
+
+  // 6) PRT parser & synthetic VBSP inspector + EntSpy patch round-trip
+  const prt = parsePrtFile('PRT1\n2\n1\n3 0 1 (0 0 0) (64 0 0) (64 0 64)\n');
+  ok(prt.numClusters === 2 && prt.portals.length === 1 && prt.portals[0].length === 3, 'parsePrtFile parses PRT1 portal polygon');
+  const bspBuf = Buffer.alloc(1036 + 64 + 128);
+  bspBuf.write('VBSP', 0, 'latin1');
+  bspBuf.writeInt32LE(20, 4);
+  const entText = '{\n"classname" "worldspawn"\n}\n\0';
+  bspBuf.writeInt32LE(1036, 8);
+  bspBuf.writeInt32LE(entText.length, 12);
+  bspBuf.write(entText, 1036, 'utf8');
+  const fname = Buffer.from('materials/custom.vmt', 'utf8');
+  const cdOff = 0;
+  const pakStart = 1036 + 64;
+  bspBuf.writeUInt32LE(0x02014b50, pakStart + cdOff);
+  bspBuf.writeUInt32LE(123, pakStart + cdOff + 20);
+  bspBuf.writeUInt32LE(456, pakStart + cdOff + 24);
+  bspBuf.writeUInt16LE(fname.length, pakStart + cdOff + 28);
+  fname.copy(bspBuf, pakStart + cdOff + 46);
+  const eocdOff = 46 + fname.length;
+  bspBuf.writeUInt32LE(0x06054b50, pakStart + eocdOff);
+  bspBuf.writeUInt16LE(1, pakStart + eocdOff + 10);
+  bspBuf.writeUInt32LE(cdOff, pakStart + eocdOff + 16);
+  bspBuf.writeInt32LE(pakStart, 8 + 40 * 16);
+  bspBuf.writeInt32LE(eocdOff + 22, 8 + 40 * 16 + 4);
+  const bspInfo = inspectBsp(new Uint8Array(bspBuf));
+  ok(bspInfo?.version === 20 && bspInfo.pakFiles[0]?.name === 'materials/custom.vmt', 'inspectBsp reads header & Lump 40 ZIP directory');
+  const patchedBsp = patchBspEntities(new Uint8Array(bspBuf), '{\n"classname" "worldspawn"\n"message" "Patched"\n}');
+  ok(readBspEntities(patchedBsp)?.includes('Patched') === true && inspectBsp(patchedBsp)?.pakFiles[0]?.name === 'materials/custom.vmt', 'patchBspEntities updates Lump 0 and preserves PAK');
+
+  // 7) OBJ / GLB / SMD / QC model converters
+  const objMesh = parseObjMesh('v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nusemtl wood\nf 1 2 3 4\n');
+  ok(objMesh.triangles.length === 2 && objMesh.materials[0] === 'wood', 'parseObjMesh triangulates quads & tracks material');
+  const smd = generateSmdReference(objMesh, 32, true);
+  const qc = generateQcFile({ modelName: 'srcoop/test.mdl', smdRef: 'test.smd', cdMaterials: 'models/srcoop/test', staticProp: true });
+  ok(smd.includes('triangles') && smd.includes('32.0000') && qc.includes('$staticprop'), 'generateSmdReference & generateQcFile emit valid StudioMDL sources');
+  const gltfJson = Buffer.from(JSON.stringify({
+    asset: { version: '2.0' },
+    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: 36 }],
+    accessors: [{ bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' }],
+    materials: [{ name: 'metal' }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 }, material: 0 }] }]
+  }), 'utf8');
+  const jPad = (4 - (gltfJson.length & 3)) & 3;
+  const binChunk = Buffer.alloc(36);
+  binChunk.writeFloatLE(1, 12); binChunk.writeFloatLE(1, 28);
+  const glbBuf = Buffer.alloc(12 + 8 + gltfJson.length + jPad + 8 + binChunk.length);
+  glbBuf.writeUInt32LE(0x46546c67, 0); glbBuf.writeUInt32LE(2, 4); glbBuf.writeUInt32LE(glbBuf.length, 8);
+  glbBuf.writeUInt32LE(gltfJson.length + jPad, 12); glbBuf.writeUInt32LE(0x4e4f534a, 16);
+  gltfJson.copy(glbBuf, 20);
+  const bOff = 20 + gltfJson.length + jPad;
+  glbBuf.writeUInt32LE(binChunk.length, bOff); glbBuf.writeUInt32LE(0x004e4942, bOff + 4);
+  binChunk.copy(glbBuf, bOff + 8);
+  const glbMesh = parseGlbMesh(new Uint8Array(glbBuf));
+  ok(glbMesh.triangles.length === 1 && glbMesh.materials[0] === 'metal', 'parseGlbMesh decodes glTF 2.0 binary triangle');
+
+  // 8) WAV loop cue, Soundscapes, Color Correction LUT (98304B), Weapon, Skill, Captions
+  const wav = Buffer.alloc(44 + 64);
+  wav.write('RIFF', 0, 'ascii'); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii'); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(44100, 24); wav.writeUInt32LE(88200, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write('data', 36, 'ascii'); wav.writeUInt32LE(64, 40);
+  const looped = Buffer.from(injectWavLoopCue(new Uint8Array(wav)));
+  ok(looped.includes(Buffer.from('cue ', 'ascii')) && looped.includes(Buffer.from('ltxt', 'ascii')), 'injectWavLoopCue appends cue & ltxt loop chunks');
+  const lut = generateColorCorrectionLut(CC_PRESETS.horror);
+  ok(lut.length === 98304, 'generateColorCorrectionLut emits exact 32x32x32x3 = 98304 byte .raw LUT');
+  ok(generateSoundscapesTxt([{ name: 'test.hum', dsp: 1, loopSound: 'ambient/hum.wav', loopVolume: 0.5 }]).includes('playlooping'), 'generateSoundscapesTxt emits playlooping block');
+  ok(generateSkillCfg(SKILL_PRESETS.hardcore).includes('sk_zombie_health 75'), 'generateSkillCfg emits skill cvars');
+  ok(generateWeaponScript({ classname: 'weapon_pistol', printName: 'P', bucket: 1, bucketPos: 0, clipSize: 18, defaultClip: 18, primaryAmmo: 'Pistol', damage: 10, viewmodel: 'a', playermodel: 'b', shootSound: 'c' }).includes('WeaponData'), 'generateWeaponScript emits WeaponData');
+  ok(generateCloseCaptionsTxt('english', [{ token: 'T.1', text: 'Hello', color: '#ff0000' }]).includes('<clr:255,0,0>Hello'), 'generateCloseCaptionsTxt formats color tag');
+
+  // 9) Generators: curved arch, spiral stairs, radial array, spline road, heightmap, procedural sealed level, drop, scatter
+  ok(curvedArchParts([0, 96, 0], [256, 192, 24], 6, 24, 'x').length === 6, 'curvedArchParts builds 6 segments');
+  ok(spiralStairsParts([0, 0, 0], 144, 32, 192, 12).length === 12, 'spiralStairsParts builds 12 steps');
+  ok(radialArray([{ id: 'r1', pos: [100, 0, 0], size: [16, 16, 16], material: 'DEV/GRAYGRID', shape: 'box' }], [], [0, 0, 0], 4).brushes.length === 3, 'radialArray creates count-1 clones');
+  ok(splineRoadDisplacements([[0, 0, 0], [256, 0, 0], [512, 0, 128]], 192, 2).length === 2, 'splineRoadDisplacements builds road tiles with blend alpha');
+  const hmGray = new Uint8Array(9 * 9).fill(128);
+  const hmTiles = heightmapToDisplacements(9, 9, hmGray, [-512, 0, -512], [512, 128, 512], 2, 2, 2);
+  ok(hmTiles.length === 4 && hmTiles[0].disp?.heights[4] === hmTiles[1].disp?.heights[0], 'heightmapToDisplacements stitches neighbor tile edges seamlessly');
+  const proc = generateProceduralMap('bunker', 7, 4);
+  const procErrs = checkScene(proc).filter((i) => i.level === 'error');
+  ok(proc.brushes.length >= 24 && procErrs.length === 0, `generateProceduralMap passes checkScene with 0 errors/leaks (${procErrs.map((e) => e.text).join('; ')})`);
+  const dropped = dropPointToSurface([0, 100, 0], 0, proc);
+  ok(near(dropped[1], 0, 1), `dropPointToSurface lands entity flush on floor (y=${dropped[1]})`);
+  ok(scatterPropsOnBrushes(hmTiles, 'models/props_c17/oildrum001.mdl', 6, 32, 5).length === 6, 'scatterPropsOnBrushes places non-overlapping props');
+
+  // 10) Branching HL2 dialog via game_ui
+  const brDlg = defaultModGui('Dlg').dialogs[0];
+  brDlg.choices = [{ label: 'Yes', target: 'r_yes' }, { label: 'No', target: 'r_no' }];
+  const brEnts = buildDialogEntities(brDlg, [0, 0, 0], { preset: 'hl2', ...GUI_THEME_PRESETS.hl2 });
+  ok(brEnts.length === 3 && brEnts[0].classname === 'game_text' && brEnts[1].classname === 'game_ui' && brEnts[2].classname === 'logic_relay', 'buildDialogEntities emits game_text + game_ui + logic_relay when choices exist');
+
+  // 11) SrcText v2 round-trip (layer, uvScale, face, terrain heights/alphas, note, pipe, repeat)
+  const v2Txt = [
+    'brush 0 0 0 64 64 16 CONCRETE/CONCRETEWALL001A layer=Walls uvScale=0.5 lm=8 face="0:BRICK/BRICKWALL003A"',
+    'repeat count=3 dx=64 dy=0 dz=0',
+    'pipe 0 0 64 128 0 64 radius=12 sides=8',
+    'note 32 32 96 "Fix light" author=Alex color=#00ff00',
+    'terrain 0 0 -16 128 128 0 preset=hills amp=32 power=2'
+  ].join('\n');
+  const v2Res = parseTextMap(v2Txt);
+  ok(v2Res.errors.length === 0 && v2Res.brushes.length === 5 && v2Res.meta?.notes?.length === 1, `SrcText v2 parses repeat, pipe, note, terrain (${v2Res.errors.join('; ')})`);
+  ok(v2Res.brushes[0].layer === 'Walls' && v2Res.brushes[0].faceMats?.[0] === 'BRICK/BRICKWALL003A' && v2Res.brushes[0].lightmap === 8, 'SrcText v2 parses layer, face, lm');
+  const v2Ser = serializeTextMap(v2Res.brushes.filter((b) => !b.polys), v2Res.entities, v2Res.meta);
+  const v2Back = parseTextMap(v2Ser);
+  ok(v2Back.errors.length === 0 && v2Back.brushes.some((b) => !!b.disp) && v2Back.meta?.notes?.length === 1, 'SrcText v2 round-trips terrain and sticky notes');
+
+  // 12) Local MCP JSON-RPC handler
+  const mcpInit = await handleMcpRpc({ jsonrpc: '2.0', id: 1, method: 'initialize' }, async () => ({}));
+  const mcpList = await handleMcpRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, async () => ({}));
+  const mcpCall = await handleMcpRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_map_summary', arguments: {} } }, async (t) => ({ tool: t, brushes: 5 }));
+  ok((mcpInit?.result as { serverInfo?: { version?: string } })?.serverInfo?.version === '1.0.0', 'handleMcpRpc initialize returns v1.0.0');
+  ok(((mcpList?.result as { tools?: unknown[] })?.tools?.length ?? 0) === 10, 'handleMcpRpc tools/list returns all 10 tools');
+  ok(((mcpCall?.result as { content?: { text?: string }[] })?.content?.[0]?.text ?? '').includes('"brushes": 5'), 'handleMcpRpc tools/call dispatches cleanly');
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+})();

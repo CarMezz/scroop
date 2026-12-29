@@ -20,6 +20,8 @@ export interface ParsedMdl {
   min: V3;
   max: V3;
   triangles: number;
+  skinCount?: number;
+  bodyPartCount?: number;
 }
 
 function readCStr(buf: Uint8Array, offset: number, maxLen = 128): string {
@@ -108,10 +110,14 @@ function parseVvd(vvd: Uint8Array): VvdVerts | null {
 
 interface MdlMeta {
   materials: string[];
+  skinRefCount: number;
+  skinFamilyCount: number;
+  skinFamilies: number[][];
+  bodyPartBases: number[];
   bodyParts: { models: { vertexOffset: number; meshMaterials: number[] }[] }[];
 }
 
-/** Extracts material paths and per-bodypart/model mesh metadata from .mdl (IDST v44-49). */
+/** Extracts material paths, skin families, and per-bodypart/model mesh metadata from .mdl (IDST v44-49). */
 function parseMdlMeta(mdl: Uint8Array): MdlMeta | null {
   if (mdl.length < 300) return null;
   const dv = new DataView(mdl.buffer, mdl.byteOffset, mdl.byteLength);
@@ -120,13 +126,50 @@ function parseMdlMeta(mdl: Uint8Array): MdlMeta | null {
   // Offsets from studiohdr_t (Source 2004/2007/2013 v44-49):
   // texture_count @ 204, texture_offset @ 208
   // texturedir_count @ 212, texturedir_offset @ 216
+  // skinref_count @ 220, skinfamily_count @ 224, skinref_offset @ 228
+  // (also support alternative v48/49 offsets 268/272/276 when 220/224 are zero)
   // bodypart_count @ 232, bodypart_offset @ 236
   const texCount = dv.getInt32(204, true);
   const texOff = dv.getInt32(208, true);
   const dirCount = dv.getInt32(212, true);
   const dirOff = dv.getInt32(216, true);
+  let skinRefCount = dv.getInt32(220, true);
+  let skinFamilyCount = dv.getInt32(224, true);
+  let skinRefOffset = dv.getInt32(228, true);
   const bpCount = dv.getInt32(232, true);
   const bpOff = dv.getInt32(236, true);
+
+  if (
+    (skinRefCount <= 0 || skinFamilyCount <= 0 || skinRefOffset <= 0 || skinRefOffset + skinRefCount * skinFamilyCount * 2 > mdl.length) &&
+    mdl.length >= 280
+  ) {
+    const aRef = dv.getInt32(268, true);
+    const aFam = dv.getInt32(272, true);
+    const aOff = dv.getInt32(276, true);
+    if (aRef > 0 && aRef < 512 && aFam > 0 && aFam < 64 && aOff > 0 && aOff + aRef * aFam * 2 <= mdl.length) {
+      skinRefCount = aRef;
+      skinFamilyCount = aFam;
+      skinRefOffset = aOff;
+    }
+  }
+
+  const skinFamilies: number[][] = [];
+  if (
+    skinRefCount > 0 &&
+    skinRefCount < 512 &&
+    skinFamilyCount > 0 &&
+    skinFamilyCount < 64 &&
+    skinRefOffset > 0 &&
+    skinRefOffset + skinRefCount * skinFamilyCount * 2 <= mdl.length
+  ) {
+    for (let sf = 0; sf < skinFamilyCount; sf++) {
+      const fam: number[] = [];
+      for (let sr = 0; sr < skinRefCount; sr++) {
+        fam.push(dv.getInt16(skinRefOffset + (sf * skinRefCount + sr) * 2, true));
+      }
+      skinFamilies.push(fam);
+    }
+  }
 
   const texDirs: string[] = [];
   if (dirCount > 0 && dirCount < 256 && dirOff > 0 && dirOff + dirCount * 4 <= mdl.length) {
@@ -153,11 +196,14 @@ function parseMdlMeta(mdl: Uint8Array): MdlMeta | null {
   }
 
   const bodyParts: MdlMeta['bodyParts'] = [];
+  const bodyPartBases: number[] = [];
   if (bpCount > 0 && bpCount < 256 && bpOff > 0 && bpOff + bpCount * 16 <= mdl.length) {
     for (let bi = 0; bi < bpCount; bi++) {
       const bBase = bpOff + bi * 16; // sizeof(mstudiobodyparts_t) = 16
       const numModels = dv.getInt32(bBase + 4, true);
+      const bpBaseVal = dv.getInt32(bBase + 8, true);
       const modelOff = dv.getInt32(bBase + 12, true);
+      bodyPartBases.push(bpBaseVal > 0 ? bpBaseVal : 1);
       const models: { vertexOffset: number; meshMaterials: number[] }[] = [];
       if (numModels > 0 && numModels < 256 && modelOff > 0) {
         for (let mi = 0; mi < numModels; mi++) {
@@ -183,18 +229,32 @@ function parseMdlMeta(mdl: Uint8Array): MdlMeta | null {
       bodyParts.push({ models });
     }
   }
-  return { materials, bodyParts };
+  return {
+    materials,
+    skinRefCount: skinFamilies.length ? skinRefCount : 0,
+    skinFamilyCount: skinFamilies.length || 1,
+    skinFamilies,
+    bodyPartBases,
+    bodyParts
+  };
 }
 
 /**
  * Parses a Source Engine model triplet (.mdl + .vvd + .dx90.vtx) into Three.js Y-up
- * non-indexed triangle buffers with per-material draw groups.
+ * non-indexed triangle buffers with per-material draw groups, supporting `skin` & `body`.
  * Returns null if headers are unsupported or corrupt.
  */
-export function parseSourceModel(mdl: Uint8Array, vvd: Uint8Array, vtx: Uint8Array): ParsedMdl | null {
+export function parseSourceModel(
+  mdl: Uint8Array,
+  vvd: Uint8Array,
+  vtx: Uint8Array,
+  opts?: { skin?: number; body?: number }
+): ParsedMdl | null {
   const meta = parseMdlMeta(mdl);
   const verts = parseVvd(vvd);
   if (!meta || !verts || vtx.length < 36) return null;
+  const skinIdx = opts?.skin && opts.skin > 0 && opts.skin < meta.skinFamilyCount ? Math.floor(opts.skin) : 0;
+  const bodyVal = opts?.body && opts.body > 0 ? Math.floor(opts.body) : 0;
 
   const dv = new DataView(vtx.buffer, vtx.byteOffset, vtx.byteLength);
   const version = dv.getInt32(0, true);
@@ -223,8 +283,9 @@ export function parseSourceModel(mdl: Uint8Array, vvd: Uint8Array, vtx: Uint8Arr
     const vtxModelOff = dv.getInt32(vtxBpBase + 4, true);
     if (vtxNumModels <= 0 || vtxNumModels > 256) continue;
 
-    // Default bodypart uses model index 0 (standard static/prop_physics default)
-    const mi = 0;
+    // Select submodel using bodygroup bitfield (`body / base % numModels`)
+    const bpBase = meta.bodyPartBases[bi] ?? 1;
+    const mi = Math.floor(bodyVal / Math.max(1, bpBase)) % vtxNumModels;
     const vtxMBase = vtxBpBase + vtxModelOff + mi * 8; // ModelHeader_t = 8B
     if (vtxMBase + 8 > vtx.length) continue;
     const numLODs = dv.getInt32(vtxMBase, true);
@@ -237,7 +298,7 @@ export function parseSourceModel(mdl: Uint8Array, vvd: Uint8Array, vtx: Uint8Arr
     const meshOff = dv.getInt32(vtxLodBase + 4, true);
 
     const mdlBpBase = bpOff + bi * 16;
-    const mdlModelBase = mdlBpBase + 16 <= mdl.length ? mdlBpBase + mdlDv.getInt32(mdlBpBase + 12, true) : -1;
+    const mdlModelBase = mdlBpBase + 16 <= mdl.length ? mdlBpBase + mdlDv.getInt32(mdlBpBase + 12, true) + mi * 148 : -1;
     const mdlMeshOff = mdlModelBase >= 0 && mdlModelBase + 80 <= mdl.length ? mdlDv.getInt32(mdlModelBase + 76, true) : -1;
 
     for (let ksi = 0; ksi < numMeshes; ksi++) {
@@ -251,9 +312,11 @@ export function parseSourceModel(mdl: Uint8Array, vvd: Uint8Array, vtx: Uint8Arr
       if (mdlModelBase >= 0 && mdlMeshOff > 0) {
         const kBase = mdlModelBase + mdlMeshOff + ksi * 116;
         if (kBase + 20 <= mdl.length) {
-          const matIdx = mdlDv.getInt32(kBase, true);
+          const rawMatIdx = mdlDv.getInt32(kBase, true);
           meshVertOffset = mdlDv.getInt32(kBase + 16, true);
-          matName = meta.materials[matIdx] ?? '';
+          const fam = meta.skinFamilies[skinIdx];
+          const matIdx = fam && rawMatIdx >= 0 && rawMatIdx < fam.length ? fam[rawMatIdx] : rawMatIdx;
+          matName = meta.materials[matIdx] ?? meta.materials[rawMatIdx] ?? '';
         }
       }
       if (matName) matSet.add(matName);
@@ -343,6 +406,8 @@ export function parseSourceModel(mdl: Uint8Array, vvd: Uint8Array, vtx: Uint8Arr
     materials: [...matSet],
     min,
     max,
-    triangles: Math.floor(cursor / 3)
+    triangles: Math.floor(cursor / 3),
+    skinCount: meta.skinFamilyCount,
+    bodyPartCount: meta.bodyParts.length
   };
 }

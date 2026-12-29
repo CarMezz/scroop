@@ -6,6 +6,7 @@ import {
   DEFAULT_SKY,
   Displacement,
   Entity,
+  FaceUv,
   MATERIALS,
   NODRAW_MAT,
   SceneData,
@@ -163,24 +164,28 @@ function classify(verts: P[]): { lo: P; hi: P; shape: Shape | null } | null {
   return { lo, hi, shape: null };
 }
 
-function parseDispInfo(solid: Node): Displacement | undefined {
+function parseDispInfo(solid: Node): { disp: Displacement; sideRef: Node } | undefined {
   for (const s of solid.kids) {
     if (s.name !== 'side') continue;
     const di = s.kids.find((k) => k.name === 'dispinfo');
     if (!di) continue;
     const pNum = Number(get(di, 'power') ?? '0');
-    const power: 2 | 3 = pNum === 3 ? 3 : 2;
+    const power: 2 | 3 | 4 = pNum === 4 ? 4 : pNum === 3 ? 3 : 2;
     const n = dispSide(power);
     const distNode = di.kids.find((k) => k.name === 'distances');
     const normNode = di.kids.find((k) => k.name === 'normals');
     const alphaNode = di.kids.find((k) => k.name === 'alphas');
+    const offsetNode = di.kids.find((k) => k.name === 'offsets');
     const heights: number[] = [];
     const alphas: number[] = [];
+    const offsets: V3[] = [];
     let hasAlpha = false;
+    let hasOffset = false;
     for (let r = 0; r < n; r++) {
       const dVals = (distNode ? get(distNode, `row${r}`) ?? '' : '').trim().split(/\s+/).map(Number);
       const nVals = (normNode ? get(normNode, `row${r}`) ?? '' : '').trim().split(/\s+/).map(Number);
       const aVals = (alphaNode ? get(alphaNode, `row${r}`) ?? '' : '').trim().split(/\s+/).map(Number);
+      const oVals = (offsetNode ? get(offsetNode, `row${r}`) ?? '' : '').trim().split(/\s+/).map(Number);
       for (let c = 0; c < n; c++) {
         const dist = Number.isFinite(dVals[c]) ? dVals[c] : 0;
         const nz = Number.isFinite(nVals[c * 3 + 2]) ? nVals[c * 3 + 2] : 1;
@@ -188,9 +193,25 @@ function parseDispInfo(solid: Node): Displacement | undefined {
         const a = Number.isFinite(aVals[c]) ? Math.max(0, Math.min(255, Math.round(aVals[c]))) : 0;
         if (a > 0) hasAlpha = true;
         alphas.push(a);
+        const ox = Number.isFinite(oVals[c * 3]) ? oVals[c * 3] : 0;
+        const oy = Number.isFinite(oVals[c * 3 + 1]) ? oVals[c * 3 + 1] : 0;
+        const oz = Number.isFinite(oVals[c * 3 + 2]) ? oVals[c * 3 + 2] : 0;
+        if (Math.abs(ox) > 1e-3 || Math.abs(oy) > 1e-3 || Math.abs(oz) > 1e-3) hasOffset = true;
+        // Source (ox, oy, oz) -> Three (ox, oz, -oy)
+        offsets.push([Math.round(ox * 100) / 100, Math.round(oz * 100) / 100, Math.round(-oy * 100) / 100]);
       }
     }
-    if (heights.length === n * n) return hasAlpha ? { power, heights, alphas } : { power, heights };
+    if (heights.length === n * n) {
+      return {
+        disp: {
+          power,
+          heights,
+          ...(hasAlpha ? { alphas } : {}),
+          ...(hasOffset ? { offsets } : {})
+        },
+        sideRef: s
+      };
+    }
   }
   return undefined;
 }
@@ -264,6 +285,26 @@ export function importVmf(text: string): ImportResult {
   const entNodes = root.kids.filter((k) => k.name === 'entity');
   if (!world && !entNodes.length) throw new Error('not a .vmf map');
 
+  // Parse Hammer visgroups (id -> name)
+  const visgroupNames = new Map<string, string>();
+  const visRoot = root.kids.find((k) => k.name === 'visgroups');
+  const walkVis = (node: Node): void => {
+    for (const k of node.kids) {
+      if (k.name === 'visgroup') {
+        const vid = get(k, 'visgroupid')?.trim();
+        const name = get(k, 'name')?.trim();
+        if (vid && name) visgroupNames.set(vid, name);
+        walkVis(k);
+      }
+    }
+  };
+  if (visRoot) walkVis(visRoot);
+  const readLayer = (node: Node): string | undefined => {
+    const ed = node.kids.find((k) => k.name === 'editor');
+    const vid = ed ? get(ed, 'visgroupid')?.trim() : undefined;
+    return vid ? visgroupNames.get(vid) : undefined;
+  };
+
   let n = 0;
   let g = 0;
   const id = (): string => `v${(++n).toString(36)}`;
@@ -274,16 +315,61 @@ export function importVmf(text: string): ImportResult {
   const notes: string[] = [];
   const stat = { box: 0, wedge: 0, cyl: 0, other: 0, customConvex: 0, skipped: 0, disp: 0, grouped: 0, noOrigin: 0 };
 
-  const addSolid = (solid: Node, ent?: BrushEnt, group?: string): void => {
+  const buildFaceUvs = (
+    matchedSides: (Node | undefined)[],
+    baseUv: { uvScale?: number; uvRot?: number; lightmap?: number; uvShift?: [number, number] }
+  ): Record<number, FaceUv> | undefined => {
+    const out: Record<number, FaceUv> = {};
+    let any = false;
+    matchedSides.forEach((side, fi) => {
+      if (!side) return;
+      const fu = readSideUv(side);
+      const entry: FaceUv = {};
+      if (fu.uvScale !== undefined && fu.uvScale !== baseUv.uvScale) entry.scale = fu.uvScale;
+      if (fu.uvRot !== undefined && fu.uvRot !== baseUv.uvRot) entry.rot = fu.uvRot;
+      if (fu.lightmap !== undefined && fu.lightmap !== baseUv.lightmap) entry.lightmap = fu.lightmap;
+      if (
+        fu.uvShift &&
+        (!baseUv.uvShift || Math.abs(fu.uvShift[0] - baseUv.uvShift[0]) > 1e-3 || Math.abs(fu.uvShift[1] - baseUv.uvShift[1]) > 1e-3)
+      ) {
+        entry.shift = fu.uvShift;
+      }
+      if (Object.keys(entry).length > 0) {
+        out[fi] = entry;
+        any = true;
+      }
+    });
+    return any ? out : undefined;
+  };
+
+  const addSolid = (solid: Node, ent?: BrushEnt, group?: string, fallbackLayer?: string): void => {
     const sg = solidGeometry(solid);
     const c = sg ? classify(sg.verts) : null;
     if (!sg || !c) {
       stat.skipped++;
       return;
     }
-    const disp = parseDispInfo(solid);
+    const dispParsed = parseDispInfo(solid);
+    const disp = dispParsed?.disp;
     if (disp) stat.disp++;
-    const uv = readSideUv(sg.planes[0]?.side);
+    // Pick the most frequent UV tuple across faces as brush default so a single customized face #0 goes into faceUvs!
+    const sideUvs = sg.planes.map((p) => readSideUv(p.side));
+    const uvFreq = new Map<string, { count: number; uv: ReturnType<typeof readSideUv> }>();
+    for (const u of sideUvs) {
+      const k = `${u.uvScale ?? 0.25}|${u.uvRot ?? 0}|${u.lightmap ?? 16}|${u.uvShift?.[0] ?? 0}|${u.uvShift?.[1] ?? 0}`;
+      const prev = uvFreq.get(k);
+      if (prev) prev.count++;
+      else uvFreq.set(k, { count: 1, uv: u });
+    }
+    let uv = sideUvs[0] ?? {};
+    let bestUvCnt = -1;
+    for (const entry of uvFreq.values()) {
+      if (entry.count > bestUvCnt) {
+        bestUvCnt = entry.count;
+        uv = entry.uv;
+      }
+    }
+    const layer = readLayer(solid) ?? fallbackLayer;
     const bid = id();
 
     if (c.shape !== null) {
@@ -292,14 +378,14 @@ export function importVmf(text: string): ImportResult {
       else if (c.shape.startsWith('cyl')) stat.cyl++;
       else stat.other++;
 
-      // Match each template face outward normal in Source space to the imported plane normal for exact per-face materials!
+      // Match each template face outward normal in Source space to the imported plane normal for exact per-face materials & UVs!
       const tpl = solidFor(c.shape);
       const tVertsSource: P[] = tpl.verts.map(([ux, uy, uz]) => [
         c.lo[0] + (ux + 0.5) * (c.hi[0] - c.lo[0]),
         c.lo[1] + (-uz + 0.5) * (c.hi[1] - c.lo[1]),
         c.lo[2] + (uy + 0.5) * (c.hi[2] - c.lo[2])
       ]);
-      const sideMatsByFace: (string | undefined)[] = tpl.faces.map((f) => {
+      const matchedPlanes: (ParsedPlane | undefined)[] = tpl.faces.map((f) => {
         const fn = newell(tVertsSource, f);
         const fl = Math.hypot(...fn) || 1;
         const unitN: P = [fn[0] / fl, fn[1] / fl, fn[2] / fl];
@@ -312,9 +398,19 @@ export function importVmf(text: string): ImportResult {
             bestPlane = pl;
           }
         }
-        return bestPlane?.mat;
+        return bestPlane;
       });
-      const mats = buildFaceMaterials(tpl.faces.length, sideMatsByFace, !!disp);
+      const mats = buildFaceMaterials(tpl.faces.length, matchedPlanes.map((p) => p?.mat), !!disp);
+      const faceUvs = buildFaceUvs(matchedPlanes.map((p) => p?.side), uv);
+      let finalDisp = disp;
+      if (disp && dispParsed && c.shape === 'box') {
+        const dfi = matchedPlanes.findIndex((p) => p?.side === dispParsed.sideRef);
+        const tplTopN = dfi >= 0 ? newell(tVertsSource, tpl.faces[dfi]) : [0, 0, 1];
+        const tplTopL = Math.hypot(...tplTopN) || 1;
+        if (dfi >= 0 && tplTopN[2] / tplTopL <= 0.85) {
+          finalDisp = { ...disp, faceIdx: dfi };
+        }
+      }
 
       brushes.push({
         id: bid,
@@ -323,12 +419,14 @@ export function importVmf(text: string): ImportResult {
         material: mats.primary,
         shape: c.shape,
         ...(mats.faceMats ? { faceMats: mats.faceMats } : {}),
-        ...(disp && c.shape === 'box' && !ent ? { disp } : {}),
+        ...(faceUvs ? { faceUvs } : {}),
+        ...(finalDisp && c.shape === 'box' && !ent ? { disp: finalDisp } : {}),
         ...(uv.uvScale !== undefined ? { uvScale: uv.uvScale } : {}),
         ...(uv.uvRot !== undefined ? { uvRot: uv.uvRot } : {}),
         ...(uv.lightmap !== undefined ? { lightmap: uv.lightmap } : {}),
         ...(uv.uvShift ? { uvShift: uv.uvShift } : {}),
         ...(group ? { group } : {}),
+        ...(layer ? { layer } : {}),
         ...(ent ? { ent: { classname: ent.classname, props: { ...ent.props }, outputs: ent.outputs } } : {})
       });
       return;
@@ -347,6 +445,7 @@ export function importVmf(text: string): ImportResult {
       sg.planes.map((p) => p.mat),
       false
     );
+    const faceUvs = buildFaceUvs(sg.planes.map((p) => p.side), uv);
     brushes.push({
       id: bid,
       pos: norm.pos,
@@ -355,11 +454,13 @@ export function importVmf(text: string): ImportResult {
       shape: 'box',
       polys: norm.polys,
       ...(mats.faceMats ? { faceMats: mats.faceMats } : {}),
+      ...(faceUvs ? { faceUvs } : {}),
       ...(uv.uvScale !== undefined ? { uvScale: uv.uvScale } : {}),
       ...(uv.uvRot !== undefined ? { uvRot: uv.uvRot } : {}),
       ...(uv.lightmap !== undefined ? { lightmap: uv.lightmap } : {}),
       ...(uv.uvShift ? { uvShift: uv.uvShift } : {}),
       ...(group ? { group } : {}),
+      ...(layer ? { layer } : {}),
       ...(ent ? { ent: { classname: ent.classname, props: { ...ent.props }, outputs: ent.outputs } } : {})
     });
   };
@@ -373,6 +474,7 @@ export function importVmf(text: string): ImportResult {
     for (const [k, v] of e.kv) if (!SKIP_PROPS.has(k.toLowerCase())) raw[k] = v;
     const conn = e.kids.find((k) => k.name === 'connections');
     const outputs = conn ? conn.kv.map(([k, v]) => `${k},${v.replace(/\x1b/g, ',')}`).join('\n') : '';
+    const entLayer = readLayer(e);
     const solids = e.kids.filter((k) => k.name === 'solid');
     if (solids.length) {
       let group: string | undefined;
@@ -380,7 +482,7 @@ export function importVmf(text: string): ImportResult {
         stat.grouped++;
         group = gid();
       }
-      for (const s of solids) addSolid(s, { classname, props: cleanProps(raw), outputs }, group);
+      for (const s of solids) addSolid(s, { classname, props: cleanProps(raw), outputs }, group, entLayer);
       continue;
     }
     const o = (get(e, 'origin') ?? '').trim().split(/\s+/).map(Number);
@@ -388,7 +490,15 @@ export function importVmf(text: string): ImportResult {
       stat.noOrigin++;
       o.splice(0, o.length, 0, 0, 0);
     }
-    entities.push({ id: id(), classname, pos: [o[0], o[2], -o[1]] as V3, size: [16, 16, 16], props: cleanProps(raw), outputs });
+    entities.push({
+      id: id(),
+      classname,
+      pos: [o[0], o[2], -o[1]] as V3,
+      size: [16, 16, 16],
+      props: cleanProps(raw),
+      outputs,
+      ...(entLayer ? { layer: entLayer } : {})
+    });
   }
 
   const sky = (world ? get(world, 'skyname') : '') ?? '';

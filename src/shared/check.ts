@@ -1,6 +1,56 @@
+import { aabbIntersectsConvex } from './collision';
+import { worldSolidForBrush } from './geometry';
+import { getGameProfile } from './modstudio';
 import { checkAreaportalBrush } from './optimize';
 import { parseSourceVec } from './ops';
-import { NON_SEALING, SceneData, V3 } from './types';
+import { effectiveMaterial, NON_SEALING, SceneData, V3 } from './types';
+
+export interface CheckOptions {
+  appId?: number;
+  gameFolder?: string;
+}
+
+export interface MapBudget {
+  brushes: number;
+  maxBrushes: number;
+  brushSides: number;
+  maxBrushSides: number;
+  entities: number;
+  maxEntities: number;
+  entdataBytes: number;
+  maxEntdataBytes: number;
+  displacements: number;
+  maxDisplacements: number;
+}
+
+/** Estimates Source Engine BSP compile limits budget straight from the scene. */
+export function estimateMapBudget(s: SceneData): MapBudget {
+  let brushSides = 0;
+  let displacements = 0;
+  let entdataBytes = 512;
+  for (const b of s.brushes) {
+    brushSides += b.polys ? b.polys.length : b.shape.startsWith('cyl') ? Number(b.shape.slice(3)) + 2 : b.shape.startsWith('cone') ? Number(b.shape.slice(4)) + 1 : 6;
+    if (b.disp) displacements++;
+    if (b.ent) {
+      entdataBytes += b.ent.classname.length + b.ent.outputs.length + JSON.stringify(b.ent.props).length + 64;
+    }
+  }
+  for (const e of s.entities) {
+    entdataBytes += e.classname.length + e.outputs.length + JSON.stringify(e.props).length + 64;
+  }
+  return {
+    brushes: s.brushes.length,
+    maxBrushes: 8192,
+    brushSides,
+    maxBrushSides: 65536,
+    entities: s.entities.length + s.brushes.filter((b) => !!b.ent).length,
+    maxEntities: 2048,
+    entdataBytes,
+    maxEntdataBytes: 393216,
+    displacements,
+    maxDisplacements: 2048
+  };
+}
 
 export interface Issue {
   level: 'error' | 'warn' | 'info';
@@ -76,8 +126,9 @@ function matchesTarget(pattern: string, names: Set<string>): boolean {
  * - Missing required properties (teleporter target, changelevel map, empty prop model)
  * - Voxel flood-fill leak detection (honoring func_detail & NON_SEALING materials)
  */
-export function checkScene(s: SceneData): Issue[] {
+export function checkScene(s: SceneData, opts?: CheckOptions): Issue[] {
   const out: Issue[] = [];
+  const profile = getGameProfile(opts?.appId, opts?.gameFolder);
   if (!s.brushes.length) out.push({ level: 'error', text: 'The map has no brushes.', ids: [] });
   if (!s.entities.some((e) => SPAWNS.includes(e.classname)))
     out.push({ level: 'warn', text: 'No player spawn (info_player_start / _coop / _deathmatch).', ids: [] });
@@ -159,7 +210,7 @@ export function checkScene(s: SceneData): Issue[] {
     if (b.ent.classname === 'trigger_changelevel' && !b.ent.props.map?.trim()) {
       out.push({ level: 'warn', text: 'trigger_changelevel has no "map" property set.', ids: [b.id] });
     }
-    if (b.ent.classname === 'func_ladder') {
+    if (b.ent.classname === 'func_ladder' && !profile.usesBrushLadder) {
       out.push({
         level: 'warn',
         text: 'func_ladder (brush) does not work for climbing in Half-Life 2 SP / SDK 2013 SP (acts like an invisible wall). Use func_useableladder instead (or keep only for CS:S / HL2:DM / TF2 / L4D2 / GMod).',
@@ -168,9 +219,28 @@ export function checkScene(s: SceneData): Issue[] {
     }
   }
 
+  for (const b of s.brushes) {
+    if (Math.min(b.size[0], b.size[1], b.size[2]) < 1) {
+      out.push({ level: 'warn', text: `Microbrush (${b.size.map((v) => Math.round(v * 10) / 10).join('x')}) — vbsp may drop or corrupt it.`, ids: [b.id] });
+    }
+  }
+
+  // Warn if reflective materials exist without an env_cubemap
+  const hasReflective = s.brushes.some((b) => /glass|metal/i.test(effectiveMaterial(b)));
+  if (hasReflective && !s.entities.some((e) => e.classname === 'env_cubemap')) {
+    out.push({ level: 'info', text: 'Reflective glass/metal surfaces found without an env_cubemap (add one for realistic reflections).', ids: [] });
+  }
+
   for (const e of s.entities) {
     checkIo(e.id, e.classname, e.outputs);
     if (e.classname === 'func_useableladder') {
+      if (profile.usesBrushLadder) {
+        out.push({
+          level: 'warn',
+          text: `func_useableladder is not supported in ${profile.label}. Use a brush func_ladder with TOOLS/TOOLSINVISIBLELADDER instead.`,
+          ids: [e.id]
+        });
+      }
       const p0 = parseSourceVec(e.props.point0);
       const p1 = parseSourceVec(e.props.point1);
       if (!p0 || !p1) {
@@ -203,13 +273,27 @@ export function checkScene(s: SceneData): Issue[] {
     }
   }
 
-  // Voxel flood-fill leak check
-  const world = s.brushes.filter((b) => !b.ent && !NON_SEALING.has(b.material));
+  // Voxel flood-fill leak check:
+  // CRITICAL: displacements, func_detail, clip, and NON_SEALING materials do NOT seal leaks in vbsp!
+  const world = s.brushes.filter((b) => !b.ent && !b.disp && !NON_SEALING.has(b.material));
+  const disps = s.brushes.filter((b) => !b.ent && !!b.disp);
+  for (const db of disps) {
+    const dbLoY = db.pos[1] - db.size[1] / 2;
+    const backed = world.some((wb) => {
+      const overlapX = wb.pos[0] + wb.size[0] / 2 > db.pos[0] - db.size[0] / 2 + 1 && wb.pos[0] - wb.size[0] / 2 < db.pos[0] + db.size[0] / 2 - 1;
+      const overlapZ = wb.pos[2] + wb.size[2] / 2 > db.pos[2] - db.size[2] / 2 + 1 && wb.pos[2] - wb.size[2] / 2 < db.pos[2] + db.size[2] / 2 - 1;
+      const under = wb.pos[1] - wb.size[1] / 2 <= dbLoY + 2 && wb.pos[1] + wb.size[1] / 2 >= dbLoY - 64;
+      return overlapX && overlapZ && under;
+    });
+    if (!backed) {
+      out.push({ level: 'warn', text: 'Displacement brush does NOT seal leaks! Place a solid NODRAW/SKYBOX world brush underneath it.', ids: [db.id] });
+    }
+  }
   // Every point entity receives an `origin` in exportVmf, so vbsp flood-fills from all of them!
   const starts = s.entities;
   if (!world.length || !starts.length) {
     if (s.brushes.length && !world.length) {
-      out.push({ level: 'error', text: 'Leak: there are no sealing world brushes (func_detail, clip and triggers do not seal).', ids: [] });
+      out.push({ level: 'error', text: 'Leak: there are no sealing world brushes (func_detail, displacements, clip and triggers do not seal).', ids: [] });
     }
     return out;
   }
@@ -231,7 +315,18 @@ export function checkScene(s: SceneData): Issue[] {
   for (const b of world) {
     const a = [0, 1, 2].map((i) => Math.max(0, Math.floor((b.pos[i] - b.size[i] / 2 - org[i]) / c + 1e-6)));
     const z = [0, 1, 2].map((i) => Math.min([nx, ny, nz][i] - 1, Math.ceil((b.pos[i] + b.size[i] / 2 - org[i]) / c - 1e-6) - 1));
-    for (let k = a[2]; k <= z[2]; k++) for (let j = a[1]; j <= z[1]; j++) for (let i = a[0]; i <= z[0]; i++) grid[idx(i, j, k)] = 1;
+    const isComplex = b.shape !== 'box' || !!b.polys || (!!b.rot && b.rot.some((r) => Math.abs(r) > 1e-3));
+    const solid = isComplex ? worldSolidForBrush(b) : null;
+    for (let k = a[2]; k <= z[2]; k++)
+      for (let j = a[1]; j <= z[1]; j++)
+        for (let i = a[0]; i <= z[0]; i++) {
+          if (solid) {
+            const vLo: V3 = [org[0] + i * c, org[1] + j * c, org[2] + k * c];
+            const vHi: V3 = [vLo[0] + c, vLo[1] + c, vLo[2] + c];
+            if (!aabbIntersectsConvex(vLo, vHi, solid)) continue;
+          }
+          grid[idx(i, j, k)] = 1;
+        }
   }
 
   const region = new Int32Array(nx * ny * nz);

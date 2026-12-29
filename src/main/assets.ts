@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { kvChildren, kvGet, parseKv, parseVmt } from '../shared/kv';
-import type { AssetIndex, AssetRec, AssetSource, ModelBounds, ModelMeshData } from '../shared/assettypes';
+import type { AssetIndex, AssetRec, AssetSource, MaterialMeta, ModelBounds, ModelMeshData } from '../shared/assettypes';
 import { parseSourceModel } from '../shared/mdl';
 import { decodeVtf, Thumb } from '../shared/vtf';
 export type { AssetIndex, AssetRec, AssetSource, ModelBounds, ModelMeshData };
@@ -106,6 +106,7 @@ export class AssetStore {
   private thumbs = new Map<string, Thumb | null>();
   private bounds = new Map<string, ModelBounds | null>();
   private meshes = new Map<string, ModelMeshData | null>();
+  private matMetaCache = new Map<string, MaterialMeta | null>();
 
   /** Scans loose folders and opens every VPK of the game. */
   build(gameDir: string, engineRoots: string[], fsx: FsLike = realFs): AssetIndex {
@@ -114,6 +115,7 @@ export class AssetStore {
     this.thumbs.clear();
     this.bounds.clear();
     this.meshes.clear();
+    this.matMetaCache.clear();
     let text: string | null = null;
     try {
       text = readFileSync(join(gameDir, 'gameinfo.txt'), 'utf8');
@@ -262,13 +264,85 @@ export class AssetStore {
     return res;
   }
 
-  /** Parses full LOD0 triangle geometry (.mdl + .vvd + .dx90.vtx) for 3D preview & F6 playtest. */
-  modelMesh(mdl: string): ModelMeshData | null {
-    const key = norm(mdl).toLowerCase();
+  /** Parses VMT metadata ($basetexture, $basetexture2, $bumpmap, $translucent, $alphatest, $selfillum, WorldVertexTransition). */
+  materialMeta(matPath: string): MaterialMeta | null {
+    const key = norm(matPath).toLowerCase().replace(/\.vmt$/, '');
+    if (this.matMetaCache.has(key)) return this.matMetaCache.get(key)!;
+    let res: MaterialMeta | null = null;
+    try {
+      let rel = `materials/${key}.vmt`;
+      let shader = '';
+      const merged: Record<string, string> = {};
+      for (let depth = 0; depth < 4; depth++) {
+        const buf = this.readFile(rel, 256 * 1024);
+        if (!buf) break;
+        const info = parseVmt(buf.toString('utf8'));
+        if (!info) break;
+        if (!shader || shader === 'patch') shader = info.shader;
+        for (const [k, v] of Object.entries(info.params)) {
+          if (!(k in merged)) merged[k] = v;
+        }
+        if (info.include) rel = norm(info.include).toLowerCase();
+        else break;
+      }
+      if (shader) {
+        let color: [number, number, number] | undefined;
+        const cStr = merged['$color'] ?? merged['$color2'];
+        if (cStr) {
+          const nums = cStr.replace(/[\[\]{}]/g, '').trim().split(/\s+/).map(Number);
+          if (nums.length >= 3 && nums.every(Number.isFinite)) {
+            const scale = nums.some((n) => n > 1.5) ? 1 / 255 : 1;
+            color = [nums[0] * scale, nums[1] * scale, nums[2] * scale];
+          }
+        }
+        res = {
+          shader,
+          ...(merged['$basetexture'] ? { baseTex: norm(merged['$basetexture']).toLowerCase().replace(/\.vtf$/, '') } : {}),
+          ...(merged['$basetexture2'] ? { baseTex2: norm(merged['$basetexture2']).toLowerCase().replace(/\.vtf$/, '') } : {}),
+          ...(merged['$bumpmap'] ? { bumpTex: norm(merged['$bumpmap']).toLowerCase().replace(/\.vtf$/, '') } : {}),
+          ...(merged['$translucent'] === '1' ? { translucent: true } : {}),
+          ...(merged['$alphatest'] === '1' ? { alphaTest: true } : {}),
+          ...(merged['$selfillum'] === '1' ? { selfIllum: true } : {}),
+          ...(color ? { color } : {}),
+          ...(shader === 'worldvertextransition' ? { isBlend: true } : {})
+        };
+      }
+    } catch {
+      res = null;
+    }
+    if (this.matMetaCache.size > 1000) this.matMetaCache.delete(this.matMetaCache.keys().next().value as string);
+    this.matMetaCache.set(key, res);
+    return res;
+  }
+
+  /** Decodes a VTF directly by its path under `materials/` (no extension needed). */
+  thumbForVtf(vtfPath: string, maxDim = 256): Thumb | null {
+    const dim = Math.max(64, Math.min(512, Math.round(maxDim)));
+    const clean = norm(vtfPath).toLowerCase().replace(/^materials\//, '').replace(/\.vtf$/, '');
+    const key = `vtf::${clean}::${dim}`;
+    if (this.thumbs.has(key)) return this.thumbs.get(key)!;
+    let result: Thumb | null = null;
+    try {
+      const vtf = this.readFile(`materials/${clean}.vtf`);
+      if (vtf) result = decodeVtf(new Uint8Array(vtf.buffer, vtf.byteOffset, vtf.byteLength), dim);
+    } catch {
+      result = null;
+    }
+    if (this.thumbs.size > 800) this.thumbs.delete(this.thumbs.keys().next().value as string);
+    this.thumbs.set(key, result);
+    return result;
+  }
+
+  /** Parses full LOD0 triangle geometry (.mdl + .vvd + .dx90.vtx) supporting `skin` and `body`. */
+  modelMesh(mdl: string, skin = 0, body = 0): ModelMeshData | null {
+    const baseKey = norm(mdl).toLowerCase();
+    const s = Math.max(0, Math.floor(skin));
+    const b = Math.max(0, Math.floor(body));
+    const key = `${baseKey}::${s}::${b}`;
     if (this.meshes.has(key)) return this.meshes.get(key)!;
     let res: ModelMeshData | null = null;
     try {
-      const stem = key.replace(/\.mdl$/, '');
+      const stem = baseKey.replace(/\.mdl$/, '');
       const mdlBuf = this.readFile(`${stem}.mdl`, 8 * 1024 * 1024);
       const vvdBuf = this.readFile(`${stem}.vvd`, 16 * 1024 * 1024);
       const vtxBuf = this.readFile(`${stem}.dx90.vtx`, 16 * 1024 * 1024);
@@ -276,7 +350,8 @@ export class AssetStore {
         res = parseSourceModel(
           new Uint8Array(mdlBuf.buffer, mdlBuf.byteOffset, mdlBuf.byteLength),
           new Uint8Array(vvdBuf.buffer, vvdBuf.byteOffset, vvdBuf.byteLength),
-          new Uint8Array(vtxBuf.buffer, vtxBuf.byteOffset, vtxBuf.byteLength)
+          new Uint8Array(vtxBuf.buffer, vtxBuf.byteOffset, vtxBuf.byteLength),
+          { skin: s, body: b }
         );
       }
     } catch {

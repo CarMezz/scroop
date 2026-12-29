@@ -16,12 +16,17 @@ import {
   LADDER_MAT,
   NODRAW_MAT,
   NON_SEALING,
+  Peer,
+  PeerPlaytestState,
   SceneData,
   Shape,
   SKY_MAT,
   TRIGGER_MAT,
   V3
 } from '../shared/types';
+import type { PlaytestEventWire } from './collab';
+import { colorCorrectionToCssFilter } from '../shared/modstudio';
+import { computeInfoNodeLinks } from '../shared/optimize';
 
 interface SimBrush {
   id: string;
@@ -337,7 +342,18 @@ export class PlaytestSession {
   onExit: () => void = () => {};
   onChangeLevel: (nextMap: string) => void = () => {};
   onLaunchReal: () => void = () => {};
+  onPlaytestEvent: (ev: Omit<PlaytestEventWire, 'from' | 'name' | 'color'>) => void = () => {};
   active = false;
+
+  // v1.0.0 Co-op F6 Playtest avatars, weapon/Gravity Gun, physics props, water, A* nav & quicksave
+  private remoteAvatars = new Map<string, { group: THREE.Group; light: THREE.SpotLight; target: THREE.Object3D }>();
+  private weaponSlot: 1 | 2 | 3 = 2;
+  private heldPhys: { target: SimBrush | SimEntity; vel: THREE.Vector3 } | null = null;
+  private physVels = new Map<string, THREE.Vector3>();
+  private navNodes: V3[] = [];
+  private navAdj: number[][] = [];
+  private inWater = false;
+  private quickSave: { pos: V3; yaw: number; pitch: number; health: number; suit: number; weapon: 1 | 2 | 3 } | null = null;
 
   private dom: PlaytestDom;
   private gui: ModGuiConfig | null = null;
@@ -535,6 +551,21 @@ export class PlaytestSession {
       this.audioCtx = null;
     }
     this.dom.overlay.hidden = false;
+    this.dom.canvas.style.filter = colorCorrectionToCssFilter(data.meta?.colorCorrection);
+    this.weaponSlot = 2;
+    this.heldPhys = null;
+    this.physVels.clear();
+    this.remoteAvatars.clear();
+    this.navNodes = data.entities.filter((e) => e.classname === 'info_node').map((e) => e.pos);
+    this.navAdj = this.navNodes.map(() => []);
+    for (const [a, b] of computeInfoNodeLinks(data)) {
+      const ia = this.navNodes.findIndex((p) => p[0] === a[0] && p[1] === a[1] && p[2] === a[2]);
+      const ib = this.navNodes.findIndex((p) => p[0] === b[0] && p[1] === b[1] && p[2] === b[2]);
+      if (ia >= 0 && ib >= 0) {
+        this.navAdj[ia].push(ib);
+        this.navAdj[ib].push(ia);
+      }
+    }
     this.applyGuiTheme();
     this.closeDialog(false);
     this.dom.hudBanner.textContent = '';
@@ -1077,6 +1108,7 @@ export class PlaytestSession {
         m.position.set(e.pos[0], e.pos[1] + size[1] / 2, e.pos[2]);
         m.castShadow = !inSkyEnt;
         m.receiveShadow = !inSkyEnt;
+        m.userData.simEnt = se;
         targetScene.add(m);
         se.mesh = m;
         if (cls.startsWith('prop_') && e.props.model) {
@@ -1110,6 +1142,7 @@ export class PlaytestSession {
                 }
                 const built = buildThreeModelGroup(mdlData);
                 built.group.traverse((obj) => {
+                  obj.userData.simEnt = se;
                   if (!(obj instanceof THREE.Mesh)) return;
                   obj.castShadow = !inSkyEnt;
                   obj.receiveShadow = !inSkyEnt;
@@ -1208,6 +1241,160 @@ export class PlaytestSession {
     this.raf = requestAnimationFrame(this.loop);
     if (initialDialog) this.showDialog(initialDialog);
     else this.dom.canvas.requestPointerLock?.();
+  }
+
+  getLocalPlaytestState(): PeerPlaytestState {
+    return {
+      active: this.active,
+      pos: [this.pos.x, this.pos.y, this.pos.z],
+      yaw: this.yaw,
+      pitch: this.pitch,
+      hp: Math.ceil(this.health),
+      flash: this.flashOn,
+      weapon: this.weaponSlot === 1 ? 'crowbar' : this.weaponSlot === 3 ? 'physcannon' : 'pistol'
+    };
+  }
+
+  /** Renders remote teammates inside F6 Playtest with live position, visor color, nameplate & flashlight! */
+  applyRemotePeers(peers: Peer[]): void {
+    if (!this.active) return;
+    const seen = new Set<string>();
+    for (const p of peers) {
+      if (!p.playtest?.active) continue;
+      seen.add(p.id);
+      let av = this.remoteAvatars.get(p.id);
+      if (!av) {
+        const g = new THREE.Group();
+        const col = new THREE.Color(p.color || '#4cc9f0');
+        const body = new THREE.Mesh(
+          new THREE.BoxGeometry(26, 62, 26),
+          new THREE.MeshStandardMaterial({ color: col, roughness: 0.6 })
+        );
+        body.position.y = 31;
+        const visor = new THREE.Mesh(
+          new THREE.BoxGeometry(18, 8, 6),
+          new THREE.MeshBasicMaterial({ color: 0xffffff })
+        );
+        visor.position.set(0, 52, -13);
+        const cv = document.createElement('canvas');
+        cv.width = 256;
+        cv.height = 48;
+        const ctx = cv.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = 'rgba(0,0,0,0.65)';
+          ctx.fillRect(0, 0, 256, 48);
+          ctx.fillStyle = '#fff';
+          ctx.font = 'bold 26px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(p.name, 128, 33);
+        }
+        const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false }));
+        sp.position.y = 82;
+        sp.scale.set(44, 8, 1);
+        g.add(body, visor, sp);
+        const target = new THREE.Object3D();
+        const light = new THREE.SpotLight(0xfff6e0, 220, 700, Math.PI / 6, 0.4, 1.2);
+        light.target = target;
+        g.add(light, target);
+        this.scene.add(g);
+        av = { group: g, light, target };
+        this.remoteAvatars.set(p.id, av);
+      }
+      av.group.position.set(...p.playtest.pos);
+      av.group.rotation.y = p.playtest.yaw;
+      av.light.visible = p.playtest.flash;
+      av.light.position.set(0, 56, -8);
+      av.target.position.set(0, 56 + Math.sin(p.playtest.pitch) * 120, -120);
+    }
+    for (const [id, av] of this.remoteAvatars) {
+      if (!seen.has(id)) {
+        this.scene.remove(av.group);
+        this.remoteAvatars.delete(id);
+      }
+    }
+  }
+
+  /** Computes the next waypoint toward `goal` over the `info_node` graph using A*. */
+  nextNavWaypoint(from: V3, goal: V3): V3 | null {
+    if (this.navNodes.length < 2) return null;
+    const nearest = (p: V3): number => {
+      let best = 0;
+      let bd = Infinity;
+      for (let i = 0; i < this.navNodes.length; i++) {
+        const n = this.navNodes[i];
+        const d = (n[0] - p[0]) ** 2 + (n[1] - p[1]) ** 2 + (n[2] - p[2]) ** 2;
+        if (d < bd) {
+          bd = d;
+          best = i;
+        }
+      }
+      return best;
+    };
+    const start = nearest(from);
+    const target = nearest(goal);
+    if (start === target) return this.navNodes[target];
+    const open = new Set<number>([start]);
+    const came = new Map<number, number>();
+    const gScore = new Map<number, number>([[start, 0]]);
+    const h = (i: number): number => {
+      const a = this.navNodes[i];
+      const b = this.navNodes[target];
+      return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    };
+    const fScore = new Map<number, number>([[start, h(start)]]);
+    for (let iter = 0; iter < 64 && open.size; iter++) {
+      let cur = -1;
+      let bestF = Infinity;
+      for (const n of open) {
+        const f = fScore.get(n) ?? Infinity;
+        if (f < bestF) {
+          bestF = f;
+          cur = n;
+        }
+      }
+      if (cur === target) {
+        let step = cur;
+        while (came.has(step) && came.get(step) !== start) step = came.get(step)!;
+        return this.navNodes[step];
+      }
+      open.delete(cur);
+      for (const nb of this.navAdj[cur] ?? []) {
+        const a = this.navNodes[cur];
+        const b = this.navNodes[nb];
+        const tg = (gScore.get(cur) ?? Infinity) + Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+        if (tg < (gScore.get(nb) ?? Infinity)) {
+          came.set(nb, cur);
+          gScore.set(nb, tg);
+          fScore.set(nb, tg + h(nb));
+          open.add(nb);
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Applies a synchronized Co-op F6 event (door toggle, button press, breakable shatter, shot tracer). */
+  applyRemoteEvent(ev: PlaytestEventWire): void {
+    if (!this.active) return;
+    if (ev.kind === 'shoot' && ev.pos && ev.endPos) {
+      const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...ev.pos), new THREE.Vector3(...ev.endPos)]);
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: new THREE.Color(ev.color || '#ffd275'), transparent: true, opacity: 0.9 }));
+      this.scene.add(line);
+      this.tracers.push({ line, born: performance.now() });
+    } else if (ev.kind === 'door' && ev.targetId) {
+      const b = this.brushes.find((x) => x.id === ev.targetId);
+      if (b) b.moveDir = b.moveProgress > 0.5 ? -1 : 1;
+    } else if (ev.kind === 'break' && ev.targetId) {
+      const b = this.brushes.find((x) => x.id === ev.targetId);
+      if (b) {
+        b.killed = true;
+        b.solid = false;
+        b.mesh.visible = false;
+      }
+    } else if (ev.kind === 'use' && ev.targetId) {
+      const b = this.brushes.find((x) => x.id === ev.targetId);
+      if (b) this.fireOutput(b.outputs, 'OnPressed');
+    }
   }
 
   stop(): void {
@@ -1320,7 +1507,12 @@ export class PlaytestSession {
         this.dom.canvas.requestPointerLock?.();
         return;
       }
-      if (e.button === 0) this.fireWeapon();
+      if (e.button === 0) {
+        if (this.weaponSlot === 3) this.gravityGunPunt();
+        else this.fireWeapon();
+      } else if (e.button === 2 && this.weaponSlot === 3) {
+        this.gravityGunGrabOrDrop();
+      }
     }) as EventListener);
     this.on(window, 'mousemove', ((e: MouseEvent) => {
       if (document.pointerLockElement !== this.dom.canvas) return;
@@ -1352,7 +1544,32 @@ export class PlaytestSession {
         return;
       }
       if (e.code === 'KeyE') this.useAction();
-      else if (e.code === 'KeyF') {
+      else if (e.code === 'Digit1') {
+        this.weaponSlot = 1;
+        this.heldPhys = null;
+        this.showBanner('CROWBAR', 0.9);
+      } else if (e.code === 'Digit2') {
+        this.weaponSlot = 2;
+        this.heldPhys = null;
+        this.showBanner('PISTOL / SMG', 0.9);
+      } else if (e.code === 'Digit3') {
+        this.weaponSlot = 3;
+        this.showBanner('GRAVITY GUN (RMB Grab / LMB Punt)', 1.5);
+      } else if (e.code === 'F9') {
+        e.preventDefault();
+        this.quickSave = { pos: [this.pos.x, this.pos.y, this.pos.z], yaw: this.yaw, pitch: this.pitch, health: this.health, suit: this.suit, weapon: this.weaponSlot };
+        this.showBanner('QUICKSAVED (F9)', 1.2);
+      } else if (e.code === 'F10' && this.quickSave) {
+        e.preventDefault();
+        this.pos.set(...this.quickSave.pos);
+        this.yaw = this.quickSave.yaw;
+        this.pitch = this.quickSave.pitch;
+        this.health = this.quickSave.health;
+        this.suit = this.quickSave.suit;
+        this.weaponSlot = this.quickSave.weapon;
+        this.vel.set(0, 0, 0);
+        this.showBanner('QUICKLOADED (F10)', 1.2);
+      } else if (e.code === 'KeyF') {
         this.flashOn = !this.flashOn;
         this.flashlight.visible = this.flashOn;
       } else if (e.code === 'KeyN') {
@@ -1667,7 +1884,10 @@ export class PlaytestSession {
     this.ray.far = maxDist;
     const targets: THREE.Object3D[] = [];
     for (const b of this.brushes) if (!b.killed && b.mesh.visible) targets.push(b.mesh);
-    for (const e of this.entities) if (!e.killed && e.isNpc && e.mesh && e.mesh.visible) targets.push(e.mesh);
+    for (const e of this.entities)
+      if (!e.killed && (e.isNpc || e.classname === 'prop_physics' || e.classname === 'prop_door_rotating') && e.mesh && e.mesh.visible) {
+        targets.push(e.mesh);
+      }
     const hit = this.ray.intersectObjects(targets, true)[0];
     if (!hit) return {};
     return {
@@ -1679,10 +1899,17 @@ export class PlaytestSession {
 
   private useAction(): void {
     const hit = this.findLookTarget(108);
+    if (hit.ent && hit.ent.classname === 'prop_door_rotating' && hit.ent.mesh) {
+      const open = Math.abs(hit.ent.mesh.rotation.y) > 0.2;
+      hit.ent.mesh.rotation.y = open ? 0 : Math.PI / 2;
+      this.fireOutput(hit.ent.outputs, open ? 'OnClose' : 'OnOpen');
+      return;
+    }
     const b = hit.brush;
     if (!b) return;
     if (b.classname === 'func_button') {
       this.fireOutput(b.outputs, 'OnPressed');
+      this.onPlaytestEvent({ kind: 'use', targetId: b.id });
       this.showBanner(b.targetname ? `Pressed ${b.targetname}` : 'Button pressed', 1);
     } else if (b.classname === 'func_door' || b.classname === 'func_door_rotating') {
       if (b.locked) {
@@ -1690,35 +1917,70 @@ export class PlaytestSession {
         this.showBanner('LOCKED', 1.2);
       } else {
         b.moveDir = b.moveProgress > 0.5 ? -1 : 1;
+        this.onPlaytestEvent({ kind: 'door', targetId: b.id });
         this.fireOutput(b.outputs, b.moveDir > 0 ? 'OnOpen' : 'OnClose');
       }
     }
   }
 
+  private gravityGunGrabOrDrop(): void {
+    if (this.heldPhys) {
+      this.heldPhys = null;
+      return;
+    }
+    const hit = this.findLookTarget(240);
+    if (hit.brush && hit.brush.classname === 'func_physbox' && !hit.brush.killed) {
+      this.heldPhys = { target: hit.brush, vel: new THREE.Vector3() };
+    } else if (hit.ent && hit.ent.classname === 'prop_physics' && !hit.ent.killed && hit.ent.mesh) {
+      this.heldPhys = { target: hit.ent, vel: new THREE.Vector3() };
+    }
+  }
+
+  private gravityGunPunt(): void {
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.cam.quaternion).normalize();
+    if (this.heldPhys) {
+      const id = this.heldPhys.target.id;
+      this.physVels.set(id, fwd.clone().multiplyScalar(860).add(new THREE.Vector3(0, 120, 0)));
+      this.heldPhys = null;
+      return;
+    }
+    const hit = this.findLookTarget(260);
+    if (hit.brush && hit.brush.classname === 'func_physbox' && !hit.brush.killed) {
+      this.physVels.set(hit.brush.id, fwd.clone().multiplyScalar(860).add(new THREE.Vector3(0, 120, 0)));
+    } else if (hit.ent && hit.ent.classname === 'prop_physics' && !hit.ent.killed && hit.ent.mesh) {
+      this.physVels.set(hit.ent.id, fwd.clone().multiplyScalar(860).add(new THREE.Vector3(0, 120, 0)));
+    }
+  }
+
   private fireWeapon(): void {
-    const hit = this.findLookTarget(2500);
+    const range = this.weaponSlot === 1 ? 82 : 2500;
+    const hit = this.findLookTarget(range);
     const end = hit.point
       ? hit.point.clone()
-      : this.cam.position.clone().addScaledVector(new THREE.Vector3(0, 0, -1).applyQuaternion(this.cam.quaternion), 800);
+      : this.cam.position.clone().addScaledVector(new THREE.Vector3(0, 0, -1).applyQuaternion(this.cam.quaternion), Math.min(range, 800));
     const start = this.cam.position
       .clone()
       .add(new THREE.Vector3(6, -6, -12).applyQuaternion(this.cam.quaternion));
-    const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
-    const mat = new THREE.LineBasicMaterial({ color: 0xffd275, transparent: true, opacity: 0.9 });
-    const line = new THREE.Line(geo, mat);
-    this.scene.add(line);
-    this.tracers.push({ line, born: performance.now() });
+    if (this.weaponSlot !== 1) {
+      const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
+      const mat = new THREE.LineBasicMaterial({ color: 0xffd275, transparent: true, opacity: 0.9 });
+      const line = new THREE.Line(geo, mat);
+      this.scene.add(line);
+      this.tracers.push({ line, born: performance.now() });
+      this.onPlaytestEvent({ kind: 'shoot', pos: [start.x, start.y, start.z], endPos: [end.x, end.y, end.z] });
+    }
 
     if (hit.brush && hit.brush.classname === 'func_breakable') {
-      hit.brush.health -= 20;
+      hit.brush.health -= this.weaponSlot === 1 ? 35 : 20;
       if (hit.brush.health <= 0) {
         hit.brush.killed = true;
         hit.brush.solid = false;
         hit.brush.mesh.visible = false;
+        this.onPlaytestEvent({ kind: 'break', targetId: hit.brush.id });
         this.fireOutput(hit.brush.outputs, 'OnBreak');
       }
     } else if (hit.ent && hit.ent.isNpc) {
-      hit.ent.hp -= 25;
+      hit.ent.hp -= this.weaponSlot === 1 ? 35 : 25;
       if (hit.ent.hp <= 0) {
         hit.ent.killed = true;
         if (hit.ent.mesh) hit.ent.mesh.visible = false;
@@ -2137,14 +2399,22 @@ export class PlaytestSession {
         const dz = this.pos.z - se.pos[2];
         const d = Math.hypot(dx, dz);
         if (d > 42 && d < 520) {
+          const wp = d > 72 ? this.nextNavWaypoint(se.pos, [this.pos.x, this.pos.y, this.pos.z]) : null;
+          const tx = wp ? wp[0] : this.pos.x;
+          const tz = wp ? wp[2] : this.pos.z;
+          const wx = tx - se.pos[0];
+          const wz = tz - se.pos[2];
+          const wd = Math.hypot(wx, wz);
+          const dirX = wd > 12 ? wx / wd : dx / d;
+          const dirZ = wd > 12 ? wz / wd : dz / d;
           const spd = se.classname.includes('fast') ? 130 : 65;
-          const nx = se.pos[0] + (dx / d) * spd * dt;
-          const nz = se.pos[2] + (dz / d) * spd * dt;
+          const nx = se.pos[0] + dirX * spd * dt;
+          const nz = se.pos[2] + dirZ * spd * dt;
           if (!this.collidesAt(nx, se.pos[1] + 4, nz, 64)) {
             se.pos[0] = nx;
             se.pos[2] = nz;
             se.mesh.position.set(nx, se.pos[1], nz);
-            se.mesh.rotation.y = Math.atan2(dx, dz);
+            se.mesh.rotation.y = Math.atan2(dirX, dirZ);
           }
         } else if (d <= 44 && Math.abs(this.pos.y - se.pos[1]) < 64) {
           this.takeDamage(16 * dt);
@@ -2172,6 +2442,8 @@ export class PlaytestSession {
     if (lookHit.brush?.classname === 'func_button') this.dom.hudPrompt.textContent = '[E] Press button';
     else if (lookHit.brush?.classname.startsWith('func_door'))
       this.dom.hudPrompt.textContent = lookHit.brush.locked ? 'Locked' : '[E] Use door';
+    else if (lookHit.ent?.classname === 'prop_door_rotating')
+      this.dom.hudPrompt.textContent = '[E] Use door';
     else this.dom.hudPrompt.textContent = '';
 
     if (this.bannerTimer > 0) {
@@ -2190,17 +2462,112 @@ export class PlaytestSession {
         this.dlgTextEl.textContent = this.activeDialog.text.slice(0, shown);
       }
     }
+    // v1.0.0: Water buoyancy & underwater tint detection
+    this.inWater = this.brushes.some((b) => {
+      if (b.killed) return false;
+      if (b.classname !== 'func_water_analog' && !/water/i.test(b.data.material ?? '')) return false;
+      return (
+        Math.abs(this.pos.x - b.basePos[0]) < b.data.size[0] / 2 &&
+        this.pos.y + 32 > b.basePos[1] - b.data.size[1] / 2 &&
+        this.pos.y + 10 < b.basePos[1] + b.data.size[1] / 2 &&
+        Math.abs(this.pos.z - b.basePos[2]) < b.data.size[2] / 2
+      );
+    });
+    if (this.inWater && !this.noclip) {
+      if (this.keys.has('Space')) this.vel.y = 140;
+      else if (this.keys.has('ControlLeft')) this.vel.y = -110;
+      else this.vel.y *= 0.9;
+      this.dom.fadeEl.style.background = 'rgba(0, 120, 160, 0.32)';
+      this.dom.fadeEl.style.opacity = '1';
+    } else if (this.dom.fadeEl.style.background.includes('120, 160')) {
+      this.dom.fadeEl.style.opacity = '0';
+      this.dom.fadeEl.style.background = '#000';
+    }
+
+    // v1.0.0: Gravity Gun held object & lightweight physics props
+    if (this.heldPhys) {
+      const holdPos = this.cam.position.clone().addScaledVector(new THREE.Vector3(0, 0, -1).applyQuaternion(this.cam.quaternion), 76);
+      const t = this.heldPhys.target;
+      if ('mesh' in t && t.mesh) t.mesh.position.copy(holdPos);
+    }
+    for (const [id, pv] of this.physVels) {
+      const br = this.brushes.find((x) => x.id === id);
+      const en = !br ? this.entities.find((x) => x.id === id) : undefined;
+      const obj = br ?? en;
+      if (!obj || obj.killed || !obj.mesh) {
+        this.physVels.delete(id);
+        continue;
+      }
+      pv.y -= 600 * dt;
+      const nx = obj.mesh.position.x + pv.x * dt;
+      const ny = obj.mesh.position.y + pv.y * dt;
+      const nz = obj.mesh.position.z + pv.z * dt;
+      const speed = pv.length();
+      // Deal physics impact damage to nearby hostile NPCs and breakables
+      if (speed > 180) {
+        for (const npc of this.entities) {
+          if (!npc.isNpc || npc.killed || !npc.mesh) continue;
+          if (Math.hypot(npc.pos[0] - nx, npc.pos[1] + 28 - ny, npc.pos[2] - nz) < 44) {
+            npc.hp -= 50;
+            if (npc.hp <= 0) {
+              npc.killed = true;
+              npc.mesh.visible = false;
+              this.kills++;
+              this.fireOutput(npc.outputs, 'OnDeath');
+            }
+            pv.multiplyScalar(0.35);
+          }
+        }
+        for (const brk of this.brushes) {
+          if (brk.killed || brk.classname !== 'func_breakable') continue;
+          if (
+            Math.abs(nx - brk.basePos[0]) < brk.data.size[0] / 2 + 16 &&
+            Math.abs(ny - brk.basePos[1]) < brk.data.size[1] / 2 + 16 &&
+            Math.abs(nz - brk.basePos[2]) < brk.data.size[2] / 2 + 16
+          ) {
+            brk.health -= 50;
+            if (brk.health <= 0) {
+              brk.killed = true;
+              brk.solid = false;
+              brk.mesh.visible = false;
+              this.onPlaytestEvent({ kind: 'break', targetId: brk.id });
+              this.fireOutput(brk.outputs, 'OnBreak');
+            }
+          }
+        }
+      }
+      // Land on actual solid brush surface under (nx, nz)
+      let floorY = -Infinity;
+      for (const b of this.brushes) {
+        if (b.killed || !b.solid || b.id === id) continue;
+        const surf = this.brushSurfaceY(nx, nz, b);
+        if (surf <= obj.mesh.position.y + 8 && surf > floorY) floorY = surf;
+      }
+      const restY = Number.isFinite(floorY) ? floorY + 8 : 8;
+      if (ny < restY) {
+        obj.mesh.position.set(nx, restY, nz);
+        pv.y = Math.abs(pv.y) * 0.25;
+        pv.x *= 0.72;
+        pv.z *= 0.72;
+        if (pv.length() < 8) this.physVels.delete(id);
+      } else {
+        obj.mesh.position.set(nx, ny, nz);
+      }
+    }
+
     const horizSpeed = Math.round(Math.hypot(this.vel.x, this.vel.z));
     if (this.gui && this.dom.hudHealthEl && this.dom.hudSuitEl) {
       this.dom.hudHealthEl.textContent = `HP ${Math.ceil(this.health)}`;
       this.dom.hudHealthEl.classList.toggle('low', this.health <= 25);
       this.dom.hudSuitEl.textContent = `SUIT ${Math.ceil(this.suit)}`;
-      if (this.dom.hudAmmoEl) this.dom.hudAmmoEl.textContent = `${horizSpeed} u/s`;
+      if (this.dom.hudAmmoEl) this.dom.hudAmmoEl.textContent = this.weaponSlot === 1 ? 'CROWBAR' : this.weaponSlot === 3 ? 'GRAVGUN' : `${horizSpeed} u/s`;
       if (this.dom.hudPowerEl) this.dom.hudPowerEl.textContent = this.noclip ? 'NOCLIP' : this.kills ? `KILLS ${this.kills}` : 'AUX 100';
     } else {
+      const wLabel = this.weaponSlot === 1 ? 'CROWBAR' : this.weaponSlot === 3 ? 'GRAVGUN' : 'PISTOL';
       this.dom.hudStats.textContent =
-        `HP ${Math.ceil(this.health)}   SUIT ${Math.ceil(this.suit)}   VEL ${horizSpeed} u/s   POS ${Math.round(this.pos.x)} ${Math.round(-this.pos.z)} ${Math.round(this.pos.y)}` +
+        `HP ${Math.ceil(this.health)}   SUIT ${Math.ceil(this.suit)}   [${wLabel}]   VEL ${horizSpeed} u/s   POS ${Math.round(this.pos.x)} ${Math.round(-this.pos.z)} ${Math.round(this.pos.y)}` +
         (this.kills ? `   KILLS ${this.kills}` : '') +
+        (this.inWater ? '   [WATER]' : '') +
         (this.noclip ? '   [NOCLIP]' : '') +
         (this.fullbright ? '   [FULLBRIGHT]' : '');
     }

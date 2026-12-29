@@ -6,6 +6,30 @@ import { homedir, networkInterfaces } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import * as nodePath from 'node:path';
 import { AssetStore, readDonorResource } from './assets';
+import { LocalMcpServer } from './mcp';
+import { NetconBridge } from './netcon';
+import { inspectBsp, parsePrtFile, patchBspEntities, readBspEntities } from '../shared/bsp';
+import {
+  generateQcFile,
+  generateSmdReference,
+  parseGlbMesh,
+  parseObjMesh
+} from '../shared/modelConvert';
+import {
+  CaptionEntry,
+  generateCloseCaptionsTxt,
+  generateColorCorrectionLut,
+  generateSkillCfg,
+  generateSoundscapesManifest,
+  generateSoundscapesTxt,
+  generateWeaponScript,
+  injectWavLoopCue,
+  SkillBalanceCfg,
+  SoundscapeDef,
+  WeaponScriptCfg
+} from '../shared/modstudio';
+import { exportVmf } from '../shared/vmfExporter';
+import { collectSceneAssetRefs } from '../shared/optimize';
 import {
   generateDialogTitlesEntries,
   generateGameMenuRes,
@@ -35,9 +59,11 @@ import { parseVmt } from '../shared/kv';
 import { parsePointfile } from '../shared/pointfile';
 import { buildStarterScene, templateStarterKind } from '../shared/prefabs';
 import { normalizeScene } from '../shared/scene';
-import { encodeVtfRgba } from '../shared/vtf';
+import { encodeVtfAdvanced, encodeVtfRgba, generateNormalMapRgba } from '../shared/vtf';
 import type {
+  CampaignMapNode,
   ChangelevelIssue,
+  ColorCorrectionCfg,
   CompileRequest,
   CompileResult,
   CompilerSettings,
@@ -49,6 +75,9 @@ import type {
   FileResult,
   GameTemplate,
   HostInfo,
+  ImportModelRequest,
+  ImportSoundRequest,
+  ImportTextureRequest,
   Preset,
   ProjectChapterEntry,
   ProjectInfo,
@@ -1284,8 +1313,10 @@ function launchGame(s: CompilerSettings, name: string | null, log: (t: string) =
   const { engineRoot, appId, env } = prepareGameEnv(s);
   const userArgs = splitArgs(s.launchArgs);
   const steamFlag = userArgs.includes('-steam') ? [] : ['-steam'];
+  const ncPort = Math.max(1024, Math.min(65535, Math.floor(s.netconPort ?? 21215)));
+  const netconArgs = s.netconEnabled !== false && !userArgs.includes('-netconport') ? ['-netconport', String(ncPort)] : [];
   const mapArgs = name ? ['+map', name] : [];
-  const g = spawn(s.gameExe, [...steamFlag, '-game', s.gameDir, ...userArgs, ...mapArgs], {
+  const g = spawn(s.gameExe, [...steamFlag, '-game', s.gameDir, ...netconArgs, ...userArgs, ...mapArgs], {
     cwd: engineRoot,
     env,
     detached: true,
@@ -1296,6 +1327,11 @@ function launchGame(s: CompilerSettings, name: string | null, log: (t: string) =
   log(name ? `Launching game (AppId ${appId ?? 'auto'}): +map ${name}\n` : `Launching mod main menu (AppId ${appId ?? 'auto'}): -game "${s.gameDir}"\n`);
   return true;
 }
+
+const netcon = new NetconBridge();
+const mcpServer = new LocalMcpServer();
+let lastCompiledPrtPath: string | null = null;
+const pendingMcp = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
 
 function buildCubemaps(mapName: string, log: (t: string) => void): boolean {
   const s = loadSettings();
@@ -1308,6 +1344,10 @@ function buildCubemaps(mapName: string, log: (t: string) => void): boolean {
     log(`Compiled BSP not found: maps/${slug}.bsp. Run F5 compile first.\n`);
     return false;
   }
+  if (netcon.isConnected) {
+    void netcon.buildCubemapsHdrLdr(slug, log);
+    return true;
+  }
   repairModIfNeeded(s.gameDir, log);
   const { engineRoot, env } = prepareGameEnv(s);
   const args = [
@@ -1317,7 +1357,7 @@ function buildCubemaps(mapName: string, log: (t: string) => void): boolean {
   const g = spawn(s.gameExe, args, { cwd: engineRoot, env, detached: true, stdio: 'ignore' });
   g.on('error', (err) => log(`Cubemap build failed: ${err.message}\n`));
   g.unref();
-  log(`[cubemaps] Launched game to bake cubemaps into maps/${slug}.bsp (auto-quits when done).\n`);
+  log(`[cubemaps] Launched game to bake cubemaps into maps/${slug}.bsp (auto-quits when done). Tip: connect Live HL2 Bridge for automatic HDR+LDR pass!\n`);
   return true;
 }
 
@@ -1423,17 +1463,43 @@ async function compile(req: CompileRequest, log: (t: string) => void): Promise<C
     const mapsDir = join(s.gameDir, 'maps');
     mkdirSync(mapsDir, { recursive: true });
     copyFileSync(base + '.bsp', join(mapsDir, name + '.bsp'));
+    let prtPath: string | null = null;
+    let portals: V3[][] | null = null;
+    if (existsSync(base + '.prt')) {
+      prtPath = base + '.prt';
+      lastCompiledPrtPath = prtPath;
+      try {
+        portals = parsePrtFile(readFileSync(prtPath, 'utf8')).portals;
+      } catch {
+        portals = null;
+      }
+    }
     log(`\n=== Done in ${((Date.now() - t0) / 1000).toFixed(1)}s: ${join(mapsDir, name + '.bsp')} ===\n`);
-    if (req.run) launchGame(s, name, log);
-    return { ok: true, leak: null };
+    if (req.run) {
+      if (netcon.isConnected) {
+        netcon.sendCommand(`map ${name}`);
+        log(`[netcon] Hot-reloaded map ${name} in running HL2!\n`);
+      } else {
+        launchGame(s, name, log);
+      }
+    }
+    return { ok: true, leak: null, prtPath, portals };
   } finally {
     compilingMain = false;
   }
 }
 
-// ---------- embedded co-op server ----------
+// ---------- embedded local co-op server (LAN / Hamachi / ZeroTier / Tailscale) ----------
+
+interface HostClientMeta {
+  ws: WebSocket;
+  peerId: string;
+  role: 'host' | 'editor' | 'spectator';
+  msgTimes: number[];
+}
 
 let wss: WebSocketServer | null = null;
+const hostClients = new Map<WebSocket, HostClientMeta>();
 
 function frame(type: number, payload: Uint8Array): Buffer {
   const out = Buffer.alloc(payload.length + 1);
@@ -1454,9 +1520,26 @@ function hostStop(): void {
   for (const c of wss.clients) c.terminate();
   wss.close();
   wss = null;
+  hostClients.clear();
 }
 
-const PROTOCOL = 2;
+function hostAdminAction(action: 'kick' | 'role', targetPeerId: string, role?: 'editor' | 'spectator'): boolean {
+  for (const [ws, meta] of hostClients) {
+    if (meta.peerId !== targetPeerId || meta.role === 'host') continue;
+    if (action === 'kick') {
+      ws.close(4004, 'kicked by host');
+      return true;
+    }
+    if (action === 'role' && (role === 'editor' || role === 'spectator')) {
+      meta.role = role;
+      ws.send(frame(8, Buffer.from(JSON.stringify({ kind: 'role', role }), 'utf8')), { binary: true });
+      return true;
+    }
+  }
+  return false;
+}
+
+const PROTOCOL = 3;
 const MAX_CLIENTS = 16;
 
 function hostStart(port: number, password: string, initialUpdate?: Uint8Array): Promise<HostInfo> {
@@ -1490,46 +1573,118 @@ function hostStart(port: number, password: string, initialUpdate?: Uint8Array): 
       wss = server;
       resolve({ port: safePort, ips: localIps() });
     });
-    server.on('connection', (ws) => {
+    server.on('connection', (ws, req) => {
       if (server.clients.size > MAX_CLIENTS) {
         ws.close(4003, 'server full');
         return;
       }
       ws.on('error', () => ws.terminate());
-      const admit = (): void => {
+      const remoteAddr = req.socket.remoteAddress ?? '';
+      const isLoopback = remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+      const admit = (isHostFlag: boolean): void => {
         authed.add(ws);
+        const role: HostClientMeta['role'] = isHostFlag && isLoopback ? 'host' : 'editor';
+        hostClients.set(ws, { ws, peerId: '', role, msgTimes: [] });
         ws.send(frame(5, Y.encodeStateAsUpdate(doc)), { binary: true });
+        ws.send(frame(8, Buffer.from(JSON.stringify({ kind: 'role', role }), 'utf8')), { binary: true });
       };
       const timer = setTimeout(() => {
         if (!authed.has(ws)) ws.close(4001, 'no hello');
       }, 4000);
-      ws.on('close', () => clearTimeout(timer));
+      ws.on('close', () => {
+        clearTimeout(timer);
+        hostClients.delete(ws);
+      });
       ws.on('message', (data, isBinary) => {
         if (!isBinary) return;
         const buf = data as Buffer;
         if (buf.length < 1) return;
-        if (buf[0] === 4) {
+        const kind = buf[0];
+        if (kind === 4) {
           if (authed.has(ws)) return;
           try {
-            const h = JSON.parse(buf.subarray(1).toString('utf8')) as { pw?: string; v?: number };
+            const h = JSON.parse(buf.subarray(1).toString('utf8')) as { pw?: string; v?: number; isHost?: boolean };
             if (h.v !== PROTOCOL) return void ws.close(4002, 'version');
             if (password && h.pw !== password) return void ws.close(4001, 'password');
             clearTimeout(timer);
-            admit();
+            admit(h.isHost === true);
           } catch {
             ws.close(4001, 'bad hello');
           }
           return;
         }
-        if (!authed.has(ws) || buf[0] > 3) return;
-        if (buf[0] === 0) {
+        if (!authed.has(ws)) return;
+        const meta = hostClients.get(ws);
+        if (!meta) return;
+
+        // Frame 0: Yjs incremental scene update (blocked for read-only spectators!)
+        if (kind === 0) {
+          if (meta.role === 'spectator') return;
           try {
             Y.applyUpdate(doc, new Uint8Array(buf.buffer, buf.byteOffset + 1, buf.length - 1));
           } catch {
             return;
           }
+          for (const c of server.clients) if (c !== ws && c.readyState === 1 && authed.has(c)) c.send(buf, { binary: true });
+          return;
         }
-        for (const c of server.clients) if (c !== ws && c.readyState === 1 && authed.has(c)) c.send(buf, { binary: true });
+        // Frame 1: awareness JSON (capture peerId so host admin can target it)
+        if (kind === 1) {
+          try {
+            const w = JSON.parse(buf.subarray(1).toString('utf8')) as { id?: string };
+            if (typeof w.id === 'string') meta.peerId = w.id.slice(0, 32);
+          } catch {
+            /* ignore */
+          }
+          for (const c of server.clients) if (c !== ws && c.readyState === 1 && authed.has(c)) c.send(buf, { binary: true });
+          return;
+        }
+        // Frame 2 (chat) & Frame 3 (ping): rate-limit 12 msgs / 3s
+        if (kind === 2 || kind === 3) {
+          const now = Date.now();
+          meta.msgTimes = meta.msgTimes.filter((t) => now - t < 3000);
+          if (meta.msgTimes.length >= 12) return;
+          meta.msgTimes.push(now);
+          for (const c of server.clients) if (c !== ws && c.readyState === 1 && authed.has(c)) c.send(buf, { binary: true });
+          return;
+        }
+        // Frame 6: Co-op F6 Playtest event relay
+        if (kind === 6) {
+          for (const c of server.clients) if (c !== ws && c.readyState === 1 && authed.has(c)) c.send(buf, { binary: true });
+          return;
+        }
+        // Frame 7: Custom mod asset request/chunk over existing ws:// link (safe path, <= 8 MB)
+        if (kind === 7) {
+          try {
+            const reqObj = JSON.parse(buf.subarray(1).toString('utf8')) as { op?: string; rel?: string };
+            if (reqObj.op === 'get' && typeof reqObj.rel === 'string') {
+              const cleanRel = reqObj.rel.replace(/\\/g, '/').replace(/^\/+/, '');
+              if (!cleanRel || cleanRel.includes('..') || !/^(materials|models|sound)\//i.test(cleanRel)) return;
+              const s = loadSettings();
+              if (!s.gameDir) return;
+              const abs = resolveModFileCaseInsensitive(s.gameDir, cleanRel);
+              if (!abs) return;
+              const raw = readFileSync(abs);
+              if (raw.length > 8 * 1024 * 1024) return;
+              const payload = JSON.stringify({ op: 'data', rel: cleanRel, b64: raw.toString('base64') });
+              ws.send(frame(7, Buffer.from(payload, 'utf8')), { binary: true });
+            }
+          } catch {
+            /* ignore malformed asset req */
+          }
+          return;
+        }
+        // Frame 8: Host-only admin action (kick / set role)
+        if (kind === 8 && meta.role === 'host') {
+          try {
+            const cmd = JSON.parse(buf.subarray(1).toString('utf8')) as { action?: string; targetPeerId?: string; role?: 'editor' | 'spectator' };
+            if ((cmd.action === 'kick' || cmd.action === 'role') && typeof cmd.targetPeerId === 'string') {
+              hostAdminAction(cmd.action, cmd.targetPeerId, cmd.role);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
       });
     });
   });
@@ -1566,10 +1721,405 @@ function registerIpc(): void {
   ipcMain.handle('assets:thumb', (_e, p: string, maxDim?: number) => assetStore.thumb(String(p), maxDim));
   ipcMain.handle('assets:skybox', (_e, skyname: string) => assetStore.skybox(String(skyname)));
   ipcMain.handle('assets:model', (_e, p: string) => assetStore.modelBounds(String(p)));
-  ipcMain.handle('assets:model-mesh', (_e, p: string) => assetStore.modelMesh(String(p)));
+  ipcMain.handle('assets:model-mesh', (_e, p: string, skin?: number, body?: number) =>
+    assetStore.modelMesh(String(p), skin ?? 0, body ?? 0)
+  );
+  ipcMain.handle('assets:mat-meta', (_e, p: string) => assetStore.materialMeta(String(p)));
+  ipcMain.handle('assets:vtf-thumb', (_e, p: string, maxDim?: number) => assetStore.thumbForVtf(String(p), maxDim));
   ipcMain.handle('assets:sound', (_e, p: string) => {
     const b = assetStore.sound(String(p));
     return b ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null;
+  });
+
+  // v1.0.0 Live HL2 Bridge (-netconport)
+  netcon.onLog = (text) => {
+    const w = BrowserWindow.getAllWindows()[0];
+    if (w && !w.isDestroyed()) w.webContents.send('netcon-log', text);
+  };
+  ipcMain.handle('netcon:connect', (_e, port?: number) => {
+    const s = loadSettings();
+    return netcon.connect(port ?? s.netconPort ?? 21215);
+  });
+  ipcMain.handle('netcon:disconnect', () => netcon.disconnect());
+  ipcMain.handle('netcon:status', () => ({ connected: netcon.isConnected, port: netcon.currentPort }));
+  ipcMain.handle('netcon:cmd', (_e, cmd: string) => netcon.sendCommand(String(cmd)));
+  ipcMain.handle('netcon:getpos', () => netcon.getPlayerPos());
+  ipcMain.handle('netcon:setpos', (_e, pos: V3, yaw: number, pitch: number) => netcon.setPlayerPos(pos, yaw, pitch));
+
+  // v1.0.0 Local MCP Server (127.0.0.1 only, OFF by default)
+  mcpServer.dispatch = (tool, args) =>
+    new Promise((resolve, reject) => {
+      const w = BrowserWindow.getAllWindows()[0];
+      if (!w || w.isDestroyed()) return reject(new Error('No editor window'));
+      const reqId = `mcp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const timer = setTimeout(() => {
+        pendingMcp.delete(reqId);
+        reject(new Error(`Tool "${tool}" timed out`));
+      }, 20000);
+      pendingMcp.set(reqId, { resolve, reject, timer });
+      w.webContents.send('mcp:request', { reqId, tool, args });
+    });
+  ipcMain.on('mcp:response', (_e, payload: { reqId: string; result: unknown; error?: string }) => {
+    const p = pendingMcp.get(payload.reqId);
+    if (!p) return;
+    pendingMcp.delete(payload.reqId);
+    clearTimeout(p.timer);
+    if (payload.error) p.reject(new Error(payload.error));
+    else p.resolve(payload.result);
+  });
+  ipcMain.handle('mcp:start', (_e, port?: number) => {
+    const s = loadSettings();
+    return mcpServer.start(port ?? s.mcpPort ?? 3456);
+  });
+  ipcMain.handle('mcp:stop', () => mcpServer.stop());
+  ipcMain.handle('mcp:status', () => ({ running: mcpServer.running, port: mcpServer.currentPort }));
+
+  // v1.0.0 BSP / PRT Inspector & EntSpy
+  ipcMain.handle('bsp:inspect', async (e, mapName?: string) => {
+    const s = loadSettings();
+    let target = '';
+    if (mapName && s.gameDir) {
+      const cand = join(s.gameDir, 'maps', `${mapSlug(mapName)}.bsp`);
+      if (existsSync(cand)) target = cand;
+    }
+    if (!target) {
+      const w = winOf(e.sender);
+      const opts: Electron.OpenDialogOptions = {
+        properties: ['openFile'],
+        filters: [{ name: 'Source BSP', extensions: ['bsp'] }]
+      };
+      const r = w ? await dialog.showOpenDialog(w, opts) : await dialog.showOpenDialog(opts);
+      restoreFocus(w);
+      if (r.canceled || !r.filePaths.length) return null;
+      target = r.filePaths[0];
+    }
+    const raw = readFileSync(target);
+    const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    const info = inspectBsp(bytes);
+    if (!info) return null;
+    const entities = readBspEntities(bytes) ?? '';
+    return { path: target, info, entities };
+  });
+  ipcMain.handle('bsp:patch-entities', async (e, filePath: string, newEntities: string) => {
+    try {
+      const raw = readFileSync(filePath);
+      const patched = patchBspEntities(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), String(newEntities));
+      const w = winOf(e.sender);
+      const opts: Electron.SaveDialogOptions = {
+        defaultPath: filePath.replace(/\.bsp$/i, '_patched.bsp'),
+        filters: [{ name: 'Source BSP', extensions: ['bsp'] }]
+      };
+      const r = w ? await dialog.showSaveDialog(w, opts) : await dialog.showSaveDialog(opts);
+      restoreFocus(w);
+      if (r.canceled || !r.filePath) return { ok: false, error: 'Cancelled' };
+      writeFileSync(r.filePath, patched);
+      return { ok: true, path: r.filePath };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+  ipcMain.handle('prt:load', async (e, filePath?: string) => {
+    let target = filePath && existsSync(filePath) ? filePath : '';
+    if (!target && lastCompiledPrtPath && existsSync(lastCompiledPrtPath)) target = lastCompiledPrtPath;
+    if (!target) {
+      const w = winOf(e.sender);
+      const opts: Electron.OpenDialogOptions = {
+        properties: ['openFile'],
+        filters: [{ name: 'Source Portal File', extensions: ['prt'] }]
+      };
+      const r = w ? await dialog.showOpenDialog(w, opts) : await dialog.showOpenDialog(opts);
+      restoreFocus(w);
+      if (r.canceled || !r.filePaths.length) return null;
+      target = r.filePaths[0];
+    }
+    const text = readFileSync(target, 'utf8');
+    return { path: target, data: parsePrtFile(text) };
+  });
+
+  // v1.0.0 Asset Studio (PNG->VTF+Normal, OBJ/GLB->studiomdl, WAV cue loop)
+  ipcMain.handle('project:import-texture', (_e, req: ImportTextureRequest) => {
+    const s = loadSettings();
+    if (!s.gameDir) return { ok: false, error: 'No active mod/game folder configured.' };
+    const safeName = gameSlug(req.name || 'custom_tex');
+    const folder = (req.folder || 'srcoop').replace(/[^a-z0-9_/\-]/gi, '').replace(/^\/+|\/+$/g, '') || 'srcoop';
+    const outDir = join(s.gameDir, 'materials', folder);
+    mkdirSync(outDir, { recursive: true });
+    const rgba = req.rgba instanceof Uint8Array ? req.rgba : new Uint8Array(req.rgba);
+    const vtfBytes = encodeVtfAdvanced(req.w, req.h, rgba, {
+      format: req.format ?? 'dxt5',
+      mipmaps: req.mipmaps !== false
+    });
+    const vtfFile = join(outDir, `${safeName}.vtf`);
+    writeFileSync(vtfFile, vtfBytes);
+    const files = [`materials/${folder}/${safeName}.vtf`];
+    let bumpLine = '';
+    if (req.generateNormal) {
+      const nRgba = generateNormalMapRgba(req.w, req.h, rgba, req.normalStrength ?? 2.0);
+      const nVtf = encodeVtfAdvanced(req.w, req.h, nRgba, { format: 'dxt1', mipmaps: req.mipmaps !== false, normal: true });
+      writeFileSync(join(outDir, `${safeName}_normal.vtf`), nVtf);
+      files.push(`materials/${folder}/${safeName}_normal.vtf`);
+      bumpLine = `\t"$bumpmap" "${folder}/${safeName}_normal"\n`;
+    }
+    const surf = (req.surfaceprop || 'concrete').replace(/[^\w]/g, '');
+    const matPath = `${folder}/${safeName}`;
+    let vmt = '';
+    if (req.blendSecondMat?.trim()) {
+      vmt =
+        `"WorldVertexTransition"\n{\n` +
+        `\t"$basetexture" "${matPath}"\n` +
+        `\t"$basetexture2" "${req.blendSecondMat.trim().replace(/\\/g, '/').replace(/^materials\//i, '').replace(/\.vmt$/i, '')}"\n` +
+        bumpLine +
+        `\t"$surfaceprop" "${surf}"\n` +
+        `\t"%keywords" "srcoop,blend"\n}\n`;
+    } else if (req.decal) {
+      vmt =
+        `"LightmappedGeneric"\n{\n` +
+        `\t"$basetexture" "${matPath}"\n` +
+        `\t"$decal" "1"\n\t"$decalscale" "0.25"\n\t"$translucent" "1"\n` +
+        `\t"$surfaceprop" "${surf}"\n}\n`;
+    } else {
+      vmt =
+        `"LightmappedGeneric"\n{\n` +
+        `\t"$basetexture" "${matPath}"\n` +
+        bumpLine +
+        `\t"$surfaceprop" "${surf}"\n` +
+        `\t"%keywords" "srcoop,custom"\n}\n`;
+    }
+    writeFileSync(join(outDir, `${safeName}.vmt`), vmt, 'utf8');
+    files.push(`materials/${matPath}.vmt`);
+    return { ok: true, material: matPath.toUpperCase(), files };
+  });
+
+  ipcMain.handle('project:import-model', async (e, req: ImportModelRequest) => {
+    const s = loadSettings();
+    if (!s.gameDir || !s.binDir) return { ok: false, error: 'Configure Game dir and Bin dir (studiomdl) first.' };
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const studiomdl = join(s.binDir, 'studiomdl' + ext);
+    if (!existsSync(studiomdl)) return { ok: false, error: `studiomdl${ext} not found in ${s.binDir}` };
+    try {
+      const bytes = req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
+      const isGlb = /\.glb$/i.test(req.fileName);
+      const mesh = isGlb ? parseGlbMesh(bytes) : parseObjMesh(Buffer.from(bytes).toString('utf8'));
+      if (!mesh.triangles.length) return { ok: false, error: 'No triangles found in model file.' };
+      const safeName = gameSlug(req.name || req.fileName.replace(/\.(obj|glb)$/i, '') || 'custom_prop');
+      const srcDir = join(app.getPath('userData'), 'mdl_build', safeName);
+      mkdirSync(srcDir, { recursive: true });
+      const smdText = generateSmdReference(mesh, req.scale ?? 32, true);
+      const refPath = join(srcDir, `${safeName}.smd`);
+      writeFileSync(refPath, smdText, 'utf8');
+      const qcText = generateQcFile({
+        modelName: `srcoop/${safeName}.mdl`,
+        smdRef: `${safeName}.smd`,
+        smdPhys: req.staticProp ? undefined : `${safeName}.smd`,
+        cdMaterials: `models/srcoop/${safeName}`,
+        surfaceProp: req.surfaceprop || 'default',
+        staticProp: req.staticProp !== false,
+        mass: req.mass ?? 25
+      });
+      const qcPath = join(srcDir, `${safeName}.qc`);
+      writeFileSync(qcPath, qcText, 'utf8');
+      // Emit placeholder VMTs for every referenced material name so textures bind cleanly
+      const matDir = join(s.gameDir, 'materials', 'models', 'srcoop', safeName);
+      mkdirSync(matDir, { recursive: true });
+      for (const m of mesh.materials) {
+        const vm = join(matDir, `${m}.vmt`);
+        if (!existsSync(vm)) {
+          writeFileSync(vm, `"VertexLitGeneric"\n{\n\t"$basetexture" "dev/reflectivity_70"\n}\n`, 'utf8');
+        }
+      }
+      const res = await runStep(studiomdl, ['-game', s.gameDir, '-nop4', qcPath], (t) => {
+        if (!e.sender.isDestroyed()) e.sender.send('compile-log', t);
+      });
+      if (res.code !== 0) return { ok: false, error: `studiomdl exited with ${res.code}`, log: res.out };
+      return { ok: true, model: `models/srcoop/${safeName}.mdl`, log: res.out };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle('project:import-sound', (_e, req: ImportSoundRequest) => {
+    const s = loadSettings();
+    if (!s.gameDir) return { ok: false, error: 'No active mod/game folder configured.' };
+    try {
+      const extMatch = /\.(wav|mp3|ogg)$/i.exec(req.name);
+      const ext = extMatch ? extMatch[0].toLowerCase() : '.wav';
+      const stem = gameSlug(req.name.replace(/\.(wav|mp3|ogg)$/i, '') || 'custom_sound');
+      const dir = join(s.gameDir, 'sound', 'srcoop');
+      mkdirSync(dir, { recursive: true });
+      let data: Uint8Array = req.bytes instanceof Uint8Array ? req.bytes : new Uint8Array(req.bytes);
+      if (ext === '.wav' && req.loopCue) data = injectWavLoopCue(data);
+      writeFileSync(join(dir, `${stem}${ext}`), data);
+      return { ok: true, sound: `srcoop/${stem}${ext}` };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  // v1.0.0 Mod Studio scripts & LUT
+  ipcMain.handle('project:save-soundscapes', (_e, fileName: string, entries: SoundscapeDef[]) => {
+    const s = loadSettings();
+    if (!s.gameDir) return { ok: false, error: 'No active mod/game folder configured.' };
+    try {
+      const scriptsDir = join(s.gameDir, 'scripts');
+      mkdirSync(scriptsDir, { recursive: true });
+      const safe = `soundscapes_${gameSlug(fileName || 'custom')}.txt`;
+      const outPath = join(scriptsDir, safe);
+      writeFileSync(outPath, generateSoundscapesTxt(entries), 'utf8');
+      const allFiles = readdirSync(scriptsDir).filter((f) => /^soundscapes_.+\.txt$/i.test(f) && !/manifest/i.test(f));
+      writeFileSync(join(scriptsDir, 'soundscapes_manifest.txt'), generateSoundscapesManifest(allFiles.map((f) => `scripts/${f}`)), 'utf8');
+      return { ok: true, path: outPath };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle('project:save-lut', (_e, cfg: ColorCorrectionCfg) => {
+    const s = loadSettings();
+    if (!s.gameDir) return { ok: false, error: 'No active mod/game folder configured.' };
+    try {
+      const dir = join(s.gameDir, 'materials', 'correction');
+      mkdirSync(dir, { recursive: true });
+      const stem = gameSlug(cfg.name || 'srcoop');
+      const outPath = join(dir, `${stem}.raw`);
+      writeFileSync(outPath, generateColorCorrectionLut(cfg));
+      return { ok: true, path: outPath, filename: `materials/correction/${stem}.raw` };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle('project:save-weapon', (_e, cfg: WeaponScriptCfg) => {
+    const s = loadSettings();
+    if (!s.gameDir) return { ok: false, error: 'No active mod/game folder configured.' };
+    try {
+      const dir = join(s.gameDir, 'scripts');
+      mkdirSync(dir, { recursive: true });
+      const cls = cfg.classname.replace(/[^a-z0-9_]/gi, '').toLowerCase() || 'weapon_pistol';
+      const outPath = join(dir, `${cls}.txt`);
+      writeFileSync(outPath, generateWeaponScript(cfg), 'utf8');
+      return { ok: true, path: outPath };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle('project:save-skill', (_e, cfg: SkillBalanceCfg) => {
+    const s = loadSettings();
+    if (!s.gameDir) return { ok: false, error: 'No active mod/game folder configured.' };
+    try {
+      const dir = join(s.gameDir, 'cfg');
+      mkdirSync(dir, { recursive: true });
+      const outPath = join(dir, 'skill.cfg');
+      writeFileSync(outPath, generateSkillCfg(cfg), 'utf8');
+      return { ok: true, path: outPath };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  ipcMain.handle('project:save-captions', async (_e, language: string, entries: CaptionEntry[]) => {
+    const s = loadSettings();
+    if (!s.gameDir) return { ok: false, error: 'No active mod/game folder configured.' };
+    try {
+      const dir = join(s.gameDir, 'resource');
+      mkdirSync(dir, { recursive: true });
+      const lang = (language || 'english').replace(/[^a-z]/gi, '').toLowerCase();
+      const txtPath = join(dir, `closecaption_${lang}.txt`);
+      writeUtf16LeBom(txtPath, generateCloseCaptionsTxt(lang, entries));
+      const ext = process.platform === 'win32' ? '.exe' : '';
+      const comp = join(s.binDir, 'captioncompiler' + ext);
+      if (s.binDir && existsSync(comp)) {
+        const res = await runStep(comp, ['-game', s.gameDir, txtPath], () => {});
+        return { ok: true, path: txtPath, compiled: res.code === 0, log: res.out };
+      }
+      return { ok: true, path: txtPath, compiled: false };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  });
+
+  // v1.0.0 Campaign graph & Batch Compile
+  ipcMain.handle('project:campaign-graph', (): CampaignMapNode[] => {
+    const info = getProjectInfo();
+    if (!info) return [];
+    const srcDir = join(info.gameDir, 'maps_src');
+    const known = new Set(info.maps.map((m) => m.name.toLowerCase()));
+    return info.maps.map((m) => {
+      const links: CampaignMapNode['links'] = [];
+      const p1 = join(srcDir, `${m.name}.srcoop.json`);
+      if (existsSync(p1)) {
+        try {
+          const sc = normalizeScene(JSON.parse(readFileSync(p1, 'utf8')));
+          for (const b of sc.brushes) {
+            if (b.ent?.classname === 'trigger_changelevel') {
+              const target = (b.ent.props.map ?? '').trim();
+              const landmark = (b.ent.props.landmark ?? '').trim();
+              if (target) links.push({ targetMap: target, landmark, valid: known.has(target.toLowerCase()) });
+            }
+          }
+        } catch {
+          /* skip invalid json */
+        }
+      }
+      return {
+        name: m.name,
+        chapter: m.chapter,
+        title: m.chapterTitle,
+        hasJson: m.hasJson,
+        hasBsp: m.hasBsp,
+        links
+      };
+    });
+  });
+
+  ipcMain.handle('project:batch-compile', async (e) => {
+    const info = getProjectInfo();
+    if (!info) return { ok: false, results: [] };
+    const srcDir = join(info.gameDir, 'maps_src');
+    const results: { map: string; ok: boolean; error?: string }[] = [];
+    const log = (t: string): void => {
+      if (!e.sender.isDestroyed()) e.sender.send('compile-log', t);
+    };
+    for (const m of info.maps) {
+      if (!m.hasJson) continue;
+      const jp = join(srcDir, `${m.name}.srcoop.json`);
+      if (!existsSync(jp)) continue;
+      log(`\n########## Batch Compile: ${m.name} ##########\n`);
+      try {
+        const sc = normalizeScene(JSON.parse(readFileSync(jp, 'utf8')));
+        const vmf = exportVmf(sc, { grid: 16, sealCordon: false });
+        const assetRefs = collectSceneAssetRefs(sc);
+        const r = await compile({ mapName: m.name, vmf, run: false, packBsp: true, assetRefs }, log);
+        results.push({ map: m.name, ok: r.ok, ...(r.ok ? {} : { error: r.leak ? 'LEAK' : 'Compile failed' }) });
+      } catch (err) {
+        results.push({ map: m.name, ok: false, error: (err as Error).message });
+      }
+    }
+    return { ok: results.every((r) => r.ok), results };
+  });
+
+  ipcMain.handle('host:admin', (_e, action: 'kick' | 'role', targetPeerId: string, role?: 'editor' | 'spectator') =>
+    hostAdminAction(action, String(targetPeerId), role)
+  );
+  ipcMain.handle('project:read-raw', (_e, relPath: string) => {
+    const s = loadSettings();
+    if (!s.gameDir) return null;
+    const clean = String(relPath).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!clean || clean.includes('..')) return null;
+    const abs = resolveModFileCaseInsensitive(s.gameDir, clean);
+    if (!abs) return null;
+    const b = readFileSync(abs);
+    return b.length <= 8 * 1024 * 1024 ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : null;
+  });
+  ipcMain.handle('project:write-raw', (_e, relPath: string, data: Uint8Array) => {
+    const s = loadSettings();
+    if (!s.gameDir) return false;
+    const clean = String(relPath).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!clean || clean.includes('..') || !/^(materials|models|sound)\//i.test(clean)) return false;
+    const target = join(s.gameDir, clean);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, data instanceof Uint8Array ? data : new Uint8Array(data));
+    return true;
   });
 
   ipcMain.handle('file:save', async (e, o: { defaultName: string; filters: FileFilter[]; content: string; path?: string }) => {
@@ -1720,6 +2270,8 @@ if (!gotLock) {
   });
 }
 app.on('window-all-closed', () => {
+  netcon.disconnect();
+  mcpServer.stop();
   hostStop();
   app.quit();
 });

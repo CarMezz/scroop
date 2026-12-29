@@ -1,13 +1,22 @@
 import * as Y from 'yjs';
-import type { Peer, V3 } from '../shared/types';
+import type { Peer, PeerPlaytestState, V3 } from '../shared/types';
 
-export type LocalState = Pick<Peer, 'pos' | 'yaw' | 'pitch' | 'sel'>;
-type Wire = LocalState & { id: string; name: string; color: string };
+export type LocalState = Pick<Peer, 'pos' | 'yaw' | 'pitch' | 'sel'> & { playtest?: PeerPlaytestState };
+type Wire = LocalState & { id: string; name: string; color: string; role?: Peer['role'] };
 export interface PingWire { name: string; color: string; pos: V3 }
+export interface PlaytestEventWire {
+  from: string;
+  name: string;
+  color: string;
+  kind: 'use' | 'door' | 'break' | 'shoot' | 'trigger';
+  targetId?: string;
+  pos?: V3;
+  endPos?: V3;
+}
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
-export const PROTOCOL = 2;
+export const PROTOCOL = 3;
 
 export function encodeFrame(type: number, payload: Uint8Array): Uint8Array {
   const out = new Uint8Array(payload.length + 1);
@@ -41,6 +50,10 @@ export class Collab {
   onPeers: (p: Peer[]) => void = () => {};
   onPing: (p: PingWire) => void = () => {};
   onPresence: (kind: 'join' | 'leave', peer: Peer) => void = () => {};
+  onPlaytestEvent: (ev: PlaytestEventWire) => void = () => {};
+  onAssetData: (rel: string, data: Uint8Array) => void = () => {};
+  onRoleChange: (role: 'host' | 'editor' | 'spectator') => void = () => {};
+  role: 'host' | 'editor' | 'spectator' = 'editor';
   /**
    * Called right before the initial host snapshot is applied when joining or reconnecting.
    * Must return a brand-new `Y.Doc` wired to the viewport (never `.clear()` an existing synced doc!).
@@ -50,6 +63,7 @@ export class Collab {
   isJoinSession = false;
   autoReconnect = true;
   name = 'Player';
+  private isHostSession = false;
 
   private doc!: Y.Doc;
   private onDocUpdate: (update: Uint8Array, origin: unknown) => void;
@@ -108,6 +122,8 @@ export class Collab {
     this.lastUrl = url;
     this.lastPass = password;
     this.isJoinSession = join;
+    this.isHostSession = !join;
+    this.role = join ? 'editor' : 'host';
     this.name = name.trim().slice(0, 16) || 'Player';
     this.synced = !join;
     this.onStatus(isRetry ? `reconnecting (${this.reconnectAttempts})...` : 'connecting...');
@@ -123,7 +139,7 @@ export class Collab {
     ws.onopen = () => {
       this.connected = true;
       this.reconnectAttempts = 0;
-      this.send(4, enc.encode(JSON.stringify({ pw: password, v: PROTOCOL })));
+      this.send(4, enc.encode(JSON.stringify({ pw: password, v: PROTOCOL, isHost: this.isHostSession })));
       if (!join) this.send(0, Y.encodeStateAsUpdate(this.doc));
       window.clearInterval(this.timer);
       this.timer = window.setInterval(() => this.tick(), 100);
@@ -136,7 +152,11 @@ export class Collab {
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
       const fatal = ev.code === 4001 || ev.code === 4002;
-      const reason = ev.code === 4001 ? 'wrong password' : ev.code === 4002 ? 'incompatible version' : 'disconnected';
+      const reason =
+        ev.code === 4001 ? 'wrong password' :
+        ev.code === 4002 ? 'incompatible version' :
+        ev.code === 4004 ? 'kicked by host' :
+        'disconnected';
       this.cleanup(reason);
       if (!this.manualClose && !fatal && this.autoReconnect && this.isJoinSession && this.lastUrl && this.reconnectAttempts < 6) {
         this.reconnectAttempts++;
@@ -167,6 +187,22 @@ export class Collab {
 
   sendPing(pos: V3): void {
     this.send(3, enc.encode(JSON.stringify({ name: this.name, color: this.color, pos })));
+  }
+
+  sendPlaytestEvent(ev: Omit<PlaytestEventWire, 'from' | 'name' | 'color'>): void {
+    if (!this.connected) return;
+    const msg: PlaytestEventWire = { from: this.id, name: this.name, color: this.color, ...ev };
+    this.send(6, enc.encode(JSON.stringify(msg)));
+  }
+
+  requestAsset(rel: string): void {
+    if (!this.connected || !rel) return;
+    this.send(7, enc.encode(JSON.stringify({ op: 'get', rel })));
+  }
+
+  sendAdminAction(action: 'kick' | 'role', targetPeerId: string, role?: 'editor' | 'spectator'): void {
+    if (!this.connected || this.role !== 'host') return;
+    this.send(8, enc.encode(JSON.stringify({ action, targetPeerId, role })));
   }
 
   private clearReconnectTimer(): void {
@@ -230,7 +266,9 @@ export class Collab {
           yaw: Number(w.yaw) || 0,
           pitch: Number(w.pitch) || 0,
           sel: typeof w.sel === 'string' ? w.sel : null,
-          seen: Date.now()
+          seen: Date.now(),
+          ...(w.role ? { role: w.role } : {}),
+          ...(w.playtest && validV3(w.playtest.pos) ? { playtest: w.playtest } : {})
         };
         this.peers.set(w.id, peerObj);
         if (isNew) this.onPresence('join', peerObj);
@@ -241,6 +279,25 @@ export class Collab {
       } else if (kind === 3) {
         const p = JSON.parse(dec.decode(payload)) as PingWire;
         if (validV3(p.pos)) this.onPing({ name: String(p.name).slice(0, 16), color: safeColor(p.color), pos: p.pos });
+      } else if (kind === 6) {
+        const ev = JSON.parse(dec.decode(payload)) as PlaytestEventWire;
+        if (ev && ev.from !== this.id && typeof ev.kind === 'string') {
+          this.onPlaytestEvent(ev);
+        }
+      } else if (kind === 7) {
+        const msg = JSON.parse(dec.decode(payload)) as { op?: string; rel?: string; b64?: string };
+        if (msg.op === 'data' && typeof msg.rel === 'string' && typeof msg.b64 === 'string') {
+          const binStr = atob(msg.b64);
+          const bytes = new Uint8Array(binStr.length);
+          for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+          this.onAssetData(msg.rel, bytes);
+        }
+      } else if (kind === 8) {
+        const msg = JSON.parse(dec.decode(payload)) as { kind?: string; role?: 'host' | 'editor' | 'spectator' };
+        if (msg.kind === 'role' && msg.role) {
+          this.role = msg.role;
+          this.onRoleChange(msg.role);
+        }
       }
     } catch {
       /* ignore malformed frame */
@@ -249,7 +306,7 @@ export class Collab {
 
   private tick(): void {
     const now = Date.now();
-    const w: Wire = { id: this.id, name: this.name, color: this.color, ...this.getLocal() };
+    const w: Wire = { id: this.id, name: this.name, color: this.color, role: this.role, ...this.getLocal() };
     const s = JSON.stringify(w);
     if (s !== this.lastSent || now - this.lastBeat > 1000) {
       this.send(1, enc.encode(s));

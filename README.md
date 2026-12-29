@@ -1,4 +1,4 @@
-# SrcCoop Blockout (v0.9.0 — Обновление GUI)
+# SrcCoop Blockout (v1.0.0 — Инди-студия Source)
 
 Кооперативный редактор уровней и модов на **Source Engine** с поддержкой совместного маппинга в реальном времени, встроенным FPS-тестером без Steam (`F6`), инструментом среза плоскостью (`Clip Tool`), свободным 3D-вращением брашей, покраской отдельных граней, скульптингом ландшафта Source (`dispinfo`), загрузкой `.fgd` и созданием собственных модов в `steamapps/sourcemods`.
 
@@ -15,7 +15,46 @@ npm run dist         # portable .exe в release/ (с валидной Win32-ик
 npm run dist:zip     # чистый .zip архив в release/
 ```
 
-> **Примечания для релиза:** готовые `.exe` из GitHub Releases не подписаны сертификатом (`CSC_IDENTITY_AUTO_DISCOVERY=false`), поэтому Windows SmartScreen может показать предупреждение при первом запуске. Co-op сервер использует незашифрованный `ws://` — для игры через интернет лучше использовать локальную сеть или VPN/туннель (ZeroTier, Tailscale, Hamachi).
+> **Примечания для релиза:** готовые `.exe` из GitHub Releases не подписаны сертификатом (`CSC_IDENTITY_AUTO_DISCOVERY=false`), поэтому Windows SmartScreen может показать предупреждение при первом запуске. Co-op сервер по-прежнему работает **локально через встроенный WebSocket (`ws://ip:port`)** — для совместного маппинга и кооперативного `F6` Playtest через интернет используйте LAN, Hamachi, ZeroTier или Tailscale (без внешнего хоста и облачных релеев).
+
+## Что нового в v1.0.0 (Инди-студия Source)
+
+1. **Co-op v3 (локальный `ws://` сервер под Hamachi / ZeroTier / LAN):**
+   - **Co-op Playtest прямо в `F6`:** живые 3D-аватары напарников с цветным визором, ником и лучом фонарика + синхронизация дверей, кнопок, ломаемых объектов и трассеров выстрелов (`Frame 6`).
+   - **Локальный `Y.UndoManager`:** `Ctrl+Z` отменяет только *ваши* правки, не задевая работу напарников.
+   - **Роли, кик и защита от флуда:** хост может назначать роль `editor` / `spectator` (read-only) и кикать игроков; добавлен rate-limit на чат и пинги (`Protocol v3`).
+   - **Стриминг кастомных ассетов хоста (`Frame 7`)** поверх того же `ws://` соединения (безопасная проверка пути, лимит 8 МБ).
+   - **Режим «Следить за напарником» (Spectate)** в панели сессии, **3D-стикеры / заметки** на карте (`meta.notes`) и **визуальный Diff 3D** снимков истории (зелёным — добавлено, жёлтым — изменено, красным — удалено).
+2. **Live-мост с запущенным HL2 (`-netconport`, кнопка `HL2 Live`, `src/main/netcon.ts`):**
+   - Подключение к работающему HL2 по TCP `127.0.0.1:21215` (флаг `-netconport` подставляется автоматически).
+   - Двусторонняя синхронизация камеры (*Камера ← HL2* / *Телепорт HL2 → Сюда*), **hot-reload карты при `F5`** без перезапуска окна игры, панель 1-клик отладки (`noclip`, `god`, `mat_wireframe`, `r_drawportals`, `mat_fullbright`, `ai_nodes`), произвольный `ent_fire`.
+   - Честный **HDR + LDR `buildcubemaps`** через ожидание эхо-маркеров движка вместо слепых таймеров.
+3. **Встроенный локальный MCP-сервер (`127.0.0.1`, `src/main/mcp.ts`):**
+   - Выключен по умолчанию; при запуске (через `Ctrl+K` → *Включить локальный MCP сервер*) поднимает HTTP JSON-RPC 2.0 endpoint `http://127.0.0.1:3456/mcp` для прямого подключения AI-агентов (10 инструментов: `get_map_summary`, `get_srctext`, `apply_srctext`, `check_map`, `optimize_map`, `compile_map`, `capture_viewport`, `get_entities`, `update_entity`, `add_sticky_note`). Сам редактор остаётся 100% оффлайн и без встроенных нейросетей.
+4. **Инди-студия ассетов и скриптов (кнопка `Studio`, `src/shared/vtf.ts`, `src/shared/modelConvert.ts`, `src/shared/modstudio.ts`):**
+   - **PNG/JPG → VTF v7.2** с чистым TS-сжатием **DXT1 / DXT5**, полной пирамидой мипмапов, билинейным ресемплингом, автогенерацией **Normal Map** (Sobel), режимами **Decal** и **`WorldVertexTransition`**.
+   - **OBJ / GLB → Source `.mdl`** через чистый TS-парсер + генерацию `.smd`/`.qc` + автоматический запуск `studiomdl.exe`.
+   - **Аудио:** импорт WAV/MP3/OGG с автоматической инъекцией **Source-совместимых меток зацикливания (`cue ` + `LIST/adtl/ltxt`)**.
+   - **Цветокоррекция (3D LUT `.raw`):** 6 пресетов (`neutral`, `horror`, `noir`, `wasteland`, `combine`, `cyber`), живое превью во вьюпорте и `F6`, экспорт валидного `32×32×32` RGB8 `.raw` файла (`98304` байт).
+   - **Скрипты мода и кампания:** редакторы `soundscapes_*.txt` + manifest, `weapon_*.txt`, `cfg/skill.cfg` (`classic`/`hardcore`/`horror`), `closecaption_*.txt` (+ `captioncompiler.exe`), **граф кампании** и **Batch Compile** всех карт проекта.
+5. **Инспектор `.bsp`, `.prt` порталы и EntSpy (`src/shared/bsp.ts`, кнопка `BSP/PRT`):**
+   - Просмотр синих visleaf-порталов **`.prt`** прямо в 3D вьюпорте.
+   - Инспектор `.bsp` (версия, ревизия, счётчики `brushes`/`sides`/`faces`/`leafs`/`planes`, размер `entdata` и список файлов во встроенном ZIP **Lump 40 PAK**).
+   - Встроенный **EntSpy**: редактирование Lump 0 (`entities`) и сохранение пропатченного `_patched.bsp` без перекомпиляции.
+6. **Прокачанное ядро, Hammer++ инструменты и совместимость (`src/shared/vmf*.ts`, `src/shared/check.ts`, `src/shared/mdl.ts`, `src/shared/generators.ts`):**
+   - **Per-face UV & Lightmap (`faceUvs`)**, выравнивание `World` / `Face`, *Fit 1×1* и **Lightmap Density View** (кнопка `Luxels`).
+   - **Lossless VMF `visgroups` round-trip** (`visgroup` + `editor { visgroupid }`).
+   - **Исправлена проверка утечек (`checkScene`):** `disp`-браши больше не считаются герметичными, добавлена точная вокселизация повёрнутых/выпуклых брашей, проверки `microbrush` и `env_cubemap`, **профили игр** (HL2 SP vs CS:S / HL2:DM / TF2 / L4D2 / GMod для `func_ladder` vs `func_useableladder`) и живой **бюджет карты (`estimateMapBudget`)**.
+   - **Displacements `power 4`** (17×17), `faceIdx` (скалы/стены/потолки), 3D `offsets`, `subdivideDisplacement`.
+   - **`.mdl` `skin` и `bodygroup`** во вьюпорте и `F6` Playtest; парсинг `$basetexture2`, `$bumpmap`, `$translucent`, `$selfillum`, `WorldVertexTransition` в `AssetStore`.
+   - **Face Extrude** (`Shift` + перетаскивание грани в режиме `R`), **Physics Drop (`Alt+D`)**, **Radial Array**, **Curved Arch**, **Spiral Stairs**, **Spline Road**, **Heightmap PNG → сетка Displacement**, **Prop Scatter**, **Entity Report / Bulk Editor** (`Таблица`), **гизмо радиусов света/звука**, линии `path_track` и провисание кабелей `move_rope`/`keyframe_rope`.
+   - **Детерминированный генератор карт** (кнопка `Generate`: `bunker`, `facility`, `catacombs`, `courtyard` по seed — полностью герметичные уровни с дверями, светом, пропами и `info_node`).
+   - **Новые энтити (8 шт.):** `path_track`, `func_tracktrain`, `move_rope`, `keyframe_rope`, `env_soundscape`, `color_correction`, `func_instance`, `game_ui`.
+   - **Ветвящиеся диалоги в ванильном HL2 (без C++):** `buildDialogEntities` теперь автоматически генерирует `game_text` + `game_ui` + `logic_relay` с выбором ответов клавишами `W/D/S/A`.
+   - **SrcText v2:** поддержка `layer=`, `uvScale=`, `uvRot=`, `uvShift=`, `lm=`, `face=`, `power=4`, `heights=`, `alphas=`, а также новых команд `note`, `pipe` и `repeat`.
+7. **Прокачанный `F6` Playtest (`src/renderer/playtest.ts`):**
+   - Оружие: `1` Монтировка, `2` Пистолет/SMG, **`3` Gravity Gun** (ПКМ — захват `prop_physics`/`func_physbox`, ЛКМ — запуск с физикой!).
+   - Вода и плавание (`func_water_analog` + подводный тинт), навигация NPC **A*** поверх `info_node`, быстрое сохранение/загрузка (**`F9` / `F10`**), живое превью цветокоррекции.
 
 ## Что нового в v0.9.0 (Обновление GUI)
 

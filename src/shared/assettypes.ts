@@ -36,4 +36,17 @@ export interface ModelMeshData {
   min: [number, number, number];
   max: [number, number, number];
   triangles: number;
+  skinCount?: number;
+  bodyPartCount?: number;
+}
+export interface MaterialMeta {
+  shader: string;
+  baseTex?: string;
+  baseTex2?: string;
+  bumpTex?: string;
+  translucent?: boolean;
+  alphaTest?: boolean;
+  selfIllum?: boolean;
+  color?: [number, number, number];
+  isBlend?: boolean;
 }

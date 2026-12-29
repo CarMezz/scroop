@@ -671,20 +671,28 @@ export function generateLoadingDialogRes(gui: ModGuiConfig): string {
   );
 }
 
-/** Creates a ready-to-insert `game_text` (+ optional `env_hudhint`) entity array for vanilla HL2. */
+/** Creates ready-to-insert entities for vanilla HL2: single `game_text`, or branching `game_text` + `game_ui` + `logic_relay` when choices exist! */
 export function buildDialogEntities(card: GuiDialogCard, origin: V3, theme: GuiTheme): Entity[] {
   const id = cleanTokenId(card.id).toLowerCase();
   const yPos = card.position === 'top' ? '0.12' : card.position === 'center' ? '0.44' : '0.76';
   const c1 = hexToSourceRgba(card.accentColor ?? theme.accent).split(' ').slice(0, 3).join(' ');
   const c2 = hexToSourceRgba(theme.fg).split(' ').slice(0, 3).join(' ');
+  const choiceKeys = ['W', 'D', 'S', 'A'];
+  const choiceOutputs = ['PressedForward', 'PressedMoveRight', 'PressedBack', 'PressedMoveLeft'];
+  const activeChoices = card.choices.slice(0, 4).filter((c) => c.label.trim());
+  const suffix = activeChoices.length
+    ? '\n' + activeChoices.map((c, i) => `[${choiceKeys[i]}] ${c.label}`).join('   ')
+    : '';
+  const baseText = card.speaker ? `${card.speaker}: ${card.text}` : card.text;
+  const stamp = Date.now().toString(36);
   const textEnt: Entity = {
-    id: `dlg_${id}_${Date.now().toString(36)}`,
+    id: `dlg_${id}_${stamp}`,
     classname: 'game_text',
     pos: [origin[0], origin[1] + 24, origin[2]],
     size: [16, 16, 16],
     props: {
       targetname: `dlg_${id}`,
-      message: card.speaker ? `${card.speaker}: ${card.text}` : card.text,
+      message: baseText + suffix,
       x: '-1',
       y: yPos,
       effect: card.typewriter ? '2' : '0',
@@ -692,12 +700,42 @@ export function buildDialogEntities(card: GuiDialogCard, origin: V3, theme: GuiT
       color2: c2,
       fadein: card.typewriter ? '0.03' : '0.2',
       fadeout: '0.4',
-      holdtime: String(Math.max(1, card.holdTime)),
+      holdtime: String(Math.max(activeChoices.length ? 20 : 1, card.holdTime)),
       fxtime: '0.2',
       channel: '1',
       spawnflags: '1'
     },
     outputs: ''
   };
-  return [textEnt];
+  if (!activeChoices.length) return [textEnt];
+
+  const uiName = `dlg_${id}_ui`;
+  const uiLines = activeChoices.flatMap((c, i) => {
+    const out = choiceOutputs[i];
+    const tgt = c.target.trim();
+    const lines = [`${out},${uiName},Deactivate,,0,-1`];
+    if (tgt) lines.push(`${out},${tgt},Trigger,,0.1,-1`);
+    return lines;
+  });
+  const uiEnt: Entity = {
+    id: `dlg_ui_${id}_${stamp}`,
+    classname: 'game_ui',
+    pos: [origin[0] + 24, origin[1] + 24, origin[2]],
+    size: [16, 16, 16],
+    props: {
+      targetname: uiName,
+      FieldOfView: '-1',
+      spawnflags: '32'
+    },
+    outputs: uiLines.join('\n')
+  };
+  const relayEnt: Entity = {
+    id: `dlg_r_${id}_${stamp}`,
+    classname: 'logic_relay',
+    pos: [origin[0] - 24, origin[1] + 24, origin[2]],
+    size: [16, 16, 16],
+    props: { targetname: `dlg_${id}_start`, StartDisabled: '0' },
+    outputs: [`OnTrigger,dlg_${id},Display,,0,-1`, `OnTrigger,${uiName},Activate,,0.05,-1`].join('\n')
+  };
+  return [textEnt, uiEnt, relayEnt];
 }

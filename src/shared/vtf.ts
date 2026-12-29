@@ -268,3 +268,327 @@ export function encodeVtfRgba(w: number, h: number, rgba: Uint8Array, clamp = tr
   out.set(pixels, headerSize);
   return out;
 }
+
+/** Smooth bilinear RGBA resampling. */
+export function resampleRgbaBilinear(src: Uint8Array, w: number, h: number, tw: number, th: number): Uint8Array {
+  if (w === tw && h === th) return src.slice();
+  const out = new Uint8Array(tw * th * 4);
+  for (let y = 0; y < th; y++) {
+    const gy = (y / Math.max(1, th - 1)) * Math.max(0, h - 1);
+    const y0 = Math.floor(gy);
+    const y1 = Math.min(h - 1, y0 + 1);
+    const fy = gy - y0;
+    for (let x = 0; x < tw; x++) {
+      const gx = (x / Math.max(1, tw - 1)) * Math.max(0, w - 1);
+      const x0 = Math.floor(gx);
+      const x1 = Math.min(w - 1, x0 + 1);
+      const fx = gx - x0;
+      const di = (y * tw + x) * 4;
+      for (let c = 0; c < 4; c++) {
+        const p00 = src[(y0 * w + x0) * 4 + c];
+        const p10 = src[(y0 * w + x1) * 4 + c];
+        const p01 = src[(y1 * w + x0) * 4 + c];
+        const p11 = src[(y1 * w + x1) * 4 + c];
+        out[di + c] = Math.round((1 - fy) * ((1 - fx) * p00 + fx * p10) + fy * ((1 - fx) * p01 + fx * p11));
+      }
+    }
+  }
+  return out;
+}
+
+/** Generates a Sobel tangent-space Normal Map RGBA buffer from a grayscale/color diffuse image. */
+export function generateNormalMapRgba(w: number, h: number, rgba: Uint8Array, strength = 2.0): Uint8Array {
+  const lum = (x: number, y: number): number => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    const i = (wy * w + wx) * 4;
+    return (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) / 255;
+  };
+  const out = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = lum(x - 1, y - 1);
+      const t = lum(x, y - 1);
+      const tr = lum(x + 1, y - 1);
+      const l = lum(x - 1, y);
+      const r = lum(x + 1, y);
+      const bl = lum(x - 1, y + 1);
+      const b = lum(x, y + 1);
+      const br = lum(x + 1, y + 1);
+      const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+      const nx = -dx;
+      const ny = -dy;
+      const nz = 1.0;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      const i = (y * w + x) * 4;
+      out[i] = Math.round((nx * inv * 0.5 + 0.5) * 255);
+      out[i + 1] = Math.round((ny * inv * 0.5 + 0.5) * 255);
+      out[i + 2] = Math.round((nz * inv * 0.5 + 0.5) * 255);
+      out[i + 3] = 255;
+    }
+  }
+  return out;
+}
+
+/** Generates a full mipmap chain from largest (index 0) down to 1x1. */
+export function generateMipChain(w: number, h: number, rgba: Uint8Array): { w: number; h: number; data: Uint8Array }[] {
+  const mips: { w: number; h: number; data: Uint8Array }[] = [{ w, h, data: rgba }];
+  let cw = w;
+  let ch = h;
+  let cur = rgba;
+  while (cw > 1 || ch > 1) {
+    const nw = Math.max(1, cw >> 1);
+    const nh = Math.max(1, ch >> 1);
+    const next = new Uint8Array(nw * nh * 4);
+    for (let y = 0; y < nh; y++) {
+      for (let x = 0; x < nw; x++) {
+        let r = 0, g = 0, b = 0, a = 0;
+        for (let dy = 0; dy < 2; dy++) {
+          const sy = Math.min(ch - 1, y * 2 + dy);
+          for (let dx = 0; dx < 2; dx++) {
+            const sx = Math.min(cw - 1, x * 2 + dx);
+            const si = (sy * cw + sx) * 4;
+            r += cur[si];
+            g += cur[si + 1];
+            b += cur[si + 2];
+            a += cur[si + 3];
+          }
+        }
+        const di = (y * nw + x) * 4;
+        next[di] = r >> 2;
+        next[di + 1] = g >> 2;
+        next[di + 2] = b >> 2;
+        next[di + 3] = a >> 2;
+      }
+    }
+    mips.push({ w: nw, h: nh, data: next });
+    cw = nw;
+    ch = nh;
+    cur = next;
+  }
+  return mips;
+}
+
+const toRgb565 = (r: number, g: number, b: number): number =>
+  (((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3)) & 0xffff;
+
+function encodeDxtColorBlock(out: Uint8Array, off: number, block: Uint8Array): void {
+  let minR = 255, minG = 255, minB = 255;
+  let maxR = 0, maxG = 0, maxB = 0;
+  for (let i = 0; i < 16; i++) {
+    const r = block[i * 4];
+    const g = block[i * 4 + 1];
+    const b = block[i * 4 + 2];
+    if (r < minR) minR = r;
+    if (g < minG) minG = g;
+    if (b < minB) minB = b;
+    if (r > maxR) maxR = r;
+    if (g > maxG) maxG = g;
+    if (b > maxB) maxB = b;
+  }
+  let c0 = toRgb565(maxR, maxG, maxB);
+  let c1 = toRgb565(minR, minG, minB);
+  if (c0 < c1) {
+    const tmp = c0;
+    c0 = c1;
+    c1 = tmp;
+  }
+  const p0 = c565(c0);
+  const p1 = c565(c1);
+  const pal: [number, number, number][] = [
+    p0,
+    p1,
+    [Math.round((2 * p0[0] + p1[0]) / 3), Math.round((2 * p0[1] + p1[1]) / 3), Math.round((2 * p0[2] + p1[2]) / 3)],
+    [Math.round((p0[0] + 2 * p1[0]) / 3), Math.round((p0[1] + 2 * p1[1]) / 3), Math.round((p0[2] + 2 * p1[2]) / 3)]
+  ];
+  let indices = 0;
+  for (let i = 0; i < 16; i++) {
+    const r = block[i * 4];
+    const g = block[i * 4 + 1];
+    const b = block[i * 4 + 2];
+    let best = 0;
+    let bestD = Infinity;
+    for (let k = 0; k < 4; k++) {
+      const dr = r - pal[k][0];
+      const dg = g - pal[k][1];
+      const db = b - pal[k][2];
+      const d = dr * dr + dg * dg + db * db;
+      if (d < bestD) {
+        bestD = d;
+        best = k;
+      }
+    }
+    indices |= best << (2 * i);
+  }
+  out[off] = c0 & 0xff;
+  out[off + 1] = (c0 >> 8) & 0xff;
+  out[off + 2] = c1 & 0xff;
+  out[off + 3] = (c1 >> 8) & 0xff;
+  out[off + 4] = indices & 0xff;
+  out[off + 5] = (indices >>> 8) & 0xff;
+  out[off + 6] = (indices >>> 16) & 0xff;
+  out[off + 7] = (indices >>> 24) & 0xff;
+}
+
+/** Pure TypeScript DXT1 (BC1) block encoder. */
+export function encodeDxt1(w: number, h: number, rgba: Uint8Array): Uint8Array {
+  const bw = Math.max(1, (w + 3) >> 2);
+  const bh = Math.max(1, (h + 3) >> 2);
+  const out = new Uint8Array(bw * bh * 8);
+  const block = new Uint8Array(64);
+  for (let by = 0; by < bh; by++) {
+    for (let bx = 0; bx < bw; bx++) {
+      for (let py = 0; py < 4; py++) {
+        const sy = Math.min(h - 1, by * 4 + py);
+        for (let px = 0; px < 4; px++) {
+          const sx = Math.min(w - 1, bx * 4 + px);
+          const si = (sy * w + sx) * 4;
+          const di = (py * 4 + px) * 4;
+          block[di] = rgba[si];
+          block[di + 1] = rgba[si + 1];
+          block[di + 2] = rgba[si + 2];
+          block[di + 3] = rgba[si + 3];
+        }
+      }
+      encodeDxtColorBlock(out, (by * bw + bx) * 8, block);
+    }
+  }
+  return out;
+}
+
+/** Pure TypeScript DXT5 (BC3) block encoder (interpolated alpha + DXT1 color). */
+export function encodeDxt5(w: number, h: number, rgba: Uint8Array): Uint8Array {
+  const bw = Math.max(1, (w + 3) >> 2);
+  const bh = Math.max(1, (h + 3) >> 2);
+  const out = new Uint8Array(bw * bh * 16);
+  const block = new Uint8Array(64);
+  for (let by = 0; by < bh; by++) {
+    for (let bx = 0; bx < bw; bx++) {
+      let minA = 255;
+      let maxA = 0;
+      for (let py = 0; py < 4; py++) {
+        const sy = Math.min(h - 1, by * 4 + py);
+        for (let px = 0; px < 4; px++) {
+          const sx = Math.min(w - 1, bx * 4 + px);
+          const si = (sy * w + sx) * 4;
+          const di = (py * 4 + px) * 4;
+          block[di] = rgba[si];
+          block[di + 1] = rgba[si + 1];
+          block[di + 2] = rgba[si + 2];
+          const a = rgba[si + 3];
+          block[di + 3] = a;
+          if (a < minA) minA = a;
+          if (a > maxA) maxA = a;
+        }
+      }
+      const off = (by * bw + bx) * 16;
+      const a0 = maxA;
+      const a1 = minA;
+      const pal: number[] = [a0, a1];
+      if (a0 > a1) {
+        for (let k = 1; k <= 6; k++) pal.push(Math.round(((7 - k) * a0 + k * a1) / 7));
+      } else {
+        for (let k = 1; k <= 4; k++) pal.push(Math.round(((5 - k) * a0 + k * a1) / 5));
+        pal.push(0, 255);
+      }
+      let bits = 0n;
+      for (let i = 0; i < 16; i++) {
+        const a = block[i * 4 + 3];
+        let best = 0;
+        let bestD = 999;
+        for (let k = 0; k < 8; k++) {
+          const d = Math.abs(a - pal[k]);
+          if (d < bestD) {
+            bestD = d;
+            best = k;
+          }
+        }
+        bits |= BigInt(best) << BigInt(3 * i);
+      }
+      out[off] = a0;
+      out[off + 1] = a1;
+      for (let k = 0; k < 6; k++) out[off + 2 + k] = Number((bits >> BigInt(8 * k)) & 0xffn);
+      encodeDxtColorBlock(out, off + 8, block);
+    }
+  }
+  return out;
+}
+
+export interface VtfEncodeOpts {
+  format?: 'dxt1' | 'dxt5' | 'rgba8888';
+  mipmaps?: boolean;
+  clamp?: boolean;
+  normal?: boolean;
+}
+
+/**
+ * Encodes an RGBA8888 image as a valid Source Engine VTF v7.2 file with optional
+ * DXT1/DXT5 compression, full mipmap pyramid, bilinear resampling, and reflectivity calc.
+ */
+export function encodeVtfAdvanced(w: number, h: number, rgba: Uint8Array, opts?: VtfEncodeOpts): Uint8Array {
+  const tw = pow2Ceil(Math.max(4, Math.min(1024, Math.round(w))));
+  const th = pow2Ceil(Math.max(4, Math.min(1024, Math.round(h))));
+  const basePixels = resampleRgbaBilinear(rgba, w, h, tw, th);
+  const format = opts?.format ?? 'dxt5';
+  const fmtCode = format === 'dxt1' ? 13 : format === 'dxt5' ? 15 : 0;
+  const wantMips = opts?.mipmaps !== false;
+  const mips = wantMips ? generateMipChain(tw, th, basePixels) : [{ w: tw, h: th, data: basePixels }];
+
+  // Compute average reflectivity RGB (linear-ish approximation)
+  let sr = 0, sg = 0, sb = 0;
+  const nPx = tw * th;
+  for (let i = 0; i < nPx; i++) {
+    sr += basePixels[i * 4];
+    sg += basePixels[i * 4 + 1];
+    sb += basePixels[i * 4 + 2];
+  }
+  const refR = sr / (nPx * 255);
+  const refG = sg / (nPx * 255);
+  const refB = sb / (nPx * 255);
+
+  // VTF stores mips from smallest (1x1) to largest (tw x th)
+  const encodedMips = mips
+    .slice()
+    .reverse()
+    .map((m) => (format === 'dxt1' ? encodeDxt1(m.w, m.h, m.data) : format === 'dxt5' ? encodeDxt5(m.w, m.h, m.data) : m.data));
+
+  const headerSize = 80;
+  const totalData = encodedMips.reduce((s, b) => s + b.length, 0);
+  const out = new Uint8Array(headerSize + totalData);
+  const dv = new DataView(out.buffer);
+  out[0] = 0x56;
+  out[1] = 0x54;
+  out[2] = 0x46;
+  out[3] = 0x00;
+  dv.setUint32(4, 7, true);
+  dv.setUint32(8, 2, true);
+  dv.setUint32(12, headerSize, true);
+  dv.setUint16(16, tw, true);
+  dv.setUint16(18, th, true);
+  let flags = 0;
+  if (opts?.clamp) flags |= 0x0c; // CLAMP_S | CLAMP_T
+  if (!wantMips) flags |= 0x100 | 0x200; // NOMIP | NOLOD
+  if (format === 'dxt5' || format === 'rgba8888') flags |= 0x2000; // EIGHTBITALPHA
+  if (opts?.normal) flags |= 0x80; // NORMAL
+  dv.setUint32(20, flags, true);
+  dv.setUint16(24, 1, true);
+  dv.setUint16(26, 0, true);
+  dv.setFloat32(32, refR, true);
+  dv.setFloat32(36, refG, true);
+  dv.setFloat32(40, refB, true);
+  dv.setFloat32(48, 1.0, true);
+  dv.setInt32(52, fmtCode, true);
+  out[56] = mips.length;
+  dv.setInt32(57, -1, true);
+  out[61] = 0;
+  out[62] = 0;
+  dv.setUint16(63, 1, true);
+
+  let cursor = headerSize;
+  for (const chunk of encodedMips) {
+    out.set(chunk, cursor);
+    cursor += chunk.length;
+  }
+  return out;
+}

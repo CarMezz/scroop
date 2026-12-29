@@ -672,6 +672,18 @@ console.log('co-op reconnect safety (no map wipe!)');
     ok(serverDoc.getMap('brushes').size === expectedCount, `reconnect #${cycle}: server map intact (${expectedCount} brushes, 0 lost!)`);
     ok(guestDoc.getMap('brushes').size === expectedCount, `reconnect #${cycle}: guest has all ${expectedCount} brushes`);
   }
+
+  // Co-op Protocol v3 frames (Playtest event, Asset data, Role update)
+  let gotPt = false;
+  let gotAsset = false;
+  let gotRole = '';
+  guestCollab.onPlaytestEvent = (ev) => { gotPt = ev.kind === 'door' && ev.targetId === 'd1'; };
+  guestCollab.onAssetData = (rel, data) => { gotAsset = rel === 'materials/srcoop/t.vmt' && data.length === 2; };
+  guestCollab.onRoleChange = (role) => { gotRole = role; };
+  guestCollab.recv(encodeFrame(6, new TextEncoder().encode(JSON.stringify({ from: 'other', name: 'Bob', color: 'hsl(120, 60%, 50%)', kind: 'door', targetId: 'd1' }))));
+  guestCollab.recv(encodeFrame(7, new TextEncoder().encode(JSON.stringify({ op: 'data', rel: 'materials/srcoop/t.vmt', b64: Buffer.from('ok').toString('base64') }))));
+  guestCollab.recv(encodeFrame(8, new TextEncoder().encode(JSON.stringify({ kind: 'role', role: 'spectator' }))));
+  ok(gotPt && gotAsset && gotRole === 'spectator' && guestCollab.role === 'spectator', 'Co-op v3 handles Playtest event, Asset chunk, and Role frames');
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

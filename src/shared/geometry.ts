@@ -362,11 +362,11 @@ export function flipShape(shape: Shape, axis: 0 | 1 | 2): Shape {
 
 // ---------- Source Engine Displacement Helpers ----------
 
-export const dispSide = (power: 2 | 3): number => (1 << power) + 1;
+export const dispSide = (power: 2 | 3 | 4): number => (1 << power) + 1;
 
 export type DispPreset = 'flat' | 'hills' | 'crater' | 'ridge';
 
-export function makeDisplacement(power: 2 | 3, preset: DispPreset = 'flat', amp = 48): Displacement {
+export function makeDisplacement(power: 2 | 3 | 4, preset: DispPreset = 'flat', amp = 48): Displacement {
   const n = dispSide(power);
   const heights: number[] = [];
   for (let row = 0; row < n; row++) {
@@ -420,4 +420,52 @@ export function sampleDispAlpha(disp: Displacement, u01: number, v01: number): n
   const a01 = disp.alphas[(r0 + 1) * n + c0] ?? 0;
   const a11 = disp.alphas[(r0 + 1) * n + c0 + 1] ?? 0;
   return (1 - fv) * ((1 - fu) * a00 + fu * a10) + fv * ((1 - fu) * a01 + fu * a11);
+}
+
+/** Bilinearly samples optional 3D sculptural displacement offset at normalized coordinates u, v in [0, 1]. */
+export function sampleDispOffset(disp: Displacement, u01: number, v01: number): V3 {
+  if (!disp.offsets) return [0, 0, 0];
+  const n = dispSide(disp.power);
+  const u = Math.max(0, Math.min(1, u01)) * (n - 1);
+  const v = Math.max(0, Math.min(1, v01)) * (n - 1);
+  const c0 = Math.min(n - 2, Math.floor(u));
+  const r0 = Math.min(n - 2, Math.floor(v));
+  const fu = u - c0;
+  const fv = v - r0;
+  const o00 = disp.offsets[r0 * n + c0] ?? [0, 0, 0];
+  const o10 = disp.offsets[r0 * n + c0 + 1] ?? [0, 0, 0];
+  const o01 = disp.offsets[(r0 + 1) * n + c0] ?? [0, 0, 0];
+  const o11 = disp.offsets[(r0 + 1) * n + c0 + 1] ?? [0, 0, 0];
+  const interp = (i: 0 | 1 | 2): number =>
+    (1 - fv) * ((1 - fu) * o00[i] + fu * o10[i]) + fv * ((1 - fu) * o01[i] + fu * o11[i]);
+  return [interp(0), interp(1), interp(2)];
+}
+
+/** Upgrades a displacement from power 2 -> 3 or 3 -> 4 via smooth bilinear resampling. */
+export function subdivideDisplacement(disp: Displacement): Displacement {
+  if (disp.power >= 4) return disp;
+  const nextPower = (disp.power + 1) as 3 | 4;
+  const n = dispSide(nextPower);
+  const heights: number[] = [];
+  const alphas: number[] = [];
+  const offsets: V3[] = [];
+  for (let r = 0; r < n; r++) {
+    const v = r / (n - 1);
+    for (let c = 0; c < n; c++) {
+      const u = c / (n - 1);
+      heights.push(Math.round(sampleDisplacement(disp, u, v) * 100) / 100);
+      if (disp.alphas) alphas.push(Math.round(sampleDispAlpha(disp, u, v)));
+      if (disp.offsets) {
+        const o = sampleDispOffset(disp, u, v);
+        offsets.push([Math.round(o[0] * 100) / 100, Math.round(o[1] * 100) / 100, Math.round(o[2] * 100) / 100]);
+      }
+    }
+  }
+  return {
+    power: nextPower,
+    heights,
+    ...(disp.alphas ? { alphas } : {}),
+    ...(disp.faceIdx !== undefined ? { faceIdx: disp.faceIdx } : {}),
+    ...(disp.offsets ? { offsets } : {})
+  };
 }
